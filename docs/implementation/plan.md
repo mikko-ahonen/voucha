@@ -131,17 +131,17 @@ Exit criteria: a node can `call` a fake external system, commit, get acknowledge
 
 Goal: make the platform testable and inspectable (§56, §59–63).
 
-- [ ] Test harness: `givenTree` (declarative tree/state setup) → `whenEvent` → `expectState` / `expectRejectedTransition` /
+- [x] Test harness: `givenTree` (declarative tree/state setup) → `whenEvent` → `expectState` / `expectRejectedTransition` /
       `expectEffect` / `expectAwait` (§62)
-- [ ] Fake effect dispatcher and fake store dispatcher with scripted ack/completion/failure/timeout (§61)
-- [ ] Local dev runtime: kernel + Postgres + in-memory queue + fakes + admin API in one process (`dev` mode) (§61)
-- [ ] Simulation controls: inject acknowledgement, completion, failure, timeout, manual intervention (§61)
-- [ ] Inspection/query API: tree state, node states, allowed next events, blocked transitions with failing constraint,
+- [x] Fake effect dispatcher and fake store dispatcher with scripted ack/completion/failure/timeout (§61)
+- [x] Local dev runtime: kernel + Postgres + in-memory queue + fakes + admin API in one process (`dev` mode) (§61)
+- [x] Simulation controls: inject acknowledgement, completion, failure, timeout, manual intervention (§61)
+- [x] Inspection/query API: tree state, node states, allowed next events, blocked transitions with failing constraint,
       outstanding effects, external request ids, transition/event/effect history (§63)
-- [ ] Chain view projection: profile-defined chain steps derived from node/effect states and aggregation rules,
+- [x] Chain view projection: profile-defined chain steps derived from node/effect states and aggregation rules,
       with per-step progress counts (§19, §56)
-- [ ] CLI: `init`, `compile`, `dev`, `send-event`, `inspect`, `history`, `graph`, `chain`, `profiles` (§60)
-- [ ] Graph export of the compiled machine (DOT or similar) (§60)
+- [x] CLI: `init`, `compile`, `dev`, `send-event`, `inspect`, `history`, `graph`, `chain`, `profiles` (§60)
+- [x] Graph export of the compiled machine (DOT or similar) (§60)
 
 Exit criteria: from the CLI you can compile the standard profile, start dev mode, send events, watch the chain view advance, and answer "why is this node stuck?" (§63).
 
@@ -167,13 +167,13 @@ Goal: prove the platform end-to-end and close the audit loop (§57–58, §67).
       enrichment (store effect) → mainframe submit (effect) → ack with external request id → completion with external
       batch id → aggregation up to file completion (§67)
 - [ ] Failure scenarios in the reference app: partial completion, retryable dispatch failure, timeout, manual reprocess (§67)
-- [ ] Replay v1 — audit replay: reconstruct execution from transition logs and events (§57)
-- [ ] Replay v1 — deterministic replay: re-run operations from recorded inputs, compare output hashes; never re-execute effects (§57)
-- [ ] Investigation replay: explain why a transition was or was not valid from recorded hierarchical context (§57)
+- [x] Replay v1 — audit replay: reconstruct execution from transition logs and events (§57)
+- [x] Replay v1 — deterministic replay: re-run operations from recorded inputs, compare output hashes; never re-execute effects (§57)
+- [x] Investigation replay: explain why a transition was or was not valid from recorded hierarchical context (§57)
 - [ ] Determinism enforcement (D9): restricted SDK (handlers receive only ctx) verified by replay-comparison tests;
       static lint for forbidden dependencies (`Instant.now`, `Random`, HTTP clients, threads, env reads, direct JDBC)
       as best-effort tooling, not a compile gate (§58)
-- [ ] Record operation input/output hashes and hierarchical context hash in transition log to power replay comparison (§47, §57)
+- [x] Record operation input/output hashes and hierarchical context hash in transition log to power replay comparison (§47, §57)
 
 Exit criteria: the full §67 scenario list runs in dev mode, is inspectable via CLI, and deterministic replay of a completed tree matches recorded outputs.
 
