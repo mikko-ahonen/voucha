@@ -59,8 +59,10 @@
 ;; --- deterministic replay ----------------------------------------------------------
 
 (defn- reconstruct-states
-  "Fold each node's patches to recover the local-data it held *before* every
-  transition. The log is the only source; node rows are never read."
+  "Fold a node's patches to recover the local-data it held *before* every
+  checkpoint, kernel-written ones included. The log is the only source; node
+  rows are never read, so replay of an old tree is unaffected by its present
+  state."
   [entries]
   (first
    (reduce (fn [[acc data] e]
@@ -80,27 +82,37 @@
    :ancestors {}
    :read-set read-set})
 
+(defn- expected-patch
+  "The patch the kernel recorded includes bookkeeping the handler did not write:
+  creating a child bumps the parent's :child-count. Replay must add the same op
+  before comparing, or every child-creating handler looks non-deterministic."
+  [replayed]
+  (cond-> (vec (:patch replayed))
+    (seq (:child replayed)) (conj (list 'inc-in [:child-count] (count (:child replayed))))))
+
 (defn verify-deterministic
   "Re-run every recorded handler against its recorded inputs and compare the
   patch, target state, effects and emitted events it produces.
 
-  Effects are never dispatched: a plan is data, and here it is only inspected."
+  Effects are never dispatched: a plan is data, and here it is only inspected.
+
+  Node data is reconstructed by folding *all* checkpoints, including the
+  kernel's own aggregate and child-added entries. A handler that reads a counter
+  must see the counter the kernel had written by then."
   [conn tree-id handlers]
   (let [specs (specs-of conn tree-id)
-        entries (->> (tlog/tree-history conn tree-id)
-                     (remove #(kernel-handlers (:handler-name %))))
-        by-node (group-by :node-id entries)
-        node-types (into {} (map (fn [t] [(:node-type t) (:node-type t)])) (:transitions specs))
+        all (tlog/tree-history conn tree-id)
+        by-node (group-by :node-id all)
+        replayable (remove #(kernel-handlers (:handler-name %)) all)
         divergences
         (for [[node-id es] by-node
               entry (reconstruct-states es)
+              :when (not (kernel-handlers (:handler-name entry)))
               :let [ev (event/fetch conn (:triggering-event-id entry))
                     handler-sym (symbol (:handler-name entry))
                     handler (get handlers handler-sym)]
               :when (and ev handler)
-              :let [;; The transition spec tells us the node type without reading
-                    ;; the node row, keeping replay independent of current state.
-                    t (first (filter #(and (= (:from-state entry) (:from %))
+              :let [t (first (filter #(and (= (:from-state entry) (:from %))
                                            (= (:event-type ev) (:on %))
                                            (= handler-sym (:handler %)))
                                      (:transitions specs)))
@@ -108,7 +120,7 @@
                     facts* (facts/facts (:created-at entry) (:triggering-event-id entry))
                     replayed (try (plan/validate! (handler (assoc ctx :facts facts* :event ev) ev))
                                   (catch Exception e {:error (ex-message e)}))
-                    got-patch (vec (:patch replayed))
+                    got-patch (when-not (:error replayed) (expected-patch replayed))
                     want-patch (vec (:state-patch entry))]
               :when (or (:error replayed)
                         (not= (:state replayed) (:to-state entry))
@@ -128,7 +140,7 @@
                     :emitted (mapv :event-type (:emit replayed))}})
         divergences (vec divergences)]
     {:ok? (empty? divergences)
-     :checked (count entries)
+     :checked (count replayable)
      :divergences divergences}))
 
 ;; --- investigation replay -----------------------------------------------------------

@@ -14,7 +14,7 @@
           (timeout-after 900000 \"MainframeBatchTimedOut\"))"
   (:require [voucha.patch :as patch]))
 
-(defn plan [] {:patch [] :emit [] :call [] :store [] :await [] :state nil :timeout nil})
+(defn plan [] {:patch [] :emit [] :call [] :store [] :await [] :child [] :state nil :timeout nil})
 
 (defn state
   "Target local state for the node."
@@ -40,6 +40,13 @@
 (defn await*
   "Declare the event this node expects next."
   [p event-type] (update p :await conj event-type))
+
+(defn child
+  "Create a child node under this node. The kernel checks the artifact's
+  containment rules and keeps the parent's :child-count consistent, so an
+  aggregate rule can never be satisfied by a child the log never mentions."
+  [p node-id node-type]
+  (update p :child conj {:node-id node-id :node-type node-type}))
 
 (defn timeout-after
   [p ms event-type] (assoc p :timeout {:after-ms ms :event event-type}))

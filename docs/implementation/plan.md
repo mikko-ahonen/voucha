@@ -163,14 +163,14 @@ Exit criteria: the §38–41 code samples work essentially verbatim against the 
 
 Goal: prove the platform end-to-end and close the audit loop (§57–58, §67).
 
-- [ ] Reference batch app on `FileBatchTransaction`: file received → parse → batches → transactions → validation →
+- [x] Reference batch app on `FileBatchTransaction`: file received → parse → batches → transactions → validation →
       enrichment (store effect) → mainframe submit (effect) → ack with external request id → completion with external
       batch id → aggregation up to file completion (§67)
-- [ ] Failure scenarios in the reference app: partial completion, retryable dispatch failure, timeout, manual reprocess (§67)
+- [x] Failure scenarios in the reference app: partial completion, retryable dispatch failure, timeout, manual reprocess (§67)
 - [x] Replay v1 — audit replay: reconstruct execution from transition logs and events (§57)
 - [x] Replay v1 — deterministic replay: re-run operations from recorded inputs, compare output hashes; never re-execute effects (§57)
 - [x] Investigation replay: explain why a transition was or was not valid from recorded hierarchical context (§57)
-- [ ] Determinism enforcement (D9): restricted SDK (handlers receive only ctx) verified by replay-comparison tests;
+- [x] Determinism enforcement (D9): restricted SDK (handlers receive only ctx) verified by replay-comparison tests;
       static lint for forbidden dependencies (`Instant.now`, `Random`, HTTP clients, threads, env reads, direct JDBC)
       as best-effort tooling, not a compile gate (§58)
 - [x] Record operation input/output hashes and hierarchical context hash in transition log to power replay comparison (§47, §57)

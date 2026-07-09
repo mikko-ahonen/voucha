@@ -118,6 +118,10 @@
         ;; Invariant (design 65): no effect emitted where the artifact does not permit it.
         (throw (ex-info (format "%s may not emit effect %s" nt effect)
                         {:type ::effect-not-permitted :node-type nt :effect effect}))))
+    (doseq [{:keys [node-type]} (:child p)]
+      (when-not (contains? (set (:may-contain nt-spec)) node-type)
+        (throw (ex-info (format "%s may not contain %s" nt node-type)
+                        {:type ::illegal-child-type :node-type nt :child-type node-type}))))
     p))
 
 (defn- parent-state-allows-child?
@@ -162,7 +166,10 @@
 
 (defn- persist-plan!
   [conn specs node parent ev facts* p read-set]
-  (let [ops (vec (:patch p))
+  (let [;; A child creation changes the parent's :child-count, so it rides in the
+        ;; parent's own patch rather than being a second, unlogged write.
+        ops (cond-> (vec (:patch p))
+              (seq (:child p)) (conj (list 'inc-in [:child-count] (count (:child p)))))
         new-data (patch/apply-patch (:local-data node) ops)
         to-state (:state p)
         terminal? (compiler/terminal? specs (:node-type node) to-state)
@@ -180,11 +187,20 @@
                                     :local-data new-data
                                     :status (if terminal? node/status-terminal node/status-active)))
 
-    ;; 2. leaving a state disarms the timeouts that state armed
+    ;; 2. children this transition decided to create
+    (doseq [{:keys [node-id node-type]} (:child p)]
+      (node/insert! conn {:tree-id (:tree-id node)
+                          :node-id node-id
+                          :parent-node-id (:node-id node)
+                          :node-type node-type
+                          :local-state (get-in specs [:node-types node-type :initial-state])
+                          :local-data {:child-count 0 :counters {}}}))
+
+    ;; 3. leaving a state disarms the timeouts that state armed
     (when (not= to-state (:local-state node))
       (outbox/cancel-for-node! conn (:tree-id node) (:node-id node)))
 
-    ;; 3. durable effect intents; dispatchers run them only after commit
+    ;; 4. durable effect intents; dispatchers run them only after commit
     (doseq [e (concat effects stores)]
       (effect/insert! conn e)
       (outbox/enqueue! conn {:outbox-id (facts/next-id facts*)
@@ -193,7 +209,7 @@
                              :type (str "effect:" (name (:effect-kind e)))
                              :payload {:effect-instance-id (:effect-instance-id e)}}))
 
-    ;; 4. timeout policy
+    ;; 5. timeout policy
     (when-let [{:keys [after-ms event]} (:timeout p)]
       (outbox/schedule-timeout!
        conn {:timeout-id (facts/next-id facts*)
@@ -204,7 +220,7 @@
              :fire-at (Timestamp/from (.plusMillis ^Instant (facts/transaction-time facts*)
                                                      (long after-ms)))}))
 
-    ;; 5. internal events, carrying the child transition that caused them so a
+    ;; 6. internal events, carrying the child transition that caused them so a
     ;;    parent can update its counters when they bubble up
     (doseq [{:keys [event-type payload]} (:emit p)]
       (event/insert! conn {:event-id (facts/next-id facts*)
@@ -219,10 +235,10 @@
                                            :source-from-state (:local-state node)
                                            :source-to-state to-state)}))
 
-    ;; 6. the parent's aggregate view of this child
+    ;; 7. the parent's aggregate view of this child
     (update-parent-counters! conn specs parent node ev facts* (:local-state node) to-state)
 
-    ;; 7. the checkpoint
+    ;; 8. the checkpoint
     (tlog/append! conn {:transition-id transition-id
                         :tree-id (:tree-id node)
                         :node-id (:node-id node)
@@ -243,7 +259,8 @@
      :from-state (:local-state node)
      :to-state to-state
      :created-effects (mapv :effect-instance-id effects)
-     :created-store-effects (mapv :effect-instance-id stores)}))
+     :created-store-effects (mapv :effect-instance-id stores)
+     :created-children (mapv :node-id (:child p))}))
 
 ;; --- event routing -----------------------------------------------------------
 

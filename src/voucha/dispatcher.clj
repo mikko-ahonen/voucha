@@ -221,6 +221,32 @@
                                :else (dispatch-external! ds runtime e spec))})))]
      (into (mapv (run false) claimed) (mapv (run true) reconcilable)))))
 
+(defn deliver-callback!
+  "Deliver an asynchronous outcome from an external system -- a callback, a queue
+  response, a reconciliation result -- to the effect that requested it.
+
+  This is how an ACKNOWLEDGED effect reaches COMPLETED: the mainframe answers
+  later, correlated by the request id it handed back (design 28, 30). The
+  resulting completion event drives the owner node like any other event."
+  [ds {:keys [outcome external-request-id effect-instance-id payload]}]
+  (db/in-tx [tx ds]
+    (let [e (if effect-instance-id
+              (effect/fetch tx effect-instance-id)
+              (effect/by-external-request-id tx external-request-id))]
+      (when-not e
+        (throw (ex-info "Callback could not be correlated to any effect"
+                        {:type ::uncorrelated-callback
+                         :external-request-id external-request-id})))
+      (when (contains? effect/terminal-statuses (:status e))
+        (throw (ex-info "Effect is already terminal; refusing to re-apply an outcome"
+                        {:type ::effect-already-terminal
+                         :effect-instance-id (:effect-instance-id e)
+                         :status (:status e)})))
+      (let [spec (compiler/effect-spec (specs-for tx e) (:effect-name e))]
+        (apply-outcome! tx spec e {:outcome outcome
+                                   :external-request-id (:external-request-id e)
+                                   :payload payload})))))
+
 (defn drain-outbox!
   "Mark outbox rows dispatched. The outbox exists so that 'an effect was created'
   is observable outside the kernel transaction without polling effect_instance."

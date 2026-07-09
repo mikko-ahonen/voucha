@@ -88,6 +88,19 @@
   (->effect (db/execute-one! conn ["SELECT * FROM effect_instance WHERE effect_instance_id = ?"
                                    effect-instance-id])))
 
+(defn by-external-request-id
+  "Correlate an inbound callback to the effect that produced the request id
+  (design 28). Without this, a completion arriving hours later has nowhere to go."
+  [conn external-request-id]
+  (->effect (db/execute-one! conn ["SELECT * FROM effect_instance WHERE external_request_id = ?"
+                                   external-request-id])))
+
+(defn by-correlation-key
+  [conn tree-id correlation-key]
+  (mapv ->effect (db/execute! conn ["SELECT * FROM effect_instance
+                                      WHERE tree_id = ? AND correlation_key = ?
+                                      ORDER BY created_at" tree-id correlation-key])))
+
 (defn by-owner
   [conn tree-id owner-node-id]
   (mapv ->effect (db/execute! conn ["SELECT * FROM effect_instance
