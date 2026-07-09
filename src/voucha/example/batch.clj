@@ -162,6 +162,30 @@
 
 (defn tx-start-enrichment [_ctx _ev] (-> (plan/plan) (plan/state "ENRICHING")))
 
+(defn tx-screen
+  "Synchronous REST screening. Decides that the call should happen; the adapter
+  makes it, after this transaction commits."
+  [ctx _ev]
+  (-> (plan/plan)
+      (plan/state "SCREENING")
+      (plan/call "screening.check" {:transaction-id (node-id ctx)
+                                    :amount (:amount (node-data ctx))})
+      (plan/await* "TransactionScreened")))
+
+(defn tx-screened
+  [_ctx ev]
+  (-> (plan/plan)
+      (plan/state "ENRICHING")
+      (plan/patch (list 'assoc-in [:screening-result] (payload ev :result))
+                  (list 'assoc-in [:screening-reference] (payload ev :reference)))))
+
+(defn tx-screening-rejected
+  [_ctx ev]
+  (-> (plan/plan)
+      (plan/state "REJECTED")
+      (plan/patch (list 'assoc-in [:reason] (or (payload ev :reason) "screening rejected")))
+      (plan/emit "TransactionCompleted")))
+
 (defn tx-enriched
   [_ctx ev]
   (-> (plan/plan)
@@ -176,7 +200,22 @@
       (plan/patch (list 'assoc-in [:error] (payload ev :error)))
       (plan/emit "TransactionCompleted")))
 
-(defn tx-post [_ctx _ev] (-> (plan/plan) (plan/state "POSTING")))
+(defn tx-post
+  "Posting is delegated: the transaction creates an Operation child and commands
+  it to start. The queue send happens two levels down, on an Attempt."
+  [ctx _ev]
+  (let [op-id (str "OP-" (node-id ctx))]
+    (-> (plan/plan)
+        (plan/state "POSTING")
+        (plan/child op-id "Operation")
+        (plan/emit-to op-id "OperationStarted"))))
+
+(defn tx-posted-by-operations
+  "Reached only when the artifact's aggregate rule says every operation completed."
+  [_ctx _ev]
+  (-> (plan/plan)
+      (plan/state "POSTED")
+      (plan/emit "TransactionCompleted")))
 
 (defn tx-posted
   [_ctx ev]
@@ -187,16 +226,41 @@
 
 ;; --- Operation / Attempt ----------------------------------------------------------
 
-(defn op-started [_ctx _ev] (-> (plan/plan) (plan/state "WAITING_FOR_ATTEMPT")))
+(defn op-started
+  "An operation is a unit of work; an attempt is one try at it."
+  [ctx _ev]
+  (let [attempt-id (str (node-id ctx) "-A1")]
+    (-> (plan/plan)
+        (plan/state "WAITING_FOR_ATTEMPT")
+        (plan/child attempt-id "Attempt")
+        (plan/emit-to attempt-id "AttemptDispatchRequested"))))
 (defn op-attempt-dispatched [_ctx _ev] (-> (plan/plan) (plan/state "WAITING_FOR_EFFECT")))
 (defn op-completed [_ctx _ev] (-> (plan/plan) (plan/state "COMPLETED") (plan/emit "OperationCompleted")))
 (defn op-failed [_ctx _ev] (-> (plan/plan) (plan/state "FAILED") (plan/emit "OperationFailed")))
 (defn op-cancelled [_ctx _ev] (-> (plan/plan) (plan/state "CANCELLED") (plan/emit "OperationFailed")))
 
-(defn at-start-dispatch [_ctx _ev] (-> (plan/plan) (plan/state "DISPATCHING")))
+(defn at-start-dispatch
+  "Post the instruction onto a queue. Nothing comes back but the send; the
+  consumer answers later, correlated by this node's id."
+  [ctx _ev]
+  (-> (plan/plan)
+      (plan/state "DISPATCHING")
+      (plan/call "ledger.postInstruction" {:attempt-id (node-id ctx)})
+      (plan/await* "AttemptDispatched")))
 (defn at-dispatched [_ctx _ev] (-> (plan/plan) (plan/state "DISPATCHED") (plan/emit "AttemptDispatched")))
-(defn at-acknowledged [_ctx _ev] (-> (plan/plan) (plan/state "ACKNOWLEDGED")))
-(defn at-completed [_ctx _ev] (-> (plan/plan) (plan/state "COMPLETED") (plan/emit "AttemptCompleted")))
+(defn at-acknowledged
+  "The queue consumer has the message. It has not done the work yet."
+  [_ctx ev]
+  (-> (plan/plan)
+      (plan/state "ACKNOWLEDGED")
+      (plan/patch (list 'assoc-in [:consumer] (payload ev :consumer))
+                  (list 'assoc-in [:message-id] (payload ev :message-id)))))
+(defn at-completed
+  [_ctx ev]
+  (-> (plan/plan)
+      (plan/state "COMPLETED")
+      (plan/patch (list 'assoc-in [:ledger-posting-id] (payload ev :posting-id)))
+      (plan/emit "AttemptCompleted")))
 (defn at-failed [_ctx _ev] (-> (plan/plan) (plan/state "FAILED") (plan/emit "AttemptFailed")))
 (defn at-timed-out [_ctx _ev] (-> (plan/plan) (plan/state "TIMED_OUT") (plan/emit "AttemptFailed")))
 
@@ -228,10 +292,14 @@
    'transaction/validated tx-validated
    'transaction/rejected tx-rejected
    'transaction/start-enrichment tx-start-enrichment
+   'transaction/screen tx-screen
+   'transaction/screened tx-screened
+   'transaction/screening-rejected tx-screening-rejected
    'transaction/enriched tx-enriched
    'transaction/failed tx-failed
    'transaction/post tx-post
    'transaction/posted tx-posted
+   'transaction/posted-by-operations tx-posted-by-operations
 
    'operation/started op-started
    'operation/attempt-dispatched op-attempt-dispatched

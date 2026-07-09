@@ -29,6 +29,14 @@
   ([p event-type] (emit p event-type {}))
   ([p event-type payload] (update p :emit conj {:event-type event-type :payload payload})))
 
+(defn emit-to
+  "Create an internal event addressed at a specific node -- typically a child this
+  transition just created (design 31, downward routing). An untargeted `emit`
+  bubbles upward instead."
+  ([p node-id event-type] (emit-to p node-id event-type {}))
+  ([p node-id event-type payload]
+   (update p :emit conj {:event-type event-type :payload payload :target-node-id node-id})))
+
 (defn call
   "Create an external effect intent. Performs no I/O."
   [p effect-name request] (update p :call conj {:effect effect-name :request request}))

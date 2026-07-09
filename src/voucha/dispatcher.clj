@@ -63,10 +63,13 @@
   [conn spec effect {:keys [outcome external-request-id payload]}]
   (let [effect (cond-> effect external-request-id (assoc :external-request-id external-request-id))]
     (case outcome
-      ;; Sent, with no acknowledgement yet -- a fire-and-forget queue send.
+      ;; Sent, with no acknowledgement yet -- a fire-and-forget queue send. The
+      ;; broker told us the message left, nothing more; the consumer will answer
+      ;; later on a different channel.
       :dispatched
-      (effect/set-status! conn (:effect-instance-id effect) effect/status-dispatched
-                          {:external-request-id external-request-id})
+      (do (effect/set-status! conn (:effect-instance-id effect) effect/status-dispatched
+                              {:external-request-id external-request-id})
+          (emit-effect-event! conn effect (:dispatch-event spec) payload))
 
       :acknowledged
       (do (effect/set-status! conn (:effect-instance-id effect) effect/status-acknowledged
@@ -221,22 +224,51 @@
                                :else (dispatch-external! ds runtime e spec))})))]
      (into (mapv (run false) claimed) (mapv (run true) reconcilable)))))
 
+(defn- correlate
+  "Find the effect an inbound outcome belongs to.
+
+  A request id is the strongest correlation, but a queue send returns none: the
+  consumer knows only the correlation key that travelled with the message. In
+  that case the effect name disambiguates, since one node may own several
+  effects sharing a correlation key (design 28, 30)."
+  [conn {:keys [effect-instance-id external-request-id tree-id correlation-key effect-name]}]
+  (cond
+    effect-instance-id
+    (effect/fetch conn effect-instance-id)
+
+    external-request-id
+    (effect/by-external-request-id conn external-request-id)
+
+    (and tree-id correlation-key)
+    (let [candidates (cond->> (effect/by-correlation-key conn tree-id correlation-key)
+                       effect-name (filter #(= effect-name (:effect-name %))))
+          live (remove #(contains? effect/terminal-statuses (:status %)) candidates)]
+      (when (> (count live) 1)
+        (throw (ex-info "Correlation key matches more than one live effect"
+                        {:type ::ambiguous-correlation
+                         :correlation-key correlation-key
+                         :effects (mapv :effect-name live)})))
+      ;; Fall back to a settled effect when nothing is live, so a duplicate
+      ;; delivery is reported as "already terminal" rather than as an
+      ;; uncorrelated callback. They are different problems, and an operator
+      ;; chasing a missing message must not be told the key is unknown.
+      (or (first live) (first candidates)))))
+
 (defn deliver-callback!
   "Deliver an asynchronous outcome from an external system -- a callback, a queue
   response, a reconciliation result -- to the effect that requested it.
 
   This is how an ACKNOWLEDGED effect reaches COMPLETED: the mainframe answers
-  later, correlated by the request id it handed back (design 28, 30). The
-  resulting completion event drives the owner node like any other event."
-  [ds {:keys [outcome external-request-id effect-instance-id payload]}]
+  later, correlated by the request id it handed back, or a queue consumer answers
+  correlated by the key that travelled with the message (design 28, 30). The
+  resulting event drives the owner node like any other."
+  [ds {:keys [outcome payload] :as delivery}]
   (db/in-tx [tx ds]
-    (let [e (if effect-instance-id
-              (effect/fetch tx effect-instance-id)
-              (effect/by-external-request-id tx external-request-id))]
+    (let [e (correlate tx delivery)]
       (when-not e
         (throw (ex-info "Callback could not be correlated to any effect"
                         {:type ::uncorrelated-callback
-                         :external-request-id external-request-id})))
+                         :delivery (dissoc delivery :payload)})))
       (when (contains? effect/terminal-statuses (:status e))
         (throw (ex-info "Effect is already terminal; refusing to re-apply an outcome"
                         {:type ::effect-already-terminal

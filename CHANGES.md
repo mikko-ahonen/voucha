@@ -16,7 +16,11 @@
   (retry-safe / query / manual), dispatch retry with backoff, timeout scheduling, and callback
   correlation on external request id.
 - Store effects sharing the effect lifecycle, with an idempotent write log.
-- Standard `FileBatchTransaction` process profile, and a reference batch application.
+- Standard `FileBatchTransaction` process profile, and a reference batch application covering four
+  integration shapes: synchronous REST, store write, acknowledge-then-callback, and a queue send whose
+  consumer answers later on another channel.
+- Downward event routing (`plan/emit-to`), so a transition can command a child it just created.
+- Callback correlation by `correlation_key` for integrations that return no request id.
 - Java SDK: `@Transition` annotations and a fluent plan builder over the same core.
 - Replay: audit, deterministic verification, and investigation ("why was this valid?").
 - Inspection, chain views, Graphviz export, determinism linting, health metrics, and the `txsm` CLI.

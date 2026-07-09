@@ -85,6 +85,27 @@ the external system, `manual` parks for an operator. A `query` effect that canno
 in `DISPATCHED` — the honest state for "we may have sent it" — where only the reconciliation path can
 claim it. It is never re-dispatched.
 
+## Integration shapes
+
+One adapter protocol covers every external system. What differs is the outcome an adapter reports,
+and therefore how far the effect travels through its lifecycle.
+
+| Shape | Reference effect | Outcome path | Correlated by |
+|---|---|---|---|
+| Synchronous REST | `screening.check` | `:completed` / `:failed` in one round trip | nothing — the answer is immediate |
+| Store write | `enrichment.store` | `:completed`, with an idempotent write log | nothing |
+| Acknowledge-then-callback | `mainframe.submitBatch` | `:acknowledged` → later `:completed` | `external_request_id` |
+| Queue send | `ledger.postInstruction` | `:dispatched` → later `:acknowledged` → `:completed` | `correlation_key` |
+
+The queue case is the one that constrains the design. A broker returns nothing but the fact that the
+message left, so there is no request id to correlate on; the consumer knows only the key that
+travelled with the message. `deliver-callback!` therefore accepts either handle, and refuses rather
+than guesses when a correlation key matches more than one live effect.
+
+An adapter that *throws* has produced an unknown outcome, which is not a failure. A REST 5xx arrives
+after the request left our process: whether the service acted on it is unknown, so it is thrown, not
+reported as `:failed`. A 4xx is a definite answer and is reported as `:failed`.
+
 **Replay** never executes an effect. It folds the transition log to reconstruct state, re-runs
 handlers against recorded inputs, and compares. A handler that read the wall clock produces a
 different patch the second time, and replay says so.

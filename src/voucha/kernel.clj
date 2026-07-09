@@ -220,11 +220,12 @@
              :fire-at (Timestamp/from (.plusMillis ^Instant (facts/transaction-time facts*)
                                                      (long after-ms)))}))
 
-    ;; 6. internal events, carrying the child transition that caused them so a
-    ;;    parent can update its counters when they bubble up
-    (doseq [{:keys [event-type payload]} (:emit p)]
+    ;; 6. internal events. An event with a target is a downward command to a
+    ;;    named node; one without bubbles upward along the artifact's routes.
+    (doseq [{:keys [event-type payload target-node-id]} (:emit p)]
       (event/insert! conn {:event-id (facts/next-id facts*)
                            :tree-id (:tree-id node)
+                           :target-node-id target-node-id
                            :event-type event-type
                            :artifact-id (:artifact-id ev)
                            :causation-id (:event-id ev)

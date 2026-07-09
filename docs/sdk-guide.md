@@ -137,3 +137,34 @@ Fake adapters are scripted, including how they misbehave:
 (fake/effect-adapter [{:throw "socket timeout after send"}]     ; dispatch outcomes
                      {:outcome :acknowledged :external-request-id "MF-9"})  ; status query
 ```
+
+## Writing an adapter
+
+An adapter reports an outcome; it never touches node state. The outcome decides how far the effect
+moves through its lifecycle.
+
+| Return | Meaning | Effect status |
+|---|---|---|
+| `{:outcome :completed}` | the work is done | `COMPLETED` |
+| `{:outcome :acknowledged :external-request-id id}` | accepted, not finished | `ACKNOWLEDGED` |
+| `{:outcome :dispatched}` | sent; nothing came back | `DISPATCHED` |
+| `{:outcome :failed}` | a definite refusal | `FAILED` |
+| *throws* | **unknown** — it may or may not have landed | per uncertainty policy |
+
+That last row is the one to get right. Throw when the request left your process and you cannot say
+what happened to it — a socket timeout, a 5xx, a lost connection. Return `:failed` only when the other
+side gave you a definite answer. The two are not interchangeable: `:failed` fails the node, while an
+unknown outcome is resolved by the effect's declared policy.
+
+For an asynchronous system, deliver the later outcome back through the dispatcher:
+
+```clojure
+(dispatcher/deliver-callback! ds {:tree-id tree-id
+                                  :correlation-key attempt-id      ; or :external-request-id
+                                  :effect-name "ledger.postInstruction"
+                                  :outcome :completed
+                                  :payload {:posting-id "L1"}})
+```
+
+`voucha.example.integrations` has a worked REST service and a message broker with a queue processor
+that does exactly this.

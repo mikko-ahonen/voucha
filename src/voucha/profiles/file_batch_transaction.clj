@@ -28,6 +28,7 @@
     "BatchFailed" "BatchCompleted" "BatchPartiallyCompleted"
     ;; Transaction
     "TransactionValidationRequested" "TransactionValidated" "TransactionRejected"
+    "TransactionScreeningRequested" "TransactionScreened" "TransactionScreeningRejected"
     "TransactionEnrichmentRequested" "TransactionEnrichmentCompleted"
     "TransactionReadyForPosting" "TransactionPosted" "TransactionFailed"
     "TransactionEnriched" "TransactionCompleted"
@@ -53,6 +54,34 @@
     :uncertainty-policy :retry-safe
     :completion-event "EnrichmentStored"
     :failure-event "EnrichmentStoreFailed"}
+
+   ;; A synchronous REST call. The adapter returns an outcome in one round trip,
+   ;; so there is no acknowledgement state to pass through.
+   "screening.check"
+   {:version "v1"
+    :kind :external
+    :idempotency-key [:tree-id :node-id]
+    :correlation-key :node-id
+    ;; The endpoint is a lookup keyed by the idempotency key: safe to call again.
+    :uncertainty-policy :retry-safe
+    :completion-event "TransactionScreened"
+    :failure-event "TransactionScreeningRejected"}
+
+   ;; A queue send. Nothing is returned but the fact that the message left, so
+   ;; the effect rests in DISPATCHED; the consumer's acknowledgement and its
+   ;; eventual result arrive later on a different channel, correlated by
+   ;; correlation_key rather than by an external request id (design 28, 30).
+   "ledger.postInstruction"
+   {:version "v1"
+    :kind :external
+    :idempotency-key [:tree-id :node-id]
+    :correlation-key :node-id
+    ;; The broker deduplicates on message id, which is the idempotency key.
+    :uncertainty-policy :retry-safe
+    :dispatch-event "AttemptDispatched"
+    :ack-event "AttemptAcknowledged"
+    :completion-event "AttemptCompleted"
+    :failure-event "AttemptFailed"}
 
    "mainframe.submitBatch"
    {:version "v1"
@@ -100,10 +129,11 @@
    "Transaction"
    {:may-contain ["Operation"]
     :initial-state "CREATED"
-    :states ["CREATED" "VALIDATING" "VALIDATED" "ENRICHING" "ENRICHED"
+    :states ["CREATED" "VALIDATING" "VALIDATED" "SCREENING" "ENRICHING" "ENRICHED"
              "POSTING" "POSTED" "REJECTED" "FAILED"]
     :terminal-states ["POSTED" "REJECTED" "FAILED"]
     :failure-state "FAILED"
+    :may-emit-effects ["screening.check"]
     :counters {:ops-completed {:child-type "Operation" :when-child-enters ["COMPLETED"]}
                :ops-failed {:child-type "Operation" :when-child-enters ["FAILED" "CANCELLED"]}}}
 
@@ -119,6 +149,7 @@
 
    "Attempt"
    {:may-contain []
+    :may-emit-effects ["ledger.postInstruction"]
     :initial-state "CREATED"
     :states ["CREATED" "DISPATCHING" "DISPATCHED" "ACKNOWLEDGED"
              "COMPLETED" "FAILED" "TIMED_OUT"]
@@ -207,6 +238,17 @@
    {:node-type "Transaction" :from "VALIDATED" :on "TransactionEnrichmentRequested" :to "ENRICHING"
     :handler 'transaction/start-enrichment
     :requires [{:constraint :parent-state :allowed ["ENRICHMENT_PENDING"]}]}
+   ;; Synchronous REST screening, an optional step before enrichment.
+   {:node-type "Transaction" :from "VALIDATED" :on "TransactionScreeningRequested" :to "SCREENING"
+    :handler 'transaction/screen
+    :effects ["screening.check"]
+    :await ["TransactionScreened"]}
+   {:node-type "Transaction" :from "SCREENING" :on "TransactionScreened" :to "ENRICHING"
+    :handler 'transaction/screened
+    :requires [{:constraint :parent-state :allowed ["ENRICHMENT_PENDING"]}]}
+   {:node-type "Transaction" :from "SCREENING" :on "TransactionScreeningRejected" :to "REJECTED"
+    :handler 'transaction/screening-rejected
+    :emit ["TransactionCompleted"]}
    {:node-type "Transaction" :from "ENRICHING" :on "TransactionEnrichmentCompleted" :to "ENRICHED"
     :handler 'transaction/enriched
     :emit ["TransactionEnriched"]}
@@ -221,6 +263,12 @@
    {:node-type "Transaction" :from "POSTING" :on "TransactionPosted" :to "POSTED"
     :handler 'transaction/posted
     :emit ["TransactionCompleted"]}
+   ;; Posting delegated to Operation/Attempt children: the transaction posts once
+   ;; every operation it created has completed.
+   {:node-type "Transaction" :from "POSTING" :on "OperationCompleted" :to "POSTED"
+    :handler 'transaction/posted-by-operations
+    :emit ["TransactionCompleted"]
+    :requires [{:constraint :all-children-in :child-type "Operation" :states ["COMPLETED"]}]}
    {:node-type "Transaction" :from "POSTING" :on "TransactionFailed" :to "FAILED"
     :handler 'transaction/failed
     :emit ["TransactionCompleted"]}
@@ -245,6 +293,8 @@
    ;; --- Attempt ---------------------------------------------------------------
    {:node-type "Attempt" :from "CREATED" :on "AttemptDispatchRequested" :to "DISPATCHING"
     :handler 'attempt/start-dispatch
+    :effects ["ledger.postInstruction"]
+    :await ["AttemptDispatched"]
     ;; Design 14: an attempt cannot be retried if its parent operation is cancelled.
     :requires [{:constraint :parent-state :forbidden ["CANCELLED" "FAILED" "COMPLETED"]}]}
    {:node-type "Attempt" :from "DISPATCHING" :on "AttemptDispatched" :to "DISPATCHED"

@@ -281,7 +281,8 @@
                  ;; dereferencing a nil spec.
                  declared-completions (into #{}
                                             (comp (keep effects)
-                                                  (mapcat (juxt :ack-event :completion-event :failure-event))
+                                                  (mapcat (juxt :dispatch-event :ack-event
+                                                                :completion-event :failure-event))
                                                   (remove nil?))
                                             (:effects t))
                  timeout-event (get-in t [:timeout :event])
@@ -359,7 +360,7 @@
   (let [events (set (:events d))]
     (reduce
      (fn [errors [name* {:keys [version kind idempotency-key correlation-key uncertainty-policy
-                                adapter completion-event status-query]}]]
+                                adapter completion-event dispatch-event status-query]}]]
        (let [errors (if version errors
                         (err errors :missing-effect-version
                              (format "Effect %s declares no :version. Execution is version pinned." name*)))
@@ -390,6 +391,10 @@
              errors (if (and completion-event (not (contains? events completion-event)))
                       (err errors :unknown-event
                            (format "Effect %s declares completion event %s, which is not in :events." name* completion-event))
+                      errors)
+             errors (if (and dispatch-event (not (contains? events dispatch-event)))
+                      (err errors :unknown-event
+                           (format "Effect %s declares dispatch event %s, which is not in :events." name* dispatch-event))
                       errors)]
          errors))
      errors (:effects d))))
