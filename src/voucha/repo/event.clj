@@ -1,0 +1,100 @@
+(ns voucha.repo.event
+  "Persistence for event_log.
+
+  Events are the only cause of transitions (design 65). A poisonous event --
+  one whose processing keeps throwing -- is retried with backoff and then PARKED
+  rather than dead-lettered elsewhere (decision D7): the node keeps its state,
+  and an operator resolves it with an explicit retry or skip event."
+  (:require [voucha.codec :as codec]
+            [voucha.db :as db]))
+
+(def status-received "RECEIVED")
+(def status-processed "PROCESSED")
+(def status-ignored "IGNORED")
+(def status-rejected "REJECTED")
+(def status-parked "PARKED")
+(def status-skipped "SKIPPED")
+
+(def terminal-statuses #{status-processed status-ignored status-rejected status-skipped})
+
+(defn- ->event
+  [row]
+  (when row
+    {:event-id (:event_id row)
+     :tree-id (:tree_id row)
+     :target-node-id (:target_node_id row)
+     :event-type (:event_type row)
+     :artifact-id (:artifact_id row)
+     :correlation-key (:correlation_key row)
+     :causation-id (:causation_id row)
+     :payload (codec/<-jsonb (:payload row))
+     :status (:status row)
+     :attempt-count (:attempt_count row)
+     :last-error (:last_error row)
+     :operator-id (:operator_id row)
+     :operator-reason (:operator_reason row)}))
+
+(defn insert!
+  [conn {:keys [event-id tree-id target-node-id event-type artifact-id correlation-key
+                causation-id payload status operator-id operator-reason]
+         :or {payload {} status status-received}}]
+  (db/execute-one!
+   conn
+   ["INSERT INTO event_log
+      (event_id, tree_id, target_node_id, event_type, artifact_id, correlation_key,
+       causation_id, payload, status, operator_id, operator_reason)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    event-id tree-id target-node-id event-type artifact-id correlation-key
+    causation-id (codec/->jsonb payload) status operator-id operator-reason])
+  event-id)
+
+(defn fetch
+  [conn event-id]
+  (->event (db/execute-one! conn ["SELECT * FROM event_log WHERE event_id = ?" event-id])))
+
+(defn claim-pending
+  "Claim up to `n` unprocessed events for this worker, skipping rows another
+  worker already holds. DB-backed claiming is what lets runtime nodes scale
+  horizontally against one database (design 64)."
+  [conn n]
+  (mapv ->event
+        (db/execute!
+         conn
+         ["SELECT * FROM event_log
+            WHERE status = ?
+            ORDER BY received_at
+            LIMIT ?
+            FOR UPDATE SKIP LOCKED" status-received n])))
+
+(defn mark!
+  [conn event-id status]
+  (db/execute-one!
+   conn
+   ["UPDATE event_log SET status = ?, processed_at = now() WHERE event_id = ?"
+    status event-id]))
+
+(defn mark-rejected!
+  [conn event-id reason]
+  (db/execute-one!
+   conn
+   ["UPDATE event_log SET status = ?, last_error = ?, processed_at = now()
+      WHERE event_id = ?" status-rejected reason event-id]))
+
+(defn record-failure!
+  "Record a processing failure. Parks the event once `max-attempts` is reached."
+  [conn event-id error max-attempts]
+  (db/execute-one!
+   conn
+   ["UPDATE event_log
+       SET attempt_count = attempt_count + 1,
+           last_error = ?,
+           status = CASE WHEN attempt_count + 1 >= ? THEN ? ELSE status END,
+           processed_at = CASE WHEN attempt_count + 1 >= ? THEN now() ELSE processed_at END
+     WHERE event_id = ?"
+    error max-attempts status-parked max-attempts event-id]))
+
+(defn parked
+  [conn tree-id]
+  (mapv ->event
+        (db/execute! conn ["SELECT * FROM event_log WHERE status = ? AND tree_id = ?
+                            ORDER BY received_at" status-parked tree-id])))

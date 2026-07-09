@@ -72,27 +72,30 @@ Exit criteria: `FileBatchTransaction` profile compiles to a stable content-addre
 
 Goal: the core execution loop — event in, validated transition, atomic commit (§14–17, §30–31, §52–55).
 
-- [ ] Transition plan / command model: `state`, `patch`, `emit`, `call`, `store`, `await`, `timeoutAfter` as data (§42);
+- [x] Transition plan / command model: `state`, `patch`, `emit`, `call`, `store`, `await`, `timeoutAfter` as data (§42);
       patches are path-based EDN s-exps (assoc-in/dissoc-in style), applied under CAS and logged verbatim (D3)
-- [ ] Deterministic facts context: `transaction-time`, sequential id generation supplied by kernel (§58)
-- [ ] Event ingestion: persist to `event_log` with status, correlation key, causation id (§30, §48)
-- [ ] Event routing: resolve target node via tree id / node id / correlation key per artifact routing rules;
+- [x] Deterministic facts context: `transaction-time`, sequential id generation supplied by kernel (§58)
+- [x] Event ingestion: persist to `event_log` with status, correlation key, causation id (§30, §48)
+- [x] Event routing: resolve target node via tree id / node id / correlation key per artifact routing rules;
       hierarchical scopes (local, upward bubble, downward command) (§30–31)
-- [ ] Local transition validation: state + event → transition spec lookup against pinned artifact (§15)
-- [ ] Hierarchical context loading: ancestors, child aggregates, outstanding effects — only what the transition's
+- [x] Local transition validation: state + event → transition spec lookup against pinned artifact (§15)
+- [x] Hierarchical context loading: ancestors, child aggregates, outstanding effects — only what the transition's
       spec declares it needs (§53)
-- [ ] Hierarchical context validation: declarative constraint vocabulary only (D2) — parent-state allows
+- [x] Hierarchical context validation: declarative constraint vocabulary only (D2) — parent-state allows
       child-states/transitions, child aggregate conditions, outstanding-effect checks; propagation rules (§15–16)
-- [ ] Aggregation rules: event-driven parent counters (D6) — child events bubble, parent transitions update
-      aggregate counters in own local_data as single writer; counters participate in transition validity (§17, §55)
-- [ ] Kernel transaction: load → validate → execute deterministic handler → apply patch → write transition log,
+- [x] Aggregation rules: event-driven parent counters (D6). *Refined during implementation: the kernel folds a
+      child's state change into its parent's counters inside the child's own transaction, rather than relying on a
+      handler to emit a bubbling event. Counters are runtime-owned state; a domain author who forgot to emit would
+      otherwise produce a parent that can never reconcile. The parent row's `lock_version` still serialises siblings.
+      Counters track current membership (decrement on leaving a counted state), not cumulative visits.* (§17, §55)
+- [x] Kernel transaction: load → validate → execute deterministic handler → apply patch → write transition log,
       internal events, effect intents, timeouts, outbox — commit atomically (§52); transition log carries
       context hash + read-set snapshot of the constraint-checked fields (D4)
-- [ ] Rejected-transition handling: recorded, inspectable reason ("Parent Batch is not ENRICHED") (§63)
-- [ ] Internal event loop: committed emitted events feed back through routing (bubbling `ChildCompleted` → parent)
-- [ ] Poison event handling: bounded retries with backoff → PARKED status in `event_log` with error detail;
+- [x] Rejected-transition handling: recorded, inspectable reason ("Parent Batch is not ENRICHED") (§63)
+- [x] Internal event loop: committed emitted events feed back through routing (bubbling `ChildCompleted` → parent)
+- [x] Poison event handling: bounded retries with backoff → PARKED status in `event_log` with error detail;
       operator resolves via explicit retry/skip events (D7)
-- [ ] Invariant test suite covering the §65 list (no transition without event/artifact/local/hierarchical validation, etc.)
+- [x] Invariant test suite covering the §65 list (no transition without event/artifact/local/hierarchical validation, etc.)
 
 Exit criteria: a multi-level tree advances through parent-child constrained transitions purely via events, atomically, with full transition logs; invalid transitions are rejected with explicit reasons.
 
