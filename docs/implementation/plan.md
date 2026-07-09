@@ -18,6 +18,11 @@ grouped into phases with explicit exit criteria. Each phase produces something r
 (EDN/maps) machine definitions as the primary authoring model. The Java SDK described in the design spec
 (annotations + plan builder, §36–42) is a Java-facing interop layer over the Clojure core, built in Phase 6.
 
+All open questions from design §68 are resolved — see [docs/design/decisions.md](../design/decisions.md) (D1–D12).
+Key consequences woven into the phases below: declarative-only constraints (D2), EDN s-exp state patches (D3),
+hash + read-set transition logs (D4), unified effect table (D5), event-driven parent counters (D6),
+park-on-poison (D7), per-effect uncertainty policies (D8), pinned artifacts with no MVP migration (D10).
+
 ---
 
 ## Phase 1 — Foundations & Persistence
@@ -31,7 +36,8 @@ Goal: project skeleton plus the runtime-owned storage model (§43–51).
       `effect_instance`, `effect_attempt`, `outbox`, `timeout_schedule`, `runtime_record`, `effect_write_log` (§44–51)
 - [ ] Repository layer for `execution_tree` and `state_node`: create tree, create node, load node, load children
 - [ ] Optimistic locking on `state_node` via `lock_version` compare-and-swap update (§54), with a concurrency test proving lost updates are rejected
-- [ ] `node_transition_log` append (checkpoint record with from/to state, event id, patch, artifact id) (§20, §47)
+- [ ] `node_transition_log` append (checkpoint record with from/to state, event id, patch, artifact id) (§20, §47);
+      `state_patch` stored as canonical EDN text (D3), `local_data` stays JSONB with one canonical EDN↔JSON encoding
 - [ ] `runtime_record` repository (generic profile/domain extension records, §50)
 - [ ] CI: run migrations + tests against a throwaway Postgres
 
@@ -53,6 +59,8 @@ Goal: compiled, immutable, content-addressed execution artifacts (§10, §33–3
 - [ ] Compiler validation pass 2 (hierarchical): invalid parent-child state combinations, parent terminal state with
       non-terminal mandatory children, missing aggregation rules, missing failure propagation policy (§35)
 - [ ] Actionable compiler error format (multi-line explanation + suggested fixes, per §35 example)
+- [ ] Profile packaging as versioned Clojure libraries; compiler snapshots profile specs into the artifact so it is
+      fully self-contained (D12)
 - [ ] Standard `FileBatchTransaction` profile v1: 5-level hierarchy, default lifecycles from §11, chain view steps (§37)
 - [ ] Unit tests: compile the standard profile; each validation rule has a failing-definition test
 
@@ -62,7 +70,8 @@ Exit criteria: `FileBatchTransaction` profile compiles to a stable content-addre
 
 Goal: the core execution loop — event in, validated transition, atomic commit (§14–17, §30–31, §52–55).
 
-- [ ] Transition plan / command model: `state`, `patch`, `emit`, `call`, `store`, `await`, `timeoutAfter` as data (§42)
+- [ ] Transition plan / command model: `state`, `patch`, `emit`, `call`, `store`, `await`, `timeoutAfter` as data (§42);
+      patches are path-based EDN s-exps (assoc-in/dissoc-in style), applied under CAS and logged verbatim (D3)
 - [ ] Deterministic facts context: `transaction-time`, sequential id generation supplied by kernel (§58)
 - [ ] Event ingestion: persist to `event_log` with status, correlation key, causation id (§30, §48)
 - [ ] Event routing: resolve target node via tree id / node id / correlation key per artifact routing rules;
@@ -70,14 +79,17 @@ Goal: the core execution loop — event in, validated transition, atomic commit 
 - [ ] Local transition validation: state + event → transition spec lookup against pinned artifact (§15)
 - [ ] Hierarchical context loading: ancestors, child aggregates, outstanding effects — only what the transition's
       spec declares it needs (§53)
-- [ ] Hierarchical context validation: parent-state constraints on child transitions, child-aggregate constraints on
-      parent transitions, cancellation/completion propagation rules (§15–16)
-- [ ] Aggregation rules: counter/threshold conditions over children participating in transition validity (§17, §55 event-driven parent update)
+- [ ] Hierarchical context validation: declarative constraint vocabulary only (D2) — parent-state allows
+      child-states/transitions, child aggregate conditions, outstanding-effect checks; propagation rules (§15–16)
+- [ ] Aggregation rules: event-driven parent counters (D6) — child events bubble, parent transitions update
+      aggregate counters in own local_data as single writer; counters participate in transition validity (§17, §55)
 - [ ] Kernel transaction: load → validate → execute deterministic handler → apply patch → write transition log,
-      internal events, effect intents, timeouts, outbox — commit atomically (§52)
+      internal events, effect intents, timeouts, outbox — commit atomically (§52); transition log carries
+      context hash + read-set snapshot of the constraint-checked fields (D4)
 - [ ] Rejected-transition handling: recorded, inspectable reason ("Parent Batch is not ENRICHED") (§63)
 - [ ] Internal event loop: committed emitted events feed back through routing (bubbling `ChildCompleted` → parent)
-- [ ] Poison event handling: bounded retries → parked/dead-letter status in `event_log` (§68)
+- [ ] Poison event handling: bounded retries with backoff → PARKED status in `event_log` with error detail;
+      operator resolves via explicit retry/skip events (D7)
 - [ ] Invariant test suite covering the §65 list (no transition without event/artifact/local/hierarchical validation, etc.)
 
 Exit criteria: a multi-level tree advances through parent-child constrained transitions purely via events, atomically, with full transition logs; invalid transitions are rejected with explicit reasons.
@@ -96,11 +108,14 @@ Goal: durable external I/O lifecycle (§23–29, §51).
       `external_request_id` / correlation key) (§28)
 - [ ] Durable external identifiers captured on ack/completion into effect metadata; business ids enter node state via transitions (§28)
 - [ ] Retry semantics by effect state: same idempotency key before ack; resume/poll via external request id after ack;
-      never re-execute COMPLETED (§29); per-effect dispatch/completion retry and uncertainty policy
-- [ ] Store effects: same lifecycle, separate dispatcher performing DB writes + `effect_write_log`, completion event
-      resumes the node (§25)
+      never re-execute COMPLETED (§29)
+- [ ] Per-effect uncertainty policy in effect declarations (D8): `retry-safe` (re-dispatch, same idempotency key),
+      `query` (status-check adapter op keyed by external_request_id, scheduled reconciliation), `manual` (park for operator)
+- [ ] Store effects: same `effect_instance` table with `effect_kind` discriminator (D5), separate dispatcher
+      performing DB writes + `effect_write_log`, completion event resumes the node (§25)
 - [ ] Timeout scheduler: `timeout_schedule` polling → timeout events (effect completion timeout, await timeout) (§27, §42)
-- [ ] Manual intervention events: reprocess/retry/manual-completion modeled as ordinary artifact-validated events (§21)
+- [ ] Manual intervention events: reprocess/retry/manual-completion as ordinary artifact-validated events carrying
+      operator identity + reason into `event_log`; authz left to the deployment (§21, D11)
 - [ ] Tests: idempotent re-dispatch, duplicate-ack tolerance, timeout → retry path, store-effect completion resumes transition
 
 Exit criteria: a node can `call` a fake external system, commit, get acknowledged and completed asynchronously, and advance — with correct behavior under dispatcher crash/retry.
@@ -148,8 +163,9 @@ Goal: prove the platform end-to-end and close the audit loop (§57–58, §67).
 - [ ] Replay v1 — audit replay: reconstruct execution from transition logs and events (§57)
 - [ ] Replay v1 — deterministic replay: re-run operations from recorded inputs, compare output hashes; never re-execute effects (§57)
 - [ ] Investigation replay: explain why a transition was or was not valid from recorded hierarchical context (§57)
-- [ ] Determinism enforcement: restricted SDK interfaces + static/architecture lint for forbidden dependencies
-      (`Instant.now`, `Random`, HTTP clients, threads, env reads, direct JDBC) (§58)
+- [ ] Determinism enforcement (D9): restricted SDK (handlers receive only ctx) verified by replay-comparison tests;
+      static lint for forbidden dependencies (`Instant.now`, `Random`, HTTP clients, threads, env reads, direct JDBC)
+      as best-effort tooling, not a compile gate (§58)
 - [ ] Record operation input/output hashes and hierarchical context hash in transition log to power replay comparison (§47, §57)
 
 Exit criteria: the full §67 scenario list runs in dev mode, is inspectable via CLI, and deterministic replay of a completed tree matches recorded outputs.
@@ -164,21 +180,14 @@ Goal: multi-node correctness and operational readiness (§64, testing phase per 
 - [ ] Restartability drills: resume from latest checkpoint, no revalidation/resubmission of completed work (§20)
 - [ ] Performance sanity: large child sets (aggregation counter strategy from §68), context-loading cost
 - [ ] Observability polish: metrics/structured logs for stuck nodes, effect backlogs, timeout queues (§63)
+- [ ] Multi-version coexistence test: old trees complete on their pinned artifact while new trees run a newer one;
+      no migration mechanism in MVP (D10)
 - [ ] Documentation in `docs/`: architecture overview, operator guide (restart/reprocess), SDK guide
-- [ ] Resolve/record remaining §68 open questions as ADR-style notes in `docs/design/`
 
 Exit criteria: kill-and-restart chaos tests pass; two-node deployment processes the reference workload correctly.
 
 ---
 
-## Open questions to resolve early (from design §68)
+## Resolved design decisions
 
-Decide during the phase where they first bite:
-
-- Phase 2: constraint expressiveness — declarative specs vs Java/Clojure guards vs both
-- Phase 2: profile packaging — library vs artifact module
-- Phase 3: state patches — JSON patch vs typed replacement; how much tree context is captured per transition log
-- Phase 3: aggregation counters — event-driven counters vs recount, locking strategy
-- Phase 4: store effects and external effects — one table (current schema) or two
-- Phase 7: strictness of determinism checks for MVP
-- Phase 8: artifact migration story for long-lived trees
+All §68 open questions are decided and recorded in [docs/design/decisions.md](../design/decisions.md) (D1–D12).
