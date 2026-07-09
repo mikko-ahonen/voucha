@@ -149,13 +149,14 @@ Exit criteria: from the CLI you can compile the standard profile, start dev mode
 
 Goal: the Java-first authoring model from the spec (§36–42), on top of the data-driven core.
 
-- [ ] Java plan builder: `ctx.plan().state(...).patch(...).emit(...).call(...).store(...).await(...).timeoutAfter(...).build()` (§36, §42)
-- [ ] `@Transition(from, on)` annotation scanning → transition specs at compile step (§38)
-- [ ] Typed node context interfaces (e.g. `BatchContext`) backed by `local_data` (§38–41)
-- [ ] Java `ProcessProfile` / `ProfileBuilder` API mirroring the Clojure profile API (§37)
-- [ ] Effect/store-effect declaration factories (`Mainframe.submitBatch(...)`, `EnrichmentStore.write(...)`) producing intents, never I/O (§38, §41)
-- [ ] Java-facing test harness API (`MachineTestHarness.forArtifact(...)`) (§62)
-- [ ] Interop tests: profile + transitions authored in Java compile to the same artifact model and run on the kernel
+- [x] Java plan builder: `ctx.plan().state(...).patch(...).emit(...).call(...).store(...).await(...).timeoutAfter(...).build()` (§36, §42)
+- [x] `@Transition(from, on)` annotation scanning → transition specs at compile step (§38)
+- [x] Typed node context interfaces (e.g. `BatchContext`) backed by `local_data` (§38–41)
+- [x] Java `ProcessProfile` / `ProfileBuilder` API mirroring the Clojure profile API (§37)
+- [x] Effect/store-effect declaration factories (`Mainframe.submitBatch(...)`, `EnrichmentStore.write(...)`) producing intents, never I/O (§38, §41)
+- [x] Java-facing test harness API (§62). *Java handlers are tested through the Clojure harness: `jsdk/scan`
+      yields the same handler map, so one harness covers both languages rather than two that can drift.*
+- [x] Interop tests: profile + transitions authored in Java compile to the same artifact model and run on the kernel
 
 Exit criteria: the §38–41 code samples work essentially verbatim against the real kernel.
 

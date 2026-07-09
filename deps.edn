@@ -12,7 +12,7 @@
 
  :aliases
  {:test
-  {:extra-paths ["tests" "test-resources"]
+  {:extra-paths ["tests" "test-resources" "target/classes"]
    :extra-deps {io.github.cognitect-labs/test-runner
                 {:git/tag "v0.5.1" :git/sha "dfb30dd"}
                 io.zonky.test/embedded-postgres {:mvn/version "2.0.7"}
@@ -20,4 +20,8 @@
                 {:mvn/version "16.2.0"}}
    :main-opts ["-m" "cognitect.test-runner" "-d" "tests"]
    :exec-fn cognitect.test-runner.api/test
-   :exec-args {:dirs ["tests"]}}}}
+   :exec-args {:dirs ["tests"]}}
+
+  :build
+  {:deps {io.github.clojure/tools.build {:mvn/version "0.10.5"}}
+   :ns-default build}}}

@@ -29,6 +29,9 @@ jobs:
           key: ${{ runner.os }}-deps-${{ hashFiles('deps.edn') }}
           restore-keys: ${{ runner.os }}-deps-
 
+      - name: Compile the Java SDK
+        run: clojure -T:build javac
+
       # Tests run against a real PostgreSQL started in-process by Zonky
       # embedded-postgres, so no service container is required.
       - name: Run tests

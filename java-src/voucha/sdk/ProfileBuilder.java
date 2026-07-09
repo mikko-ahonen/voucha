@@ -1,0 +1,83 @@
+package voucha.sdk;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Declare a process profile from Java (design 37).
+ *
+ * <p>Produces the same definition data the Clojure profile API produces. The
+ * compiler snapshots it into the artifact (decision D12), so nothing about the
+ * authoring language survives into the runtime.
+ */
+public final class ProfileBuilder {
+
+    private String name;
+    private String version;
+    private final Map<String, Map<String, Object>> nodeTypes = new LinkedHashMap<>();
+    private String current;
+
+    public ProfileBuilder profile(String name, String version) {
+        this.name = name;
+        this.version = version;
+        return this;
+    }
+
+    public ProfileBuilder nodeType(String type) {
+        current = type;
+        nodeTypes.computeIfAbsent(type, k -> new LinkedHashMap<>())
+                 .putIfAbsent("may-contain", new ArrayList<String>());
+        return this;
+    }
+
+    @SuppressWarnings("unchecked")
+    public ProfileBuilder mayContain(String childType) {
+        ((List<String>) nodeTypes.get(current).get("may-contain")).add(childType);
+        return this;
+    }
+
+    public ProfileBuilder states(String... states) {
+        nodeTypes.get(current).put("states", Arrays.asList(states));
+        return this;
+    }
+
+    public ProfileBuilder initialState(String state) {
+        nodeTypes.get(current).put("initial-state", state);
+        return this;
+    }
+
+    public ProfileBuilder terminalStates(String... states) {
+        nodeTypes.get(current).put("terminal-states", Arrays.asList(states));
+        return this;
+    }
+
+    public ProfileBuilder failureState(String state) {
+        nodeTypes.get(current).put("failure-state", state);
+        return this;
+    }
+
+    public ProfileBuilder mayEmitEffects(String... effects) {
+        nodeTypes.get(current).put("may-emit-effects", Arrays.asList(effects));
+        return this;
+    }
+
+    /** Declare an aggregate counter over children entering the given states. */
+    @SuppressWarnings("unchecked")
+    public ProfileBuilder counter(String counterName, String childType, String... whenChildEnters) {
+        Map<String, Object> counters =
+            (Map<String, Object>) nodeTypes.get(current)
+                .computeIfAbsent("counters", k -> new LinkedHashMap<String, Object>());
+        Map<String, Object> spec = new LinkedHashMap<>();
+        spec.put("child-type", childType);
+        spec.put("when-child-enters", Arrays.asList(whenChildEnters));
+        counters.put(counterName, spec);
+        return this;
+    }
+
+    public String name() { return name; }
+    public String version() { return version; }
+    public Map<String, Map<String, Object>> nodeTypes() { return nodeTypes; }
+}
