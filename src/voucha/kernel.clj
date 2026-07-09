@@ -383,23 +383,30 @@
   "Process pending events until none remain, in separate transactions.
 
   Each event gets its own transaction, so one poisonous event cannot roll back
-  the work of its siblings. Failures retry with backoff and then park (D7)."
+  the work of its siblings. An event that fails is not retried within the same
+  pass: retrying immediately would burn its whole attempt budget in a tight loop
+  and park it, when the cause may be transient -- a sibling holding the parent's
+  lock, say. It is left for the next pass, and parked only once its attempts are
+  exhausted across passes (decision D7)."
   [ds runtime]
-  (loop [outcomes [] guard 0]
-    (when (> guard 10000)
+  (loop [outcomes [] failed #{} guard 0]
+    (when (> guard 100000)
       (throw (ex-info "Event drain did not converge" {:type ::drain-runaway})))
-    (let [pending (db/in-tx [tx ds] (mapv :event-id (event/claim-pending tx 1)))]
-      (if (empty? pending)
+    (let [pending (db/in-tx [tx ds]
+                    (mapv :event-id (event/claim-pending tx (inc (count failed)))))
+          event-id (first (remove failed pending))]
+      (if (nil? event-id)
         outcomes
-        (let [event-id (first pending)
-              outcome (try
+        (let [outcome (try
                         (db/in-tx [tx ds] (process-event! tx runtime event-id))
                         (catch Exception e
                           (db/in-tx [tx ds]
                             (event/record-failure! tx event-id (ex-message e)
                                                    (get-in runtime [:event :max-attempts] 5)))
-                          {:outcome :failed :event-id event-id :error (ex-message e)}))]
-          (recur (conj outcomes (assoc outcome :event-id event-id)) (inc guard)))))))
+                          {:outcome :failed :error (ex-message e)}))]
+          (recur (conj outcomes (assoc outcome :event-id event-id))
+                 (cond-> failed (= :failed (:outcome outcome)) (conj event-id))
+                 (inc guard)))))))
 
 ;; --- tree construction -------------------------------------------------------
 

@@ -181,13 +181,13 @@ Exit criteria: the full §67 scenario list runs in dev mode, is inspectable via 
 
 Goal: multi-node correctness and operational readiness (§64, testing phase per `docs/claude/testing.md`).
 
-- [ ] Integration test suite: crash/restart mid-transition, dispatcher crash after external send (uncertain outcome),
+- [x] Integration test suite: crash/restart mid-transition, dispatcher crash after external send (uncertain outcome),
       concurrent siblings under one parent, parent/child race on aggregation thresholds
-- [ ] Horizontal scaling: two runtime nodes + shared Postgres, DB-backed claiming; no double-dispatch, no double-transition (§64)
-- [ ] Restartability drills: resume from latest checkpoint, no revalidation/resubmission of completed work (§20)
-- [ ] Performance sanity: large child sets (aggregation counter strategy from §68), context-loading cost
+- [x] Horizontal scaling: two runtime nodes + shared Postgres, DB-backed claiming; no double-dispatch, no double-transition (§64)
+- [x] Restartability drills: resume from latest checkpoint, no revalidation/resubmission of completed work (§20)
+- [x] Performance sanity: large child sets (aggregation counter strategy from §68), context-loading cost
 - [ ] Observability polish: metrics/structured logs for stuck nodes, effect backlogs, timeout queues (§63)
-- [ ] Multi-version coexistence test: old trees complete on their pinned artifact while new trees run a newer one;
+- [x] Multi-version coexistence test: old trees complete on their pinned artifact while new trees run a newer one;
       no migration mechanism in MVP (D10)
 - [ ] Documentation in `docs/`: architecture overview, operator guide (restart/reprocess), SDK guide
 
