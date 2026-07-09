@@ -1,0 +1,40 @@
+(ns voucha.test-db
+  "Test fixtures backed by a real PostgreSQL. The kernel's correctness claims
+  (optimistic locking, atomic transitions) are claims about a real database, so
+  the tests use one rather than an in-memory substitute."
+  (:require [voucha.db :as db]
+            [voucha.migrate :as migrate])
+  (:import (io.zonky.test.db.postgres.embedded EmbeddedPostgres)))
+
+(def ^:dynamic *ds* nil)
+
+(defonce ^:private pg (delay (.start (EmbeddedPostgres/builder))))
+
+(def ^:private tables
+  ["effect_write_log" "runtime_record" "timeout_schedule" "outbox"
+   "effect_attempt" "effect_instance" "event_log" "node_transition_log"
+   "state_node" "execution_tree" "execution_artifact"])
+
+(defn with-db
+  "Once-per-namespace fixture: start PostgreSQL and migrate."
+  [f]
+  (let [ds (.getPostgresDatabase ^EmbeddedPostgres @pg)]
+    (migrate/migrate! ds)
+    (binding [*ds* ds]
+      (f))))
+
+(defn clean-db
+  "Per-test fixture: truncate all kernel tables."
+  [f]
+  (db/execute! *ds* [(str "TRUNCATE " (clojure.string/join ", " tables) " CASCADE")])
+  (f))
+
+;; --- convenience builders ----------------------------------------------------
+
+(defn seed-artifact!
+  ([conn] (seed-artifact! conn "artifact-1"))
+  ([conn artifact-id]
+   (db/execute-one! conn
+                    ["INSERT INTO execution_artifact (artifact_id, specs) VALUES (?, ?)
+                      ON CONFLICT DO NOTHING" artifact-id "{}"])
+   artifact-id))

@@ -1,3 +1,5 @@
-.env.local
-.env.claude
-!.claude
+.cpcache/
+target/
+tmp/
+.clj-kondo/.cache/
+.lsp/.cache/

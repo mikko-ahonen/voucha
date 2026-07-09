@@ -29,17 +29,19 @@ park-on-poison (D7), per-effect uncertainty policies (D8), pinned artifacts with
 
 Goal: project skeleton plus the runtime-owned storage model (§43–51).
 
-- [ ] Project scaffolding: `deps.edn`, source/test layout, `tests/` at repo root, version.txt, CHANGES.md
-- [ ] PostgreSQL via docker-compose for dev/test; connection pooling (HikariCP) and config loading
-- [ ] Migration tooling (e.g. migratus) and baseline migration set for the generic tables:
+- [x] Project scaffolding: `deps.edn`, source/test layout, `tests/` at repo root, version.txt, CHANGES.md
+- [x] PostgreSQL for dev/test; connection pooling (HikariCP) and config loading.
+      *Uses Zonky embedded-postgres in-process rather than docker-compose — no Docker dependency, and §61's
+      `txsm dev` local database can reuse it.*
+- [x] Migration tooling (migratus) and baseline migration set for the generic tables:
       `execution_artifact`, `execution_tree`, `state_node`, `node_transition_log`, `event_log`,
       `effect_instance`, `effect_attempt`, `outbox`, `timeout_schedule`, `runtime_record`, `effect_write_log` (§44–51)
-- [ ] Repository layer for `execution_tree` and `state_node`: create tree, create node, load node, load children
-- [ ] Optimistic locking on `state_node` via `lock_version` compare-and-swap update (§54), with a concurrency test proving lost updates are rejected
-- [ ] `node_transition_log` append (checkpoint record with from/to state, event id, patch, artifact id) (§20, §47);
+- [x] Repository layer for `execution_tree` and `state_node`: create tree, create node, load node, load children, ancestors
+- [x] Optimistic locking on `state_node` via `lock_version` compare-and-swap update (§54), with a concurrency test proving lost updates are rejected
+- [x] `node_transition_log` append (checkpoint record with from/to state, event id, patch, artifact id) (§20, §47);
       `state_patch` stored as canonical EDN text (D3), `local_data` stays JSONB with one canonical EDN↔JSON encoding
-- [ ] `runtime_record` repository (generic profile/domain extension records, §50)
-- [ ] CI: run migrations + tests against a throwaway Postgres
+- [x] `runtime_record` repository (generic profile/domain extension records, §50)
+- [x] CI: run migrations + tests against a real Postgres
 
 Exit criteria: can create a tree with nodes, mutate a node under optimistic locking, and see the transition log row — all under one DB transaction.
 
