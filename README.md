@@ -9,15 +9,31 @@ Clojure
 
 ## Key Commands
 
+```bash
+clojure -T:build javac    # compile the Java SDK sources
+clojure -M:test           # run the suite (starts PostgreSQL in-process)
+clojure -M -m voucha.cli  # the txsm CLI
+```
 
 ## Structure
 
 ```
 voucha/
+├── src/voucha/         # kernel, compiler, dispatchers, SDK, CLI
+├── java-src/           # Java SDK sources and example handlers
+├── resources/migrations/
 ├── docs/               # Documentation
-
 └── tests/              # Test suites
 ```
+
+## Documentation
+
+- [docs/architecture.md](docs/architecture.md) — how the system fits together
+- [docs/sdk-guide.md](docs/sdk-guide.md) — writing processes in Clojure or Java
+- [docs/operator-guide.md](docs/operator-guide.md) — inspection, intervention, restart
+- [docs/design/voucha-design.md](docs/design/voucha-design.md) — the specification
+- [docs/design/decisions.md](docs/design/decisions.md) — resolved open questions (D1–D12)
+- [docs/implementation/plan.md](docs/implementation/plan.md) — implementation plan
 
 
 ## File Locations

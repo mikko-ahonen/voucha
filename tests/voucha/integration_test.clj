@@ -12,6 +12,7 @@
             [voucha.example.batch :as app]
             [voucha.fake :as fake]
             [voucha.kernel :as kernel]
+            [voucha.metrics]
             [voucha.profiles.file-batch-transaction :as fbt]
             [voucha.repo.artifact :as artifact]
             [voucha.repo.effect :as effect]
@@ -335,3 +336,52 @@
     (is (= "ENRICHED" (state-of "B1")))
     (is (empty? (db/in-tx [tx *ds*] (event/claim-pending tx 10)))
         "settle leaves no unprocessed events")))
+
+;; --- observability ------------------------------------------------------------------------
+
+(deftest metrics-report-what-an-operator-must-act-on
+  (let [store (fake/store-adapter [{:throw "store down"}])
+        r (rt {:store store})]
+    (batch-with-transactions! r 1)
+    (db/in-tx [tx *ds*]
+      (kernel/submit-event! tx {:event-id "en" :tree-id tree-id :target-node-id "TX0"
+                                :event-type "TransactionEnrichmentCompleted" :payload {}}))
+    (kernel/drain! *ds* r)
+    (db/in-tx [tx *ds*]
+      (kernel/submit-event! tx {:event-id "st" :tree-id tree-id :target-node-id "B1"
+                                :event-type "BatchEnrichmentStoreRequested"}))
+    (kernel/drain! *ds* r)
+    (dispatcher/run-once! *ds* r)
+
+    (let [snap (db/in-tx [tx *ds*] (voucha.metrics/snapshot tx))]
+      (is (zero? (:event-backlog snap)))
+      (is (zero? (:parked-events snap)))
+      (testing "the failing store effect shows in the backlog"
+        (let [[b] (:effect-backlog snap)]
+          (is (= "enrichment.store" (:effect-name b)))
+          (is (= "DISPATCH_FAILED" (:status b)))
+          (is (= 1 (:count b))))))
+
+    (testing "an uncertain effect awaiting an operator is listed separately"
+      (db/in-tx [tx *ds*]
+        (db/execute-one! tx ["UPDATE effect_instance SET uncertainty_policy = 'manual'"]))
+      (Thread/sleep 60)
+      (dispatcher/run-once! *ds* r)
+      (is (= 1 (count (db/in-tx [tx *ds*] (voucha.metrics/uncertain-effects tx))))))
+
+    (testing "a parked event is reported with its error"
+      ;; B1 is ENRICHMENT_STORING, so EnrichmentStoreFailed has a transition to
+      ;; run -- and a handler that always throws parks it.
+      (let [broken (assoc r :handlers (assoc app/handlers 'batch/failed
+                                             (fn [_ _] (throw (RuntimeException. "boom")))))]
+        (db/in-tx [tx *ds*]
+          (kernel/submit-event! tx {:event-id "p" :tree-id tree-id :target-node-id "B1"
+                                    :event-type "EnrichmentStoreFailed"}))
+        (dotimes [_ 6] (kernel/drain! *ds* broken))
+        (let [parked (db/in-tx [tx *ds*] (voucha.metrics/parked-events tx))]
+          (is (= 1 (count parked)))
+          (is (re-find #"boom" (:last-error (first parked)))))))
+
+    (testing "the health snapshot renders as one structured log line"
+      (is (re-find #":metric \"voucha.health\""
+                   (voucha.metrics/log-line (db/in-tx [tx *ds*] (voucha.metrics/snapshot tx))))))))

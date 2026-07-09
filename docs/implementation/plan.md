@@ -187,10 +187,10 @@ Goal: multi-node correctness and operational readiness (§64, testing phase per 
 - [x] Horizontal scaling: two runtime nodes + shared Postgres, DB-backed claiming; no double-dispatch, no double-transition (§64)
 - [x] Restartability drills: resume from latest checkpoint, no revalidation/resubmission of completed work (§20)
 - [x] Performance sanity: large child sets (aggregation counter strategy from §68), context-loading cost
-- [ ] Observability polish: metrics/structured logs for stuck nodes, effect backlogs, timeout queues (§63)
+- [x] Observability polish: metrics/structured logs for stuck nodes, effect backlogs, timeout queues (§63)
 - [x] Multi-version coexistence test: old trees complete on their pinned artifact while new trees run a newer one;
       no migration mechanism in MVP (D10)
-- [ ] Documentation in `docs/`: architecture overview, operator guide (restart/reprocess), SDK guide
+- [x] Documentation in `docs/`: architecture overview, operator guide (restart/reprocess), SDK guide
 
 Exit criteria: kill-and-restart chaos tests pass; two-node deployment processes the reference workload correctly.
 
