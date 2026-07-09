@@ -122,6 +122,122 @@
               tree-id node-id tree-id tree-id]
              (vec terminal-statuses)))))
 
+(defn claim-dispatchable!
+  "Claim effects ready for dispatch and move them to DISPATCHING in the same
+  statement, so two workers cannot claim the same effect (design 64).
+
+  A DISPATCH_FAILED effect becomes dispatchable again once its backoff expires."
+  [conn now n]
+  (mapv ->effect
+        (db/execute!
+         conn
+         ["UPDATE effect_instance SET status = ?, updated_at = now()
+            WHERE effect_instance_id IN (
+              SELECT effect_instance_id FROM effect_instance
+               WHERE (status = ?
+                      OR (status = ? AND next_attempt_at IS NOT NULL AND next_attempt_at <= ?))
+               ORDER BY created_at
+               LIMIT ?
+               FOR UPDATE SKIP LOCKED)
+            RETURNING *"
+          status-dispatching status-created status-dispatch-failed now n])))
+
+(defn claim-reconcilable!
+  "Claim effects whose outcome is unknown and whose policy says to ask.
+
+  These sit in DISPATCHED -- the honest state for 'we may have sent it' -- and
+  must never re-enter the dispatch path, because the external system may already
+  be holding the request (design 29)."
+  [conn now n]
+  (mapv ->effect
+        (db/execute!
+         conn
+         ["SELECT * FROM effect_instance
+            WHERE status = ? AND uncertainty_policy = 'query'
+              AND next_attempt_at IS NOT NULL AND next_attempt_at <= ?
+            ORDER BY next_attempt_at
+            LIMIT ?
+            FOR UPDATE SKIP LOCKED" status-dispatched now n])))
+
+(defn schedule-reconciliation!
+  "The request may or may not have landed. Record that, arm a backoff, and leave
+  the effect in DISPATCHED so only the query path can pick it up."
+  [conn effect-instance-id next-attempt-at error]
+  (db/execute-one!
+   conn
+   ["UPDATE effect_instance
+       SET status = ?, retry_count = retry_count + 1,
+           next_attempt_at = ?, failure_payload = ?, updated_at = now()
+     WHERE effect_instance_id = ?"
+    status-dispatched next-attempt-at
+    (codec/->jsonb {:error error :uncertain true}) effect-instance-id]))
+
+(defn record-attempt!
+  [conn {:keys [attempt-id effect-instance-id attempt-no status external-request-id
+                response-payload error-detail]}]
+  (db/execute-one!
+   conn
+   ["INSERT INTO effect_attempt
+      (attempt_id, effect_instance_id, attempt_no, status, external_request_id,
+       response_payload, error_detail, finished_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, now())
+     ON CONFLICT (effect_instance_id, attempt_no) DO NOTHING"
+    attempt-id effect-instance-id attempt-no status external-request-id
+    (some-> response-payload codec/->jsonb) error-detail]))
+
+(defn attempts
+  [conn effect-instance-id]
+  (mapv (fn [row] {:attempt-id (:attempt_id row)
+                   :attempt-no (:attempt_no row)
+                   :status (:status row)
+                   :error-detail (:error_detail row)})
+        (db/execute! conn ["SELECT * FROM effect_attempt WHERE effect_instance_id = ?
+                            ORDER BY attempt_no" effect-instance-id])))
+
+(defn schedule-retry!
+  "Mark a dispatch failure and arm a backoff. Retry is only ever safe before
+  acknowledgement, or under an idempotency key (design 29)."
+  [conn effect-instance-id next-attempt-at error]
+  (db/execute-one!
+   conn
+   ["UPDATE effect_instance
+       SET status = ?, retry_count = retry_count + 1,
+           next_attempt_at = ?, failure_payload = ?, updated_at = now()
+     WHERE effect_instance_id = ?"
+    status-dispatch-failed next-attempt-at
+    (codec/->jsonb {:error error}) effect-instance-id]))
+
+(defn park-uncertain!
+  "An effect whose outcome is unknown and whose policy forbids both blind retry
+  and status query. It stops here until an operator resolves it: resubmitting
+  could double-post, and giving up could lose the work."
+  [conn effect-instance-id error]
+  (db/execute-one!
+   conn
+   ["UPDATE effect_instance
+       SET status = ?, next_attempt_at = NULL, failure_payload = ?, updated_at = now()
+     WHERE effect_instance_id = ?"
+    status-dispatch-failed
+    (codec/->jsonb {:error error :uncertain true :requires-operator true})
+    effect-instance-id]))
+
+(defn write-logged!
+  "Record a store-effect write. The unique index makes a repeated write of the
+  same (effect, target, record-key) a no-op, which is what makes store effects
+  safe to retry (design 25)."
+  [conn {:keys [write-id effect-instance-id target record-key payload]}]
+  (db/execute-one!
+   conn
+   ["INSERT INTO effect_write_log (write_id, effect_instance_id, target, record_key, payload_hash)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT (effect_instance_id, target, record_key) DO NOTHING"
+    write-id effect-instance-id target record-key (codec/content-hash payload)]))
+
+(defn writes
+  [conn effect-instance-id]
+  (db/execute! conn ["SELECT * FROM effect_write_log WHERE effect_instance_id = ?"
+                     effect-instance-id]))
+
 (defn set-status!
   ([conn effect-instance-id status] (set-status! conn effect-instance-id status nil))
   ([conn effect-instance-id status extra]

@@ -35,6 +35,8 @@
      :operator-reason (:operator_reason row)}))
 
 (defn insert!
+  "Insert an event. Idempotent on event_id: a dispatcher that crashes after the
+  external call and retries cannot deliver the same acknowledgement twice."
   [conn {:keys [event-id tree-id target-node-id event-type artifact-id correlation-key
                 causation-id payload status operator-id operator-reason]
          :or {payload {} status status-received}}]
@@ -43,7 +45,8 @@
    ["INSERT INTO event_log
       (event_id, tree_id, target_node_id, event_type, artifact_id, correlation_key,
        causation_id, payload, status, operator_id, operator_reason)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (event_id) DO NOTHING"
     event-id tree-id target-node-id event-type artifact-id correlation-key
     causation-id (codec/->jsonb payload) status operator-id operator-reason])
   event-id)

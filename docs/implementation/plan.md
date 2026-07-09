@@ -103,25 +103,27 @@ Exit criteria: a multi-level tree advances through parent-child constrained tran
 
 Goal: durable external I/O lifecycle (§23–29, §51).
 
-- [ ] `effect_instance` creation from transition plans: idempotency key, correlation key, request payload + hash (§49)
-- [ ] Effect lifecycle state machine: CREATED → DISPATCHING → DISPATCHED → ACKNOWLEDGED → COMPLETED, plus
+- [x] `effect_instance` creation from transition plans: idempotency key, correlation key, request payload + hash (§49)
+- [x] Effect lifecycle state machine: CREATED → DISPATCHING → DISPATCHED → ACKNOWLEDGED → COMPLETED, plus
       DISPATCH_FAILED / FAILED / TIMED_OUT / CANCELLED (§27)
-- [ ] Outbox writer inside kernel transaction; outbox dispatcher process (poll → claim → hand to adapter) (§26, §51)
-- [ ] Effect dispatcher worker: claim via DB, invoke adapter, record `effect_attempt`, emit
+- [x] Outbox writer inside kernel transaction; outbox dispatcher process (poll → claim → hand to adapter) (§26, §51)
+- [x] Effect dispatcher worker: claim via DB, invoke adapter, record `effect_attempt`, emit
       `EffectDispatched`/`EffectAcknowledged`/`EffectCompleted`/`EffectFailed` as events into the kernel (§30)
-- [ ] Adapter SPI: sync-ack adapters and async completion (callback/queue response correlated via
+- [x] Adapter SPI: sync-ack adapters and async completion (callback/queue response correlated via
       `external_request_id` / correlation key) (§28)
-- [ ] Durable external identifiers captured on ack/completion into effect metadata; business ids enter node state via transitions (§28)
-- [ ] Retry semantics by effect state: same idempotency key before ack; resume/poll via external request id after ack;
+- [x] Durable external identifiers captured on ack/completion into effect metadata; business ids enter node state via transitions (§28)
+- [x] Retry semantics by effect state: same idempotency key before ack; resume/poll via external request id after ack;
       never re-execute COMPLETED (§29)
-- [ ] Per-effect uncertainty policy in effect declarations (D8): `retry-safe` (re-dispatch, same idempotency key),
-      `query` (status-check adapter op keyed by external_request_id, scheduled reconciliation), `manual` (park for operator)
-- [ ] Store effects: same `effect_instance` table with `effect_kind` discriminator (D5), separate dispatcher
+- [x] Per-effect uncertainty policy in effect declarations (D8): `retry-safe` (re-dispatch, same idempotency key),
+      `query` (status-check adapter op keyed by external_request_id, scheduled reconciliation), `manual` (park for operator).
+      *An uncertain `query`-policy effect moves to DISPATCHED — the honest state for "we may have sent it" — and is
+      claimed only by the reconciliation path, which calls `query-status` and never `dispatch`.*
+- [x] Store effects: same `effect_instance` table with `effect_kind` discriminator (D5), separate dispatcher
       performing DB writes + `effect_write_log`, completion event resumes the node (§25)
-- [ ] Timeout scheduler: `timeout_schedule` polling → timeout events (effect completion timeout, await timeout) (§27, §42)
-- [ ] Manual intervention events: reprocess/retry/manual-completion as ordinary artifact-validated events carrying
+- [x] Timeout scheduler: `timeout_schedule` polling → timeout events (effect completion timeout, await timeout) (§27, §42)
+- [x] Manual intervention events: reprocess/retry/manual-completion as ordinary artifact-validated events carrying
       operator identity + reason into `event_log`; authz left to the deployment (§21, D11)
-- [ ] Tests: idempotent re-dispatch, duplicate-ack tolerance, timeout → retry path, store-effect completion resumes transition
+- [x] Tests: idempotent re-dispatch, duplicate-ack tolerance, timeout → retry path, store-effect completion resumes transition
 
 Exit criteria: a node can `call` a fake external system, commit, get acknowledged and completed asynchronously, and advance — with correct behavior under dispatcher crash/retry.
 
