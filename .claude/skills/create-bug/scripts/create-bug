@@ -1,0 +1,2 @@
+#!/bin/bash
+exec python3 .claude/skills/_lib/gitea-cli create-bug "$@"
