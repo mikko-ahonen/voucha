@@ -5,6 +5,7 @@
   machine (design 13). Each is guarded by optimistic locking on lock_version
   (design 54), which lets siblings advance in parallel while making a parent the
   serialised single writer of its own aggregate counters (decision D6)."
+  (:refer-clojure :exclude [ancestors])
   (:require [next.jdbc :as jdbc]
             [voucha.codec :as codec]
             [voucha.db :as db]))

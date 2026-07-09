@@ -49,22 +49,22 @@ Exit criteria: can create a tree with nodes, mutate a node under optimistic lock
 
 Goal: compiled, immutable, content-addressed execution artifacts (§10, §33–35, §37).
 
-- [ ] Artifact data model: `ArtifactManifest`, `NodeTypeSpec`, `LocalStateSpec`, `TransitionSpec`, `HierarchySpec`,
+- [x] Artifact data model: `ArtifactManifest`, `NodeTypeSpec`, `LocalStateSpec`, `TransitionSpec`, `HierarchySpec`,
       `ContextConstraintSpec`, `AggregationRuleSpec`, `OperationSpec`, `EffectSpec`, `StoreEffectSpec`,
       `EventRoutingSpec`, `ChainViewSpec` (§34) — as validated Clojure specs/schemas
-- [ ] Profile definition API: node type hierarchy (`mayContain`), default states, terminal states, transition templates,
+- [x] Profile definition API: node type hierarchy (`mayContain`), default states, terminal states, transition templates,
       chain view steps (§10, §37)
-- [ ] Compiler skeleton: profile + domain definitions → artifact; `artifact_id = sha256(compiled specs)` (§34)
-- [ ] Artifact persistence and load-by-id (`execution_artifact` table); trees pin their artifact id (§33)
-- [ ] Compiler validation pass 1: unknown node types/states, duplicate transitions, unreachable states,
+- [x] Compiler skeleton: profile + domain definitions → artifact; `artifact_id = sha256(compiled specs)` (§34)
+- [x] Artifact persistence and load-by-id (`execution_artifact` table); trees pin their artifact id (§33)
+- [x] Compiler validation pass 1: unknown node types/states, duplicate transitions, unreachable states,
       ambiguous event routes, missing versions/idempotency/correlation keys (§35)
-- [ ] Compiler validation pass 2 (hierarchical): invalid parent-child state combinations, parent terminal state with
+- [x] Compiler validation pass 2 (hierarchical): invalid parent-child state combinations, parent terminal state with
       non-terminal mandatory children, missing aggregation rules, missing failure propagation policy (§35)
-- [ ] Actionable compiler error format (multi-line explanation + suggested fixes, per §35 example)
-- [ ] Profile packaging as versioned Clojure libraries; compiler snapshots profile specs into the artifact so it is
+- [x] Actionable compiler error format (multi-line explanation + suggested fixes, per §35 example)
+- [x] Profile packaging as versioned Clojure libraries; compiler snapshots profile specs into the artifact so it is
       fully self-contained (D12)
-- [ ] Standard `FileBatchTransaction` profile v1: 5-level hierarchy, default lifecycles from §11, chain view steps (§37)
-- [ ] Unit tests: compile the standard profile; each validation rule has a failing-definition test
+- [x] Standard `FileBatchTransaction` profile v1: 5-level hierarchy, default lifecycles from §11, chain view steps (§37)
+- [x] Unit tests: compile the standard profile; each validation rule has a failing-definition test
 
 Exit criteria: `FileBatchTransaction` profile compiles to a stable content-addressed artifact; bad definitions fail with specific errors.
 

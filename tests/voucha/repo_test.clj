@@ -2,7 +2,9 @@
   "Phase 1 persistence tests: tree/node repositories, optimistic locking,
   transition-log checkpoints, and runtime records."
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
+            [voucha.compiler]
             [voucha.db :as db]
+            [voucha.profiles.file-batch-transaction]
             [voucha.patch :as patch]
             [voucha.repo.artifact :as artifact]
             [voucha.repo.node :as node]
@@ -37,6 +39,17 @@
       (artifact/insert! tx {:artifact-id "a1" :specs specs :profile-name "p" :profile-version "v1"})
       (is (= specs (:specs (artifact/fetch tx "a1"))))
       (is (= 1 (:n (db/execute-one! tx ["SELECT COUNT(*) AS n FROM execution_artifact"])))))))
+
+(deftest compiled-artifact-round-trips-through-the-database
+  (db/in-tx [tx *ds*]
+    (let [a (voucha.compiler/compile-definition voucha.profiles.file-batch-transaction/definition)]
+      (artifact/insert! tx a)
+      (let [loaded (artifact/fetch tx (:artifact-id a))]
+        (is (= (:specs a) (:specs loaded))
+            "specs survive canonical EDN storage without loss")
+        (is (= "file-batch-transaction" (:profile-name loaded)))
+        (is (= (:artifact-id a)
+               (get-in loaded [:specs :manifest :artifact-id])))))))
 
 (deftest tree-and-node-round-trip
   (db/in-tx [tx *ds*]

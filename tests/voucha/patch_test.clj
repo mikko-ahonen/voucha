@@ -53,4 +53,23 @@
           b (array-map :a 1 :b 2)]
       (is (not= (pr-str a) (pr-str b)) "precondition: naive printing differs")
       (is (= (codec/canonical-edn a) (codec/canonical-edn b)))
-      (is (= (codec/content-hash a) (codec/content-hash b))))))
+      (is (= (codec/content-hash a) (codec/content-hash b)))))
+
+  (testing "mixed key types are orderable"
+    (is (string? (codec/canonical-edn {:a 1 "b" 2 3 :c})))))
+
+(deftest canonical-edn-is-lossless
+  ;; Regression: canonical encoding once flattened sets to vectors, so an
+  ;; artifact read back from execution_artifact was not equal to the artifact
+  ;; that was compiled -- silently breaking content addressing on reload.
+  (testing "sets survive the round trip as sets"
+    (let [x {:events #{"A" "B"} :effects {"e" {:kind :external}}}]
+      (is (= x (codec/read-edn (codec/canonical-edn x))))))
+
+  (testing "nested collections survive"
+    (let [x {:a [1 2 {:b #{:x :y}}] :c {"k" ["v"]}}]
+      (is (= x (codec/read-edn (codec/canonical-edn x))))))
+
+  (testing "set element order does not affect the hash"
+    (is (= (codec/content-hash #{"A" "B" "C"})
+           (codec/content-hash #{"C" "A" "B"})))))

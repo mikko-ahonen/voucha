@@ -12,13 +12,20 @@
   (:import (java.security MessageDigest)
            (org.postgresql.util PGobject)))
 
+(def ^:private by-printed-form
+  (fn [a b] (compare (pr-str a) (pr-str b))))
+
 (defn- canonical
-  "Recursively replace maps with sorted maps and sets with sorted vectors so
-  that printing is stable regardless of insertion order."
+  "Recursively re-sort unordered collections so that printing is stable
+  regardless of insertion order.
+
+  Sets become sorted sets rather than vectors: canonical encoding must be
+  lossless, because artifacts are stored as canonical EDN and read back."
   [x]
   (cond
-    (map? x) (into (sorted-map) (map (fn [[k v]] [k (canonical v)])) x)
-    (set? x) (mapv canonical (sort-by pr-str x))
+    (map? x) (into (sorted-map-by by-printed-form)
+                   (map (fn [[k v]] [k (canonical v)])) x)
+    (set? x) (into (sorted-set-by by-printed-form) (map canonical) x)
     (vector? x) (mapv canonical x)
     (seq? x) (map canonical x)
     :else x))
