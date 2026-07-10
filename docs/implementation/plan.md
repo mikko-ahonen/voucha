@@ -134,13 +134,19 @@ Goal: make the platform testable and inspectable (§56, §59–63).
 - [x] Test harness: `givenTree` (declarative tree/state setup) → `whenEvent` → `expectState` / `expectRejectedTransition` /
       `expectEffect` / `expectAwait` (§62)
 - [x] Fake effect dispatcher and fake store dispatcher with scripted ack/completion/failure/timeout (§61)
-- [x] Local dev runtime: kernel + Postgres + in-memory queue + fakes + admin API in one process (`dev` mode) (§61)
+- [ ] Local dev runtime: kernel + Postgres + fakes + admin API in one process (`dev` mode) (§61).
+      *Corrected by the 2026-07-09 audit (F4): the components exist as libraries
+      (`runtime/start-workers!`, embedded Postgres, fake adapters) but no `dev` command assembles them
+      and there is no admin API. Remediation in Phase 9.*
 - [x] Simulation controls: inject acknowledgement, completion, failure, timeout, manual intervention (§61)
 - [x] Inspection/query API: tree state, node states, allowed next events, blocked transitions with failing constraint,
       outstanding effects, external request ids, transition/event/effect history (§63)
 - [x] Chain view projection: profile-defined chain steps derived from node/effect states and aggregation rules,
       with per-step progress counts (§19, §56)
-- [x] CLI: `init`, `compile`, `dev`, `send-event`, `inspect`, `history`, `graph`, `chain`, `profiles` (§60)
+- [x] CLI: `compile`, `send-event`, `inspect`, `why`, `history`, `graph`, `chain`, `profiles`, `replay`, `verify` (§60)
+- [ ] CLI: `init` and `dev` (§60).
+      *Corrected by the 2026-07-09 audit (F4): these two commands were claimed but never built.
+      Remediation in Phase 9.*
 - [x] Graph export of the compiled machine (DOT or similar) (§60)
 
 Exit criteria: from the CLI you can compile the standard profile, start dev mode, send events, watch the chain view advance, and answer "why is this node stuck?" (§63).
@@ -199,3 +205,124 @@ Exit criteria: kill-and-restart chaos tests pass; two-node deployment processes 
 ## Resolved design decisions
 
 All §68 open questions are decided and recorded in [docs/design/decisions.md](../design/decisions.md) (D1–D12).
+
+---
+
+## Phase 9 — Audit Remediation
+
+Goal: close the findings of the design audit ([tmp/design-audit-2026-07-09.md](../../tmp/design-audit-2026-07-09.md)),
+in the audit's recommended order. F1 and F2 have runtime consequences; F5 is a validation hole;
+F4 restores the claimed CLI surface; F7 is documentation; F3/F6/F8 become tickets, not code.
+
+### F1 — Lock hierarchical constraint reads (§54) — correctness
+
+A transition validated against a parent's state can commit after that parent has concurrently moved,
+because ancestor reads take no lock and nothing re-validates their versions at commit. The incidental
+protection from counter CAS only covers transitions whose from/to states are counted.
+
+- [ ] Reproduce the race as a failing test first: hold a kernel transaction open after constraint
+      evaluation (Attempt `CREATED→DISPATCHING` under Operation not-CANCELLED), commit a concurrent
+      `OperationCancelled`, and assert the attempt must NOT end up DISPATCHING under a CANCELLED
+      operation. Use two real connections and a latch, as the optimistic-lock tests do.
+- [ ] Lock ancestors read by constraints: in `load-context`, when a transition's constraints read
+      ancestor state, load those rows with `SELECT ... FOR SHARE` so a concurrent parent transition
+      (which updates the row under CAS) blocks until the child commits, and vice versa.
+      *Preferred over CAS-bumping the parent's `lock_version`: a bump would serialise sibling
+      transitions that merely read the same parent, destroying the parallel-siblings property
+      (§54); FOR SHARE lets concurrent readers proceed and only conflicts reader-vs-writer.*
+- [ ] Extend the same guarantee to `parent-state-allows-child?`: the parent row it consults must be
+      the FOR SHARE-loaded one from context, never a separate unlocked read.
+- [ ] Deadlock note in `kernel.clj`: locks are always taken child-then-ancestor, upward; document why
+      the ordering is consistent (a transition never locks another node's descendants).
+- [ ] Concurrency test: N sibling transitions under one parent proceed in parallel (FOR SHARE does
+      not serialise readers) — guard against the fix quietly reintroducing a bottleneck.
+
+Exit criteria: the race test fails on the old kernel, passes on the new one; the parallel-siblings
+test shows no serialisation; full suite green.
+
+### F2 — Complete the effect lifecycle (§27, §16)
+
+`COMPLETION_TIMED_OUT`/`CANCELLED` have no writers, `effect_instance.timeout_at` is never populated or
+scanned, and a node that fails leaves its outstanding effects stranded forever.
+
+- [ ] Cancel outstanding effects on owner terminality: when `persist-plan!` moves a node to a terminal
+      state, resolve the node's non-terminal effects — `CREATED`/`DISPATCH_FAILED` → `CANCELLED`
+      (nothing external happened, or the failure is known); `DISPATCHED`/`ACKNOWLEDGED` → `CANCELLED`
+      with `failure_payload` recording prior status and `requires-operator` when the external system
+      may hold work (the external side is NOT assumed undone). Record each cancellation in
+      `effect_attempt` so the history says why.
+- [ ] Effect-level completion timeout: add optional `:completion-timeout-ms` (+ `:timeout-event`) to
+      effect declarations; compiler validates the event is declared. `persist-plan!` populates
+      `timeout_at`; a dispatcher scan moves `DISPATCHED`/`ACKNOWLEDGED` effects past `timeout_at` to
+      `TIMED_OUT` and emits the timeout event (§27: acknowledged-but-never-completed is its own path,
+      distinct from the transition-level `timeout_schedule`).
+- [ ] Cancelled/timed-out effects leave the metrics backlog (they are terminal) but surface in a new
+      `metrics/unresolved-external-work` list when `requires-operator` is set — an operator must still
+      reconcile work the external system may hold.
+- [ ] Declare `:completion-timeout-ms` on `mainframe.submitBatch` in the standard profile as the
+      reference use.
+- [ ] Tests: batch timeout → FAILED cancels its DISPATCHED submit effect with operator flag;
+      acknowledged effect past `timeout_at` → `TIMED_OUT` + event drives the node; `deliver-callback!`
+      to a cancelled effect is refused as already-terminal.
+
+Exit criteria: no test scenario leaves a non-terminal effect owned by a terminal node; full suite green.
+
+### F5 — Validate plan emissions against the artifact (§31, §65)
+
+- [ ] `validate-plan-against-artifact!` rejects a plan whose `:emit` contains an event type not in the
+      artifact's `:events` (undeclared events currently flow straight into `event_log`).
+- [ ] Validate `emit-to`: the target node must exist in the tree, and the event type must be declared;
+      reject otherwise. Downward commands to a child created *in the same plan* must pass (validate
+      against plan `:child` entries as well as persisted nodes).
+- [ ] Compiler: warn-level check that a transition's runtime-observable emissions (`:emit` on the
+      spec) name events some route or transition can consume — an emitted event nothing listens to is
+      almost always a typo. (Warning, not error: fire-and-forget audit events are legitimate.)
+- [ ] Tests: handler emitting an undeclared event aborts the transition atomically; `emit-to` to a
+      nonexistent node aborts; `emit-to` to a same-plan child succeeds (regression: `tx-post` does
+      exactly this).
+
+Exit criteria: a plan cannot introduce an event type the artifact never declared; full suite green.
+
+### F4 — `txsm init` and `txsm dev` (§60, §61)
+
+- [ ] `txsm dev`: start embedded Postgres (promote the Zonky dependency into a `:dev` alias), run
+      migrations, compile a definition var given on the command line, register its handlers, start
+      kernel + dispatcher workers with fake adapters for any effect lacking a real one, and print the
+      JDBC URL so `txsm inspect`/`send-event`/`chain` work against the running instance.
+- [ ] Minimal admin API in dev mode (§61): HTTP GET tree/node/why/chain + POST event, as a thin JSON
+      wrapper over `voucha.inspect`/`kernel/submit-event!`. No auth (D11: deployment's concern);
+      binds to localhost.
+- [ ] Simulation controls in dev mode: expose `deliver-callback!` and `fire-due-timeouts!` through the
+      admin API so acknowledgement/completion/failure/timeout can be injected without a REPL (§61's
+      simulation list).
+- [ ] `txsm init`: scaffold a project — `deps.edn` depending on voucha, a definition stub extending
+      the standard profile, a handlers namespace stub, and a smoke test using the harness.
+- [ ] E2E test: `txsm dev` boots, accepts an event over the admin API, advances a node, answers `why`.
+
+Exit criteria: the §61 checklist is demonstrable end-to-end from a fresh `txsm init` project.
+
+### F7 — Update decisions.md D6 (documentation)
+
+- [ ] Rewrite D6 to describe the implemented mechanism: the kernel folds a child's state change into
+      its parent's counters inside the child's own transaction (membership-based, decrement on exit);
+      bubbled events trigger parent *transitions*, never counter maintenance. Record the original
+      event-driven wording as superseded, with the reason (a handler that emits nothing left counters
+      stale forever).
+- [ ] Cross-link D6 to the F1 fix once landed (counter CAS and FOR SHARE are the two halves of §54).
+
+### F3 / F6 / F8 — file as tickets (scope decisions, not defects)
+
+- [ ] Ticket (enhancement, prio-medium): first-class versioned Operations — `OperationSpec` in the
+      artifact, handler implementation hashing, populate `operation_inputs_hash`/`operation_outputs`,
+      compiler check "missing operation version" (§8, §22, §33–35, §63; audit F3).
+- [ ] Ticket (enhancement, prio-low): per-effect retry policy — declared dispatch retry count/backoff
+      and completion retry on the effect, superseding global dispatcher config (§29; audit F6).
+- [ ] Ticket (enhancement, prio-low): F8 leftovers — populate or drop the three unused
+      `external_*_id` columns; correlation-key routing for general inbound events; per-step chain
+      restart policy; profile packaging as versioned libraries (D12 nuance).
+
+Exit criteria: three tickets exist via `.claude/skills/create-enhancement`, each carrying the audit
+section it traces to.
+
+Phase exit criteria: F1/F2/F5 landed with the failing-test-first discipline (each fix preceded by a
+red test), F4 demonstrable, decisions.md current, tickets filed, full suite green, CHANGES.md updated.
