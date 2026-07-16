@@ -15,6 +15,12 @@
    "effect_attempt" "effect_instance" "event_log" "node_transition_log"
    "state_node" "execution_tree" "execution_artifact"])
 
+(defn jdbc-url
+  "The embedded server's JDBC URL. A separate process (the kill/restart drill)
+  connects to the same real PostgreSQL over TCP through this."
+  []
+  (.getJdbcUrl ^EmbeddedPostgres @pg "postgres" "postgres"))
+
 (defn with-db
   "Once-per-namespace fixture: start PostgreSQL and migrate."
   [f]

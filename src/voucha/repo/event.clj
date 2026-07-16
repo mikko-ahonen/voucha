@@ -32,28 +32,46 @@
      :attempt-count (:attempt_count row)
      :last-error (:last_error row)
      :operator-id (:operator_id row)
-     :operator-reason (:operator_reason row)}))
+     :operator-reason (:operator_reason row)
+     :actor (:actor row)
+     :claims (codec/<-jsonb (:claims row))}))
 
 (defn insert!
   "Insert an event. Idempotent on event_id: a dispatcher that crashes after the
-  external call and retries cannot deliver the same acknowledgement twice."
+  external call and retries cannot deliver the same acknowledgement twice.
+
+  `actor`/`claims` are what Level-1 edge auth resolved (design: testing-api.md);
+  the internal emits and callbacks that also call this leave them nil."
   [conn {:keys [event-id tree-id target-node-id event-type artifact-id correlation-key
-                causation-id payload status operator-id operator-reason]
+                causation-id payload status operator-id operator-reason actor claims]
          :or {payload {} status status-received}}]
   (db/execute-one!
    conn
    ["INSERT INTO event_log
       (event_id, tree_id, target_node_id, event_type, artifact_id, correlation_key,
-       causation_id, payload, status, operator_id, operator_reason)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       causation_id, payload, status, operator_id, operator_reason, actor, claims)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT (event_id) DO NOTHING"
     event-id tree-id target-node-id event-type artifact-id correlation-key
-    causation-id (codec/->jsonb payload) status operator-id operator-reason])
+    causation-id (codec/->jsonb payload) status operator-id operator-reason
+    actor (some-> claims codec/->jsonb)])
   event-id)
 
 (defn fetch
   [conn event-id]
   (->event (db/execute-one! conn ["SELECT * FROM event_log WHERE event_id = ?" event-id])))
+
+(defn lock!
+  "Read an event under a row lock, for the transaction that will process it.
+
+  `claim-pending` runs in its own short transaction and releases its locks when
+  that transaction commits, so two workers can hand the same event to
+  `process-event!`. Locking the row here serialises them: the second one wakes to
+  find the event already processed, rather than evaluating it against a node the
+  first one has since moved."
+  [conn event-id]
+  (->event (db/execute-one! conn ["SELECT * FROM event_log WHERE event_id = ? FOR UPDATE"
+                                  event-id])))
 
 (defn claim-pending
   "Claim up to `n` unprocessed events for this worker, skipping rows another

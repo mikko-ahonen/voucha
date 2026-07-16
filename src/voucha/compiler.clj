@@ -227,7 +227,8 @@
   [d errors]
   (let [known-nt (node-type-names d)
         events (set (:events d))
-        effects (:effects d)]
+        effects (:effects d)
+        declared-policies (set (keys (:policies d)))]
     (reduce
      (fn [errors {:keys [node-type from on to handler requires] :as t}]
        (let [where (format "transition %s.%s -on %s->" node-type from on)]
@@ -309,7 +310,17 @@
                             (err errors :invalid-timeout-policy
                                  (format "%s: timeout event %s is not declared in :events." where timeout-event))
                             :else errors)
-                          errors)]
+                          errors)
+             ;; Level-2 policies a transition names must be declared top-level, so
+             ;; their versioned identity is pinned in the artifact hash.
+             errors (reduce (fn [errors pname]
+                              (if (contains? declared-policies pname)
+                                errors
+                                (err errors :unknown-policy
+                                     (format "%s: guards on policy %s, which is not declared in top-level :policies."
+                                             where (pr-str pname))
+                                     [(format "declare policy %s in the profile's :policies" (pr-str pname))])))
+                            errors (:policies t))]
              (reduce (fn [errors c] (validate-constraint d node-type where c errors))
                      errors requires)))))
      errors (:transitions d))))
@@ -360,7 +371,8 @@
   (let [events (set (:events d))]
     (reduce
      (fn [errors [name* {:keys [version kind idempotency-key correlation-key uncertainty-policy
-                                adapter completion-event dispatch-event status-query]}]]
+                                adapter completion-event dispatch-event status-query
+                                completion-timeout-ms timeout-event]}]]
        (let [errors (if version errors
                         (err errors :missing-effect-version
                              (format "Effect %s declares no :version. Execution is version pinned." name*)))
@@ -395,9 +407,61 @@
              errors (if (and dispatch-event (not (contains? events dispatch-event)))
                       (err errors :unknown-event
                            (format "Effect %s declares dispatch event %s, which is not in :events." name* dispatch-event))
-                      errors)]
+                      errors)
+             ;; An effect-level completion timeout (design 27) needs both halves: a
+             ;; deadline, and an event the artifact can route when it elapses.
+             errors (cond
+                      (and completion-timeout-ms (not (pos-int? completion-timeout-ms)))
+                      (err errors :invalid-timeout-policy
+                           (format "Effect %s has :completion-timeout-ms %s; it must be a positive integer."
+                                   name* (pr-str completion-timeout-ms)))
+
+                      (and completion-timeout-ms (not timeout-event))
+                      (err errors :invalid-timeout-policy
+                           (format "Effect %s declares :completion-timeout-ms but no :timeout-event, so the timeout could never fire."
+                                   name*)
+                           [(format "declare :timeout-event on %s" name*)
+                            "or drop :completion-timeout-ms"])
+
+                      (and completion-timeout-ms (not (contains? events timeout-event)))
+                      (err errors :unknown-event
+                           (format "Effect %s declares timeout event %s, which is not in :events."
+                                   name* timeout-event))
+
+                      (and timeout-event (not completion-timeout-ms))
+                      (err errors :invalid-timeout-policy
+                           (format "Effect %s declares :timeout-event but no :completion-timeout-ms, so the timeout could never fire."
+                                   name*)
+                           [(format "declare :completion-timeout-ms on %s" name*)
+                            "or drop :timeout-event"])
+
+                      :else errors)]
          errors))
      errors (:effects d))))
+
+;; --- policies (Level-2 Decide tier) ------------------------------------------
+
+(defn- validate-policies
+  "A Level-2 policy declaration binds a name to a versioned guard (design:
+  testing-api.md). Core validates only that the binding is *declared and
+  versioned* — the guard function itself is registered at runtime, so its
+  existence cannot be checked here; a missing registration fails closed at
+  evaluation instead."
+  [d errors]
+  (reduce
+   (fn [errors [pname {:keys [version guard]}]]
+     (cond-> errors
+       (not (string? pname))
+       (err :invalid-policy (format "Policy name %s must be a string." (pr-str pname)))
+       (nil? version)
+       (err :missing-policy-version
+            (format "Policy %s declares no :version. A Decide-tier policy is version pinned into the artifact." pname)
+            [(format "declare :version on policy %s" pname)])
+       (not (string? guard))
+       (err :missing-policy-guard
+            (format "Policy %s declares no :guard naming the registered guard function." pname)
+            [(format "declare :guard \"<guard-name>\" on policy %s" pname)])))
+   errors (:policies d)))
 
 ;; --- routing and chain views -------------------------------------------------
 
@@ -463,11 +527,32 @@
        (validate-node-types d)
        (validate-child-state-allowances d)
        (validate-effects d)
+       (validate-policies d)
        (validate-transitions d)
        (validate-transition-determinism d)
        (validate-reachability d)
        (validate-routing d)
        (validate-chain-views d)))
+
+(defn warnings
+  "Observations that are usually a typo but are legitimate often enough not to be
+  errors.
+
+  An emitted event that no transition consumes and no routing rule mentions can
+  reach nothing. Almost always the name is misspelled -- but a fire-and-forget
+  audit event that only a downstream reader consumes is a real pattern, so this
+  does not fail the compile."
+  [d]
+  (let [consumed (into #{} (map :on) (:transitions d))
+        routed (into #{} (map :event) (:routing d))]
+    (into []
+          (comp (mapcat (fn [t] (map (fn [e] [t e]) (:emit t))))
+                (remove (fn [[_ e]] (or (contains? consumed e) (contains? routed e))))
+                (map (fn [[t e]]
+                       {:code :unconsumed-event
+                        :message (format "transition %s.%s -on %s-> emits %s, which no transition consumes and no routing rule mentions."
+                                         (:node-type t) (:from t) (:on t) e)})))
+          (:transitions d))))
 
 (defn- expand
   [d]
@@ -479,10 +564,13 @@
                   ts))))
 
 (defn compile-definition
-  "Compile a definition into {:artifact-id .. :specs ..}.
+  "Compile a definition into {:artifact-id .. :specs .. :warnings ..}.
 
   The artifact is content-addressed: artifact_id = sha256(canonical specs)
-  (design 34). Recompiling identical definitions yields an identical id."
+  (design 34). Recompiling identical definitions yields an identical id. Warnings
+  ride alongside the artifact rather than inside it: they describe the definition,
+  they are not rules the kernel executes, and hashing them would make advice
+  change identity."
   [d]
   (let [errors (validate d)]
     (when (seq errors)
@@ -493,6 +581,7 @@
     {:artifact-id artifact-id
      :profile-name (get-in d [:profile :name])
      :profile-version (get-in d [:profile :version])
+     :warnings (warnings d)
      :specs (assoc specs :manifest {:artifact-id artifact-id
                                     :profile (:profile d)})}))
 

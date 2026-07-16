@@ -164,7 +164,9 @@
 
 (deftest a-retry-safe-effect-retries-with-the-same-idempotency-key
   (let [store (fake/store-adapter [{:throw "connection reset"} {}])
-        rt (runtime {:store store})]
+        ;; A backoff long enough that the assertion below is about the backoff and
+        ;; not about how long a dispatcher turn happens to take on this machine.
+        rt (assoc-in (runtime {:store store}) [:dispatcher :backoff-ms] 1000)]
     (new-tree!)
     (to-store-effect! rt)
 
@@ -178,7 +180,7 @@
       (is (empty? (dispatcher/dispatch-once! *ds* rt))
           "claimed immediately, the retry would hammer the failing system"))
 
-    (Thread/sleep 120)
+    (Thread/sleep 1100)
     (dispatcher/run-once! *ds* rt)
     (is (= "COMPLETED" (:status (the-effect "enrichment.store"))))
     (kernel/drain! *ds* rt)
@@ -321,4 +323,5 @@
 (deftest run-once-is-safe-to-call-with-nothing-to-do
   (let [rt (runtime {})]
     (new-tree!)
-    (is (= {:dispatched [] :timeouts 0 :outbox 0} (dispatcher/run-once! *ds* rt)))))
+    (is (= {:dispatched [] :timeouts 0 :effect-timeouts 0 :outbox 0}
+           (dispatcher/run-once! *ds* rt)))))

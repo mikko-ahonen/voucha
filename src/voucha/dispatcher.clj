@@ -15,6 +15,7 @@
             [voucha.codec :as codec]
             [voucha.compiler :as compiler]
             [voucha.db :as db]
+            [voucha.intercept :as intercept]
             [voucha.repo.artifact :as artifact]
             [voucha.repo.effect :as effect]
             [voucha.repo.event :as event]
@@ -54,38 +55,42 @@
 
 ;; --- outcome application -----------------------------------------------------
 
+(def ^:private outcome->status
+  "Adapter outcome -> [effect status, the event it implies, where its payload lands].
+
+  A `:dispatched` outcome carries no payload column: a fire-and-forget queue send
+  tells us the message left and nothing more, and the consumer answers later on a
+  different channel."
+  {:dispatched [effect/status-dispatched :dispatch-event :dispatch-payload]
+   :acknowledged [effect/status-acknowledged :ack-event :ack-payload]
+   :completed [effect/status-completed :completion-event :completion-payload]
+   :failed [effect/status-failed :failure-event :failure-payload]})
+
 (defn- apply-outcome!
   "Record an adapter outcome durably and emit the event it implies.
 
   Runs in its own transaction, after the external call. If the process dies
   between the call and this commit, the effect stays DISPATCHING and is later
-  resolved as uncertain -- which is exactly right, because we do not know."
-  [conn spec effect {:keys [outcome external-request-id payload]}]
-  (let [effect (cond-> effect external-request-id (assoc :external-request-id external-request-id))]
-    (case outcome
-      ;; Sent, with no acknowledgement yet -- a fire-and-forget queue send. The
-      ;; broker told us the message left, nothing more; the consumer will answer
-      ;; later on a different channel.
-      :dispatched
-      (do (effect/set-status! conn (:effect-instance-id effect) effect/status-dispatched
-                              {:external-request-id external-request-id})
-          (emit-effect-event! conn effect (:dispatch-event spec) payload))
+  resolved as uncertain -- which is exactly right, because we do not know.
 
-      :acknowledged
-      (do (effect/set-status! conn (:effect-instance-id effect) effect/status-acknowledged
-                              {:external-request-id external-request-id :ack-payload payload})
-          (emit-effect-event! conn effect (:ack-event spec) payload))
-
-      :completed
-      (do (effect/set-status! conn (:effect-instance-id effect) effect/status-completed
-                              {:external-request-id external-request-id :completion-payload payload})
-          (emit-effect-event! conn effect (:completion-event spec) payload))
-
-      :failed
-      (do (effect/set-status! conn (:effect-instance-id effect) effect/status-failed
-                              {:external-request-id external-request-id :failure-payload payload})
-          (emit-effect-event! conn effect (:failure-event spec) payload)))
-    outcome))
+  The effect may have gone terminal while the adapter was out: its owner node
+  failed, and cancellation resolved it. `set-status!` refuses to move a terminal
+  effect, and we emit nothing, because no transition remains that could consume
+  the event. The answer is not lost -- the attempt is recorded, and the
+  cancellation already flagged the effect for an operator."
+  [conn spec effect outcome-map]
+  (let [;; After-step seam: may rewrite what the external world reported before it
+        ;; is recorded and turned into an event. It re-enters the machine as that
+        ;; event, so it lands in the log as the outcome that actually drove the node.
+        {:keys [outcome external-request-id payload]} (intercept/hit! :effect/before-apply outcome-map)
+        effect (cond-> effect external-request-id (assoc :external-request-id external-request-id))
+        [status event-key payload-key] (outcome->status outcome)]
+    (if (pos? (effect/set-status! conn (:effect-instance-id effect) status
+                                  {:external-request-id external-request-id
+                                   payload-key payload}))
+      (do (emit-effect-event! conn effect (event-key spec) payload)
+          outcome)
+      :already-terminal)))
 
 (defn- resolve-uncertain!
   "The adapter threw. We do not know whether the external system received the
@@ -99,13 +104,16 @@
       :retry-safe
       (db/in-tx [tx ds]
         (if (>= (:retry-count effect) max-attempts)
-          (do (effect/set-status! tx (:effect-instance-id effect) effect/status-failed
-                                  {:failure-payload {:error error :attempts (:retry-count effect)}})
-              (emit-effect-event! tx effect (:failure-event spec) {:error error})
-              :failed)
-          (do (effect/schedule-retry! tx (:effect-instance-id effect)
-                                      (backoff-at (:retry-count effect) backoff) error)
-              :retry-scheduled)))
+          (if (pos? (effect/set-status! tx (:effect-instance-id effect) effect/status-failed
+                                        {:failure-payload {:error error
+                                                           :attempts (:retry-count effect)}}))
+            (do (emit-effect-event! tx effect (:failure-event spec) {:error error})
+                :failed)
+            :already-terminal)
+          (if (pos? (effect/schedule-retry! tx (:effect-instance-id effect)
+                                            (backoff-at (:retry-count effect) backoff) error))
+            :retry-scheduled
+            :already-terminal)))
 
       ;; Ask, never resubmit. Resubmitting a request the mainframe already holds
       ;; would double-post. An inconclusive answer leaves the effect in
@@ -116,19 +124,20 @@
                         (catch Exception e {:outcome :unknown :error (ex-message e)}))]
         (if (= :unknown (:outcome result))
           (db/in-tx [tx ds]
-            (effect/schedule-reconciliation! tx (:effect-instance-id effect)
-                                             (backoff-at (:retry-count effect) backoff)
-                                             (str "outcome unknown: " error))
-            :query-inconclusive)
-          (db/in-tx [tx ds]
-            (apply-outcome! tx spec effect result)
-            (:outcome result))))
+            (if (pos? (effect/schedule-reconciliation!
+                       tx (:effect-instance-id effect)
+                       (backoff-at (:retry-count effect) backoff)
+                       (str "outcome unknown: " error)))
+              :query-inconclusive
+              :already-terminal))
+          (db/in-tx [tx ds] (apply-outcome! tx spec effect result))))
 
       ;; Neither safe to retry nor answerable: a human decides.
       :manual
       (db/in-tx [tx ds]
-        (effect/park-uncertain! tx (:effect-instance-id effect) error)
-        :parked))))
+        (if (pos? (effect/park-uncertain! tx (:effect-instance-id effect) error))
+          :parked
+          :already-terminal)))))
 
 ;; --- external effects ---------------------------------------------------------
 
@@ -136,19 +145,30 @@
   [ds runtime effect spec]
   ;; Mark DISPATCHED before the call would be a lie; mark after, and a crash
   ;; leaves DISPATCHING. DISPATCHING is the honest state for "we may have sent it".
-  (let [adapter* (adapter/adapter-for runtime effect)
+  (let [;; Before-step seam: may rewrite the request before it leaves (annotate,
+        ;; redact, route) or inject a fault. Match on :effect-kind to scope to
+        ;; external vs store.
+        effect (intercept/hit! :effect/before-dispatch effect)
+        adapter* (adapter/adapter-for runtime effect)
         attempt-no (inc (:retry-count effect))
         result (try {:ok (adapter/dispatch adapter* effect)}
-                    (catch Exception e {:error (ex-message e)}))]
+                    (catch Exception e {:error (ex-message e)}))
+        ;; After the external call, before we record it: crash here is "sent but
+        ;; not recorded", the failure the uncertainty policies exist to survive.
+        _ (intercept/hit! :effect/after-call {:effect effect :result result})]
     (if-let [r (:ok result)]
       (db/in-tx [tx ds]
-        (effect/record-attempt! tx {:attempt-id (codec/sha256 (str (:effect-instance-id effect) ":" attempt-no))
-                                    :effect-instance-id (:effect-instance-id effect)
-                                    :attempt-no attempt-no
-                                    :status (name (:outcome r))
-                                    :external-request-id (:external-request-id r)
-                                    :response-payload (:payload r)})
-        (apply-outcome! tx spec effect r))
+        ;; `apply-outcome!` first: it takes the effect row, so a concurrent
+        ;; cancellation is decided before the attempt is numbered against it.
+        (let [applied (apply-outcome! tx spec effect r)]
+          (when-not (= :already-terminal applied)
+            (effect/record-attempt! tx {:attempt-id (codec/sha256 (str (:effect-instance-id effect) ":" attempt-no))
+                                        :effect-instance-id (:effect-instance-id effect)
+                                        :attempt-no attempt-no
+                                        :status (name (:outcome r))
+                                        :external-request-id (:external-request-id r)
+                                        :response-payload (:payload r)}))
+          applied))
       (do (db/in-tx [tx ds]
             (effect/record-attempt! tx {:attempt-id (codec/sha256 (str (:effect-instance-id effect) ":" attempt-no))
                                         :effect-instance-id (:effect-instance-id effect)
@@ -161,19 +181,24 @@
 
 (defn- dispatch-store!
   [ds runtime effect spec]
-  (let [adapter* (adapter/adapter-for runtime effect)
+  (let [effect (intercept/hit! :effect/before-dispatch effect)
+        adapter* (adapter/adapter-for runtime effect)
         attempt-no (inc (:retry-count effect))
         result (try {:ok (adapter/write adapter* effect)}
-                    (catch Exception e {:error (ex-message e)}))]
+                    (catch Exception e {:error (ex-message e)}))
+        _ (intercept/hit! :effect/after-call {:effect effect :result result})]
     (if-let [{:keys [target record-key payload]} (:ok result)]
       (db/in-tx [tx ds]
         (effect/write-logged! tx {:write-id (codec/sha256 (str (:effect-instance-id effect) ":" target ":" record-key))
                                   :effect-instance-id (:effect-instance-id effect)
                                   :target target :record-key record-key :payload payload})
-        (effect/record-attempt! tx {:attempt-id (codec/sha256 (str (:effect-instance-id effect) ":" attempt-no))
-                                    :effect-instance-id (:effect-instance-id effect)
-                                    :attempt-no attempt-no :status "completed"})
-        (apply-outcome! tx spec effect {:outcome :completed :payload {:target target :record-key record-key}}))
+        (let [applied (apply-outcome! tx spec effect {:outcome :completed
+                                                      :payload {:target target :record-key record-key}})]
+          (when-not (= :already-terminal applied)
+            (effect/record-attempt! tx {:attempt-id (codec/sha256 (str (:effect-instance-id effect) ":" attempt-no))
+                                        :effect-instance-id (:effect-instance-id effect)
+                                        :attempt-no attempt-no :status "completed"}))
+          applied))
       (do (db/in-tx [tx ds]
             (effect/record-attempt! tx {:attempt-id (codec/sha256 (str (:effect-instance-id effect) ":" attempt-no))
                                         :effect-instance-id (:effect-instance-id effect)
@@ -281,12 +306,22 @@
 
 (defn drain-outbox!
   "Mark outbox rows dispatched. The outbox exists so that 'an effect was created'
-  is observable outside the kernel transaction without polling effect_instance."
-  [ds]
-  (db/in-tx [tx ds]
-    (let [rows (outbox/claim-pending tx 100)]
-      (doseq [r rows] (outbox/mark-dispatched! tx (:outbox-id r)))
-      (count rows))))
+  is observable outside the kernel transaction without polling effect_instance.
+
+  Telemetry rows (the Observe tier) carry their own payload rather than pointing
+  at an effect, so they are delivered to the runtime's `:telemetry-sink` here —
+  after the transition that wrote them has committed, which is the whole point."
+  ([ds] (drain-outbox! ds nil))
+  ([ds runtime]
+   (db/in-tx [tx ds]
+     (let [rows (outbox/claim-pending tx 100)
+           sink (:telemetry-sink runtime)]
+       (intercept/hit! :outbox/before-drain {:rows rows})
+       (doseq [r rows]
+         (when (and sink (= "telemetry" (:type r)))
+           (sink (:payload r)))
+         (outbox/mark-dispatched! tx (:outbox-id r)))
+       (count rows)))))
 
 ;; --- timeouts --------------------------------------------------------------------
 
@@ -297,7 +332,8 @@
   ([ds at]
    (db/in-tx [tx ds]
      (let [due (outbox/claim-due tx at 100)]
-       (doseq [{:keys [timeout-id tree-id node-id event-type payload effect-instance-id]} due]
+       (doseq [{:keys [timeout-id tree-id node-id event-type payload effect-instance-id] :as timeout} due]
+         (intercept/hit! :timeout/before-fire timeout)
          (outbox/mark-fired! tx timeout-id)
          (event/insert! tx {:event-id (codec/sha256 (str "timeout:" timeout-id))
                             :tree-id tree-id
@@ -309,10 +345,35 @@
                                               {:effect-instance-id effect-instance-id}))}))
        (count due)))))
 
+(defn fire-effect-timeouts!
+  "Time out effects the external system accepted and never finished (design 27).
+
+  This is not `fire-due-timeouts!`. That one times out a *transition*, and is
+  disarmed the moment the node leaves the state that armed it -- which
+  acknowledgement does. An acknowledged effect that never completes is its own
+  failure mode, and it outlives the state that created it.
+
+  The event id is derived from the effect, so a dispatcher that dies before
+  committing cannot deliver the timeout twice."
+  ([ds] (fire-effect-timeouts! ds (Timestamp/from (now))))
+  ([ds at]
+   (db/in-tx [tx ds]
+     (let [timed-out (effect/claim-timed-out! tx at 100)]
+       (doseq [e timed-out]
+         (let [spec (compiler/effect-spec (specs-for tx e) (:effect-name e))]
+           (effect/record-resolution! tx {:attempt-id (codec/sha256 (str (:effect-instance-id e) ":timed-out"))
+                                          :effect-instance-id (:effect-instance-id e)
+                                          :status effect/status-timed-out
+                                          :error-detail (str "no completion within the declared timeout, from "
+                                                             (get-in e [:failure-payload :prior-status]))})
+           (emit-effect-event! tx e (:timeout-event spec) {:timed-out true})))
+       (count timed-out)))))
+
 (defn run-once!
-  "One full turn of the outside world: dispatch ready effects, fire due timeouts,
-  drain the outbox."
+  "One full turn of the outside world: dispatch ready effects, fire due
+  transition and effect timeouts, drain the outbox."
   [ds runtime]
   {:dispatched (dispatch-once! ds runtime)
    :timeouts (fire-due-timeouts! ds)
-   :outbox (drain-outbox! ds)})
+   :effect-timeouts (fire-effect-timeouts! ds)
+   :outbox (drain-outbox! ds runtime)})

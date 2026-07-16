@@ -25,6 +25,40 @@
 - Replay: audit, deterministic verification, and investigation ("why was this valid?").
 - Inspection, chain views, Graphviz export, determinism linting, health metrics, and the `txsm` CLI.
 - Test harness with scripted fake effect and store adapters.
+- `txsm dev`: kernel, dispatchers, embedded PostgreSQL, fake adapters for every effect lacking a real
+  one, and an admin API in one process. `txsm init` scaffolds a project that boots under it.
+- Admin API (dev mode, loopback, no auth): create a tree, post events, read tree/node/why/chain and
+  health, and inject acknowledgements, completions, failures and timeouts without a REPL.
+
+### Fixes
+
+- Hierarchical constraint reads are now locked for the life of the transition that made them
+  (design §54). A transition validated against its parent's state could previously commit after that
+  parent had concurrently moved, because ancestor reads took no lock and nothing revalidated them at
+  commit. Ancestors a constraint reads are loaded `FOR SHARE`; a transition that will write its
+  parent's aggregate counters takes `FOR UPDATE` there instead of upgrading later. Locks are acquired
+  shallowest-first, which is what keeps the kernel deadlock-free. Siblings that only read their parent
+  still advance in parallel.
+- The effect lifecycle terminates. A node reaching a terminal state now cancels the effects it still
+  owes rather than stranding them: an effect that never left the runtime is closed, and one that may
+  have reached the external system is closed *and* flagged for an operator, because cancelling an
+  effect here does not undo it there. Such effects appear in a new `metrics/unresolved-external-work`.
+- Effects carry their own completion timeout (`:completion-timeout-ms`, `:timeout-event`), distinct
+  from the transition-level timeout that acknowledgement disarms. An acknowledged effect that never
+  completes now becomes `TIMED_OUT` and drives its owner node.
+- Handler-returned plans are validated against the artifact's declared events. An undeclared event type
+  or an `emit-to` addressing a node that does not exist now aborts the transition instead of writing a
+  durable event nothing can route. The compiler additionally warns about emissions no transition
+  consumes and no routing rule mentions.
+- A plan must land in the state its transition declares. Reaching some *other* state the node type
+  defines used to be accepted, which made the artifact's declared edges — and everything derived from
+  them, including the row lock the kernel takes before running the handler — untrue.
+- A dispatcher whose adapter answers after its effect was cancelled no longer resurrects it. Adapters
+  run outside the transaction, so an effect can go terminal mid-call; every write that moves an effect
+  now refuses a terminal one, and emits no event, since no transition remains to consume it.
+- An event is locked for the transaction that processes it. `claim-pending` releases its locks at
+  commit, so two workers could process one event; the second would evaluate it against a node the first
+  had already moved and overwrite the real outcome with a spurious `REJECTED`.
 
 - Kernel persistence layer: generic execution-tree schema (`execution_tree`, `state_node`,
   `node_transition_log`, `event_log`, `effect_instance`, `effect_attempt`, `outbox`,

@@ -42,6 +42,7 @@ txsm chain   <tree-id> BatchChain <node-id>
 | `due-timeouts` | the timeout scheduler is behind |
 | `effect-backlog` | grouped by name and status — see below |
 | `uncertain-effects` | outcomes nobody can determine; each needs a decision |
+| `unresolved-external-work` | effects the runtime closed while the outside world may still hold them |
 | `stalled-nodes` | active nodes idle beyond a threshold |
 
 Within `effect-backlog`, a rising `DISPATCH_FAILED` count means an external system is down. A rising
@@ -80,6 +81,50 @@ Determine what actually happened, then deliver the answer:
 
 The callback becomes the effect's completion event and drives the node like any other. Delivering an
 outcome to an already-terminal effect is refused.
+
+## Unresolved external work
+
+When a node reaches a terminal state, the effects it still owes are cancelled: no transition remains that
+could consume their outcomes, so leaving them outstanding would strand them in the backlog forever.
+
+Cancelling an effect settles the runtime's side of it and nothing else. If the request may already have
+reached the external system — the effect was `DISPATCHING`, `DISPATCHED` or `ACKNOWLEDGED` — it is
+cancelled *and* flagged `requires-operator`, and it appears in `metrics/unresolved-external-work` with
+the status it was cancelled out of. The mainframe may still be holding that batch. Somebody has to look.
+
+An effect cancelled from `CREATED` or `DISPATCH_FAILED` never left the runtime, so nothing needs
+reconciling and nothing is flagged.
+
+Every cancellation is written to `effect_attempt`, so `txsm inspect` on the owner node explains why the
+effect stopped where it did.
+
+## Effects that are acknowledged and then silent
+
+An effect may declare `:completion-timeout-ms` and a `:timeout-event`. This is not the transition-level
+timeout: that one is disarmed the moment the node leaves the state that armed it, and acknowledgement
+does exactly that. An effect the external system accepted and then never finished becomes `TIMED_OUT`
+once its own deadline passes, and its timeout event drives the owner node like any other event.
+
+A rising `TIMED_OUT` count for one effect name means an integration is accepting work it does not
+complete.
+
+## Dev mode
+
+`txsm dev <ns/app-var>` runs the kernel, the dispatchers, an embedded PostgreSQL and an admin API in one
+process, faking any effect that has no adapter. It prints a `VOUCHA_DB_URL` to export, after which
+`txsm inspect`, `txsm why`, `txsm history` and `txsm chain` all address the running instance.
+
+The admin API binds to loopback and has no authentication — authorization is the deployment's concern
+(decision D11), and this is a development tool.
+
+```bash
+curl -XPOST localhost:8710/tree  -d '{"tree-id":"t1","root-node-id":"F1","root-node-type":"File"}'
+curl -XPOST localhost:8710/event -d '{"tree-id":"t1","node-id":"F1","event-type":"FileParseRequested"}'
+curl localhost:8710/why/t1/F1
+curl -XPOST localhost:8710/simulate/callback -d '{"external-request-id":"MF-1","outcome":"completed"}'
+curl -XPOST localhost:8710/simulate/timeouts -d '{}'
+curl localhost:8710/health
+```
 
 ## Restart
 

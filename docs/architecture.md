@@ -112,10 +112,26 @@ different patch the second time, and replay says so.
 
 ## Concurrency
 
-Node-level optimistic locking lets siblings advance in parallel inside one logical tree. When two
-children fold into the same parent's counters, the parent row's `lock_version` serialises them; the
-loser's event is left for the next pass rather than retried in a tight loop, so transient contention
-never exhausts an event's attempt budget.
+A transition is guarded on two sides: the rows it *writes*, and the rows it *reads*.
+
+Node-level optimistic locking guards the writes. Each `state_node` carries a `lock_version`, compared and
+swapped on every update, so siblings advance in parallel inside one logical tree while a stale writer is
+rejected rather than allowed to lose an update.
+
+Row locks guard the reads. A transition validated against its parent's state has validated nothing at all
+if that parent can move before the child commits, so `kernel/load-context` locks the ancestors a
+transition's constraints consult: `FOR SHARE` for a row it only reads, which admits concurrent sibling
+readers and blocks only writers, and `FOR UPDATE` for the parent whose aggregate counters this transition
+will fold into — taken up front, because upgrading a shared lock later would deadlock two siblings against
+each other.
+
+Locks run shallowest-first, and a transition locks only its ancestors and writes only itself. Two
+transactions on one root-to-leaf path therefore acquire rows in the same order, and no transaction ever
+holds a row another is waiting for. That is the whole deadlock argument.
+
+When two children do fold into the same parent's counters, they serialise on that parent row. An event
+that loses a race is left for the next drain pass rather than retried in a tight loop, so transient
+contention never exhausts an event's attempt budget.
 
 Kernel and dispatcher workers claim through the database with `FOR UPDATE SKIP LOCKED`, so runtime
 nodes scale horizontally against one PostgreSQL.

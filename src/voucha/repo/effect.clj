@@ -48,7 +48,8 @@
      :ack-payload (codec/<-jsonb (:ack_payload row))
      :completion-payload (codec/<-jsonb (:completion_payload row))
      :failure-payload (codec/<-jsonb (:failure_payload row))
-     :retry-count (:retry_count row)}))
+     :retry-count (:retry_count row)
+     :timeout-at (:timeout_at row)}))
 
 (defn insert!
   "Create a durable effect intent. Returns the effect instance id.
@@ -172,17 +173,35 @@
             LIMIT ?
             FOR UPDATE SKIP LOCKED" status-dispatched now n])))
 
+(def ^:private not-terminal-clause
+  "Every write that moves an effect must refuse a terminal one.
+
+  An adapter is called outside the transaction, so an effect can be cancelled --
+  its owner node having failed -- while its adapter is still talking to the
+  external system. Applying that late outcome would move a terminal effect back
+  to a live status, leaving a non-terminal effect owned by a terminal node. The
+  external system's answer is not lost: it is recorded in `effect_attempt`, and
+  the cancellation already flagged the effect for an operator."
+  " AND status NOT IN ('COMPLETED','FAILED','TIMED_OUT','CANCELLED')")
+
+(defn- update-live!
+  "Apply an update to an effect only while it is non-terminal. Returns the number
+  of rows changed: zero means a terminal effect refused the write."
+  [conn sql params]
+  (-> (jdbc/execute-one! conn (into [(str sql not-terminal-clause)] params) db/default-opts)
+      :next.jdbc/update-count))
+
 (defn schedule-reconciliation!
   "The request may or may not have landed. Record that, arm a backoff, and leave
   the effect in DISPATCHED so only the query path can pick it up."
   [conn effect-instance-id next-attempt-at error]
-  (db/execute-one!
+  (update-live!
    conn
-   ["UPDATE effect_instance
+   "UPDATE effect_instance
        SET status = ?, retry_count = retry_count + 1,
            next_attempt_at = ?, failure_payload = ?, updated_at = now()
      WHERE effect_instance_id = ?"
-    status-dispatched next-attempt-at
+   [status-dispatched next-attempt-at
     (codec/->jsonb {:error error :uncertain true}) effect-instance-id]))
 
 (defn record-attempt!
@@ -198,6 +217,23 @@
     attempt-id effect-instance-id attempt-no status external-request-id
     (some-> response-payload codec/->jsonb) error-detail]))
 
+(defn record-resolution!
+  "Record a non-dispatch resolution -- a cancellation, a completion timeout -- as
+  the effect's next attempt.
+
+  The attempt number is computed in the database rather than from `retry_count`,
+  because an effect can be resolved while a dispatcher is mid-call and about to
+  claim that number for itself."
+  [conn {:keys [attempt-id effect-instance-id status error-detail]}]
+  (db/execute-one!
+   conn
+   ["INSERT INTO effect_attempt
+      (attempt_id, effect_instance_id, attempt_no, status, error_detail, finished_at)
+     SELECT ?, ?, COALESCE(MAX(attempt_no), 0) + 1, ?, ?, now()
+       FROM effect_attempt WHERE effect_instance_id = ?
+     ON CONFLICT (effect_instance_id, attempt_no) DO NOTHING"
+    attempt-id effect-instance-id status error-detail effect-instance-id]))
+
 (defn attempts
   [conn effect-instance-id]
   (mapv (fn [row] {:attempt-id (:attempt_id row)
@@ -211,13 +247,13 @@
   "Mark a dispatch failure and arm a backoff. Retry is only ever safe before
   acknowledgement, or under an idempotency key (design 29)."
   [conn effect-instance-id next-attempt-at error]
-  (db/execute-one!
+  (update-live!
    conn
-   ["UPDATE effect_instance
+   "UPDATE effect_instance
        SET status = ?, retry_count = retry_count + 1,
            next_attempt_at = ?, failure_payload = ?, updated_at = now()
      WHERE effect_instance_id = ?"
-    status-dispatch-failed next-attempt-at
+   [status-dispatch-failed next-attempt-at
     (codec/->jsonb {:error error}) effect-instance-id]))
 
 (defn park-uncertain!
@@ -225,12 +261,12 @@
   and status query. It stops here until an operator resolves it: resubmitting
   could double-post, and giving up could lose the work."
   [conn effect-instance-id error]
-  (db/execute-one!
+  (update-live!
    conn
-   ["UPDATE effect_instance
+   "UPDATE effect_instance
        SET status = ?, next_attempt_at = NULL, failure_payload = ?, updated_at = now()
      WHERE effect_instance_id = ?"
-    status-dispatch-failed
+   [status-dispatch-failed
     (codec/->jsonb {:error error :uncertain true :requires-operator true})
     effect-instance-id]))
 
@@ -251,12 +287,86 @@
   (db/execute! conn ["SELECT * FROM effect_write_log WHERE effect_instance_id = ?"
                      effect-instance-id]))
 
+(defn claim-timed-out!
+  "Claim effects the external system acknowledged, or accepted, and then never
+  finished (design 27).
+
+  Only DISPATCHED and ACKNOWLEDGED effects are eligible. A DISPATCHING effect is
+  inside an adapter call right now; its outcome is about to be known, and the
+  uncertainty policy owns it. A terminal effect is already resolved."
+  [conn now n]
+  (mapv ->effect
+        (db/execute!
+         conn
+         [;; `status` on the right-hand side is the row's value before this update,
+          ;; which is the only place the status it timed out of survives.
+          "UPDATE effect_instance
+             SET status = ?, next_attempt_at = NULL, updated_at = now(),
+                 failure_payload = jsonb_build_object('error', 'completion timeout elapsed',
+                                                      'prior-status', status)
+            WHERE effect_instance_id IN (
+              SELECT effect_instance_id FROM effect_instance
+               WHERE status IN (?, ?)
+                 AND timeout_at IS NOT NULL AND timeout_at <= ?
+               ORDER BY timeout_at
+               LIMIT ?
+               FOR UPDATE SKIP LOCKED)
+            RETURNING *"
+          status-timed-out status-dispatched status-acknowledged now n])))
+
+(defn- uncertain-when-cancelled?
+  "Was the request possibly already handed to the external system?"
+  [status]
+  (contains? #{status-dispatching status-dispatched status-acknowledged} status))
+
+(defn cancel-outstanding-for-node!
+  "Resolve the effects a node still owes, because the node has reached a terminal
+  state and nothing will ever consume their outcomes (design 16, 27).
+
+  Cancelling an effect does not undo it. An effect that never left the runtime is
+  simply closed. One that may have reached the external system is closed too --
+  no transition remains to receive its completion -- but flagged
+  `requires-operator`, because the work may still be sitting out there. Each
+  cancellation is recorded as an attempt, so the effect's history says why it
+  stopped."
+  [conn tree-id node-id]
+  (let [outstanding (remove #(contains? terminal-statuses (:status %))
+                            (by-owner conn tree-id node-id))]
+    (into []
+          (comp
+           (filter
+            (fn [{:keys [effect-instance-id status]}]
+              ;; A dispatcher may have settled the effect since `by-owner` read it.
+              (pos? (update-live!
+                     conn
+                     "UPDATE effect_instance
+                        SET status = ?, next_attempt_at = NULL, timeout_at = NULL,
+                            failure_payload = ?, updated_at = now()
+                      WHERE effect_instance_id = ?"
+                     [status-cancelled
+                      (codec/->jsonb (cond-> {:cancelled-by "owner node reached a terminal state"
+                                              :prior-status status}
+                                       (uncertain-when-cancelled? status)
+                                       (assoc :requires-operator true)))
+                      effect-instance-id]))))
+           (map (fn [{:keys [effect-instance-id status]}]
+                  (record-resolution! conn
+                                      {:attempt-id (codec/sha256 (str effect-instance-id ":cancelled"))
+                                       :effect-instance-id effect-instance-id
+                                       :status status-cancelled
+                                       :error-detail (str "cancelled from " status
+                                                          ": owner node reached a terminal state")})
+                  effect-instance-id)))
+          outstanding)))
+
 (defn set-status!
+  "Move a live effect to `status`. Returns the number of rows changed: zero means
+  the effect had already reached a terminal status and refused the outcome."
   ([conn effect-instance-id status] (set-status! conn effect-instance-id status nil))
   ([conn effect-instance-id status extra]
-   (db/execute-one!
+   (update-live!
     conn
-    ["UPDATE effect_instance
+    "UPDATE effect_instance
         SET status = ?,
             external_request_id = COALESCE(?, external_request_id),
             ack_payload = COALESCE(?, ack_payload),
@@ -264,7 +374,7 @@
             failure_payload = COALESCE(?, failure_payload),
             updated_at = now()
       WHERE effect_instance_id = ?"
-     status
+    [status
      (:external-request-id extra)
      (some-> (:ack-payload extra) codec/->jsonb)
      (some-> (:completion-payload extra) codec/->jsonb)

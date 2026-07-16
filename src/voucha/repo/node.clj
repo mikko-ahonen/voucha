@@ -68,6 +68,27 @@
            SELECT * FROM up WHERE depth > 0 ORDER BY depth"
           tree-id node-id])))
 
+(def ^:private lock-clauses {:share "FOR SHARE" :update "FOR UPDATE"})
+
+(defn lock!
+  "Re-read a node row under a row lock, returning it as it stands now (design 54).
+
+  `:share` admits concurrent readers but blocks writers of that row until this
+  transaction commits. That is exactly what a hierarchical constraint needs: the
+  parent state a child validated against must not move before the child commits,
+  yet siblings that merely read the same parent must still advance in parallel.
+
+  `:update` excludes readers too, and is taken by a transition that will go on to
+  write the row itself."
+  [conn tree-id node-id mode]
+  (let [clause (or (lock-clauses mode)
+                   (throw (ex-info "Unknown row lock mode"
+                                   {:type ::unknown-lock-mode :mode mode})))]
+    (->node (db/execute-one!
+             conn
+             [(str "SELECT * FROM state_node WHERE tree_id = ? AND node_id = ? " clause)
+              tree-id node-id]))))
+
 (defn child-state-counts
   "Counts of child nodes grouped by local_state. Used only for verification and
   operator views -- the hot path uses parent-held counters (decision D6)."

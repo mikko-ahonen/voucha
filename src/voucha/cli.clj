@@ -1,7 +1,9 @@
 (ns voucha.cli
   "The `txsm` command line (design 60).
 
+    txsm init       scaffold a new project
     txsm compile    compile a definition to an artifact
+    txsm dev        run kernel, dispatchers, fakes and admin API in one process
     txsm profiles   list profiles in stored artifacts
     txsm inspect    node and tree state, with blocked transitions
     txsm history    transition log for a node
@@ -23,18 +25,26 @@
             [voucha.kernel :as kernel]
             [voucha.replay :as replay]
             [voucha.repo.artifact :as artifact]
-            [voucha.repo.tree :as tree])
+            [voucha.repo.tree :as tree]
+            [voucha.scaffold :as scaffold])
   (:gen-class))
 
 (def ^:private step-marks
   {:complete "[x]" :active "[~]" :failed "[!]" :pending "[ ]"})
 
-(defn- load-definition
-  "Resolve a definition var, e.g. voucha.profiles.file-batch-transaction/definition."
+(defn- load-var
+  "Resolve a var, e.g. voucha.profiles.file-batch-transaction/definition."
   [sym-str]
   (let [sym (symbol sym-str)]
     (require (symbol (namespace sym)))
     @(resolve sym)))
+
+(defn- load-definition
+  "Accept either a bare definition var or an app var carrying one, so a project
+  can name the same var to `compile`, `graph` and `dev`."
+  [sym-str]
+  (let [v (load-var sym-str)]
+    (or (:definition v) v)))
 
 (defn- with-db [f]
   (let [cfg (config/load-config)
@@ -47,13 +57,16 @@
 (defn cmd-compile
   [[definition-sym]]
   (let [d (load-definition definition-sym)
-        {:keys [artifact-id specs] :as a} (compiler/compile-definition d)]
+        {:keys [artifact-id specs warnings] :as a} (compiler/compile-definition d)]
     (with-db #(artifact/insert! % a))
     (println "artifact-id:" artifact-id)
     (println "profile:" (get-in specs [:manifest :profile]))
     (println "node types:" (str/join ", " (keys (:node-types specs))))
     (println "transitions:" (count (:transitions specs)))
-    (println "effects:" (str/join ", " (keys (:effects specs))))))
+    (println "effects:" (str/join ", " (keys (:effects specs))))
+    (doseq [w warnings]
+      (binding [*out* *err*]
+        (println (format "warning [%s] %s" (name (:code w)) (:message w)))))))
 
 (defn cmd-profiles
   [_]
@@ -135,9 +148,34 @@
                       (replay/audit-tree % tree-id)))]
     (pp/pprint r)))
 
+(defn cmd-init
+  [[project & {:strs [--dir]}]]
+  (when-not project
+    (throw (ex-info "usage: txsm init <project-name> [--dir <path>]" {:type ::usage})))
+  (let [root (or --dir project)]
+    (doseq [p (scaffold/init! root project)]
+      (println "created" p))
+    (println)
+    (println "next:")
+    (println "  cd" root "&& clojure -X:test")))
+
+(defn cmd-dev
+  [[app-sym & {:strs [--port]}]]
+  (when-not app-sym
+    (throw (ex-info "usage: txsm dev <ns/app-var> [--port <n>]" {:type ::usage})))
+  ;; `voucha.dev` is the only namespace that needs an embedded database, so it
+  ;; lives behind the :dev alias and is resolved rather than required.
+  (let [serve! (try (requiring-resolve 'voucha.dev/serve!)
+                    (catch Exception _ nil))]
+    (when-not serve!
+      (throw (ex-info "dev mode needs the :dev alias: clojure -M:dev -m voucha.cli dev <ns/app-var>"
+                      {:type ::dev-alias-missing})))
+    (serve! (cond-> {:app (load-var app-sym)}
+              --port (assoc :port (parse-long --port))))))
+
 (defn cmd-verify
   [[tree-id definition-sym]]
-  (let [handlers (:handlers (load-definition definition-sym))
+  (let [handlers (:handlers (load-var definition-sym))
         result (with-db #(replay/verify-deterministic % tree-id handlers))]
     (if (:ok? result)
       (println (format "deterministic replay OK: %d transitions reproduced"
@@ -147,7 +185,9 @@
           (System/exit 1)))))
 
 (def commands
-  {"compile" cmd-compile
+  {"init" cmd-init
+   "dev" cmd-dev
+   "compile" cmd-compile
    "profiles" cmd-profiles
    "inspect" cmd-inspect
    "why" cmd-why

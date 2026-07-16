@@ -138,6 +138,10 @@ Fake adapters are scripted, including how they misbehave:
                      {:outcome :acknowledged :external-request-id "MF-9"})  ; status query
 ```
 
+For crashing, pausing, blocking, or rewriting a transition or effect at a named seam — and for the
+production-side hooks (audit telemetry, effect-request transforms, authorization policy) that ride the
+same mechanism — see the **[Testing Guide](testing-guide.md)**.
+
 ## Writing an adapter
 
 An adapter reports an outcome; it never touches node state. The outcome decides how far the effect

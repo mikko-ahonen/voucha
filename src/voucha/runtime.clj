@@ -6,13 +6,17 @@
   failure, timeout, manual intervention -- can be simulated without a network."
   (:require [voucha.db :as db]
             [voucha.dispatcher :as dispatcher]
+            [voucha.intercept :as intercept]
             [voucha.kernel :as kernel]))
 
 (defn runtime
-  [{:keys [handlers effect-adapters store-adapters config]}]
+  [{:keys [handlers effect-adapters store-adapters telemetry-sink config]}]
   {:handlers handlers
    :effect-adapters (or effect-adapters {})
    :store-adapters (or store-adapters {})
+   ;; Optional Observe-tier sink: the dispatcher hands it each committed
+   ;; transition's telemetry after commit (see voucha.telemetry).
+   :telemetry-sink telemetry-sink
    :event (or (:event config) {:max-attempts 5 :backoff-ms 500})
    :dispatcher (or (:dispatcher config) {:batch-size 50 :backoff-ms 500 :max-attempts 5})})
 
@@ -51,6 +55,7 @@
         spawn (fn [f name*]
                 (doto (Thread. ^Runnable
                                (fn [] (while @running
+                                        (intercept/hit! :worker/tick {:worker name*})
                                         (try (f)
                                              (catch Exception e
                                                (println "worker error:" name* (ex-message e))))

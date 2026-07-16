@@ -8,6 +8,13 @@
   decided: the state patch, internal events, effect intents, timeouts, outbox
   rows, and the transition log. It performs no external I/O.
 
+  Concurrency (design 54). A node's own row is guarded by a `lock_version` CAS.
+  The ancestors a transition validates against are guarded by row locks taken in
+  `load-context`, because a constraint checked against a parent that moves before
+  the child commits was never checked at all. Locks run shallowest-first and a
+  transition never locks a descendant, which is what makes the ordering global
+  and the kernel deadlock-free.
+
   The kernel is generic. It reads node types, states, constraints, counters and
   routes out of the artifact. It has no idea what a Batch is."
   (:require [clojure.string :as str]
@@ -16,6 +23,7 @@
             [voucha.constraint :as constraint]
             [voucha.db :as db]
             [voucha.facts :as facts]
+            [voucha.intercept :as intercept]
             [voucha.patch :as patch]
             [voucha.plan :as plan]
             [voucha.repo.artifact :as artifact]
@@ -39,36 +47,6 @@
     OffsetDateTime (.toInstant ^OffsetDateTime t)
     (throw (ex-info "Unsupported timestamp type" {:value t :class (class t)}))))
 
-;; --- context loading ---------------------------------------------------------
-
-(defn- effect-scope-needed
-  "Effect counts are the expensive part of context loading, so only the
-  transitions whose constraints ask for them pay (design 53)."
-  [constraints]
-  (reduce (fn [acc {:keys [constraint scope]}]
-            (if (= :no-outstanding-effects constraint)
-              (conj acc (if (= :subtree scope) :subtree :node))
-              acc))
-          #{} constraints))
-
-(defn- load-context
-  "Ancestors are always loaded when the node has a parent: parent-state child
-  allowances (design 16) are enforced on every transition, not only on those
-  that happen to declare a :parent-state constraint."
-  [conn node constraints]
-  (let [scopes (effect-scope-needed constraints)
-        ancestors (when (:parent-node-id node)
-                    (node/ancestors conn (:tree-id node) (:node-id node)))]
-    (cond-> {:node node
-             :parent (first ancestors)
-             :ancestors (into {} (map (juxt :node-type identity)) ancestors)}
-      (contains? scopes :node)
-      (assoc-in [:outstanding-effects :node]
-                (effect/outstanding-count conn (:tree-id node) (:node-id node)))
-      (contains? scopes :subtree)
-      (assoc-in [:outstanding-effects :subtree]
-                (effect/outstanding-count-subtree conn (:tree-id node) (:node-id node))))))
-
 ;; --- counters (decision D6) --------------------------------------------------
 
 (defn- counter-deltas
@@ -84,6 +62,86 @@
     (concat (map (fn [c] (list 'inc-in [:counters c] -1)) (sort (remove entering leaving)))
             (map (fn [c] (list 'inc-in [:counters c] 1)) (sort (remove leaving entering))))))
 
+;; --- context loading ---------------------------------------------------------
+
+(defn- effect-scope-needed
+  "Effect counts are the expensive part of context loading, so only the
+  transitions whose constraints ask for them pay (design 53)."
+  [constraints]
+  (reduce (fn [acc {:keys [constraint scope]}]
+            (if (= :no-outstanding-effects constraint)
+              (conj acc (if (= :subtree scope) :subtree :node))
+              acc))
+          #{} constraints))
+
+(defn- ancestor-lock-modes
+  "Which ancestor rows this transition must hold, and how firmly (design 54).
+
+  The parent is always locked: `parent-state-allows-child?` consults it on every
+  transition, not only on those declaring a :parent-state constraint. Higher
+  ancestors are locked only when an :ancestor-state constraint names them, so a
+  transition still pays only for the context it declares (design 53).
+
+  A transition that will fold counter deltas into its parent takes FOR UPDATE
+  there from the start rather than upgrading a FOR SHARE at commit. Two siblings
+  upgrading the same share lock deadlock each other; two siblings queueing on
+  FOR UPDATE merely serialise, which the counter CAS already did.
+
+  The mode is read off the artifact's declared :to state, before the handler
+  runs. That is sound only because `validate-plan-against-artifact!` refuses a
+  plan landing anywhere but that :to -- otherwise a handler could reach a counted
+  state this lock was not chosen for, and upgrade."
+  [specs node t ancestors]
+  (let [parent (first ancestors)
+        read-types (into #{}
+                         (comp (filter #(= :ancestor-state (:constraint %)))
+                               (map :node-type))
+                         (:requires t))]
+    (into {(:node-id parent)
+           (if (seq (counter-deltas specs (:node-type parent) (:node-type node)
+                                    (:from t) (:to t)))
+             :update
+             :share)}
+          (comp (filter #(contains? read-types (:node-type %)))
+                (map (juxt :node-id (constantly :share))))
+          (rest ancestors))))
+
+(defn- load-context
+  "Load, and lock, exactly the hierarchical context a transition validates against.
+
+  Deadlock freedom: ancestors are locked root-first and the node's own row is
+  written last, so every transaction touching one root-to-leaf path takes those
+  rows in the same order -- shallowest first. A transition locks its ancestors
+  and writes itself; it never locks another node's descendants, so no two
+  transactions can each hold a row the other is waiting for.
+
+  Known gap: a :no-outstanding-effects constraint with :subtree scope counts
+  effects owned by descendants, and a descendant's own transition can create one
+  concurrently without locking this node. The count is therefore not stable
+  across the commit, in the same way ancestor states were before they were
+  locked. No profile declares a :subtree constraint today; closing it means
+  locking the subtree, which is the opposite of what design 53 asks for."
+  [conn specs node t]
+  (let [scopes (effect-scope-needed (:requires t))
+        chain (when (:parent-node-id node)
+                (node/ancestors conn (:tree-id node) (:node-id node)))
+        modes (when (seq chain) (ancestor-lock-modes specs node t chain))
+        ancestors (vec (reverse
+                        (mapv (fn [a]
+                                (if-let [mode (get modes (:node-id a))]
+                                  (node/lock! conn (:tree-id node) (:node-id a) mode)
+                                  a))
+                              (reverse chain))))]
+    (cond-> {:node node
+             :parent (first ancestors)
+             :ancestors (into {} (map (juxt :node-type identity)) ancestors)}
+      (contains? scopes :node)
+      (assoc-in [:outstanding-effects :node]
+                (effect/outstanding-count conn (:tree-id node) (:node-id node)))
+      (contains? scopes :subtree)
+      (assoc-in [:outstanding-effects :subtree]
+                (effect/outstanding-count-subtree conn (:tree-id node) (:node-id node))))))
+
 ;; --- plan application --------------------------------------------------------
 
 (defn- effect-intent
@@ -93,23 +151,50 @@
         idem (->> (:idempotency-key spec)
                   (map #(get ctx % (name %)))
                   (str/join ":"))]
-    {:effect-instance-id (facts/next-id facts*)
-     :tree-id tree-id
-     :owner-node-id node-id
-     :effect-kind kind
-     :effect-name effect
-     :effect-version (:version spec)
-     :artifact-id artifact-id
-     :idempotency-key (str effect ":" (:version spec) ":" idem)
-     :correlation-key (str (get ctx (:correlation-key spec)))
-     :uncertainty-policy (:uncertainty-policy spec)
-     :request-payload request}))
+    (cond-> {:effect-instance-id (facts/next-id facts*)
+             :tree-id tree-id
+             :owner-node-id node-id
+             :effect-kind kind
+             :effect-name effect
+             :effect-version (:version spec)
+             :artifact-id artifact-id
+             :idempotency-key (str effect ":" (:version spec) ":" idem)
+             :correlation-key (str (get ctx (:correlation-key spec)))
+             :uncertainty-policy (:uncertainty-policy spec)
+             :request-payload request}
+      ;; The deadline is the effect's own, not the transition's: it must outlive
+      ;; the state that armed it, because acknowledgement moves the node on while
+      ;; the external system is still working (design 27).
+      (:completion-timeout-ms spec)
+      (assoc :timeout-at (Timestamp/from (.plusMillis ^Instant (facts/transaction-time facts*)
+                                                      (long (:completion-timeout-ms spec))))))))
 
 (defn- validate-plan-against-artifact!
-  [specs node p]
+  "A handler decides; the artifact rules. Everything a plan asks for is checked
+  against the pinned artifact before any of it is written (design 31, 65).
+
+  Emissions are checked here rather than only at compile time because the plan a
+  handler returns need not match the `:emit` list its transition declared. An
+  undeclared event type would otherwise land in `event_log`, be routed by nothing,
+  and be indistinguishable from an event the kernel failed to process."
+  [conn specs node t p]
   (let [nt (:node-type node)
         nt-spec (compiler/node-type-spec specs nt)
-        permitted (set (:may-emit-effects nt-spec))]
+        permitted (set (:may-emit-effects nt-spec))
+        declared-events (set (:events specs))
+        ;; A downward command may address a child this very plan creates, which the
+        ;; database will not know about until `persist-plan!` runs.
+        plan-children (into #{} (map :node-id) (:child p))]
+    ;; The artifact declares the edge, not just its endpoints. A handler landing
+    ;; anywhere else makes everything derived from the declared edge a lie -- the
+    ;; reachability analysis, the graph, the chain view -- and, since the kernel
+    ;; picks its parent row lock from the declared :to before the handler runs, it
+    ;; would leave that transition holding the wrong lock (design 15, 54).
+    (when-not (= (:to t) (:state p))
+      (throw (ex-info (format "Plan targets state %s, but %s.%s -on %s-> declares %s"
+                              (:state p) nt (:from t) (:on t) (:to t))
+                      {:type ::invalid-target-state :node-type nt
+                       :state (:state p) :declared (:to t)})))
     (when-not (contains? (set (:states nt-spec)) (:state p))
       (throw (ex-info (format "Plan targets state %s, which %s does not define" (:state p) nt)
                       {:type ::invalid-target-state :node-type nt :state (:state p)})))
@@ -122,10 +207,25 @@
       (when-not (contains? (set (:may-contain nt-spec)) node-type)
         (throw (ex-info (format "%s may not contain %s" nt node-type)
                         {:type ::illegal-child-type :node-type nt :child-type node-type}))))
+    (doseq [{:keys [event-type target-node-id]} (:emit p)]
+      (when-not (contains? declared-events event-type)
+        (throw (ex-info (format "Plan emits %s, which the artifact does not declare" event-type)
+                        {:type ::undeclared-event :node-type nt :event-type event-type})))
+      (when (and target-node-id
+                 (not (contains? plan-children target-node-id))
+                 (nil? (node/fetch conn (:tree-id node) target-node-id)))
+        (throw (ex-info (format "Plan emits %s to node %s, which does not exist in tree %s"
+                                event-type target-node-id (:tree-id node))
+                        {:type ::unknown-emit-target :event-type event-type
+                         :target-node-id target-node-id}))))
     p))
 
 (defn- parent-state-allows-child?
-  "Design 16: a parent state constrains which states its children may occupy."
+  "Design 16: a parent state constrains which states its children may occupy.
+
+  `parent` is the row `load-context` locked, never a fresh unlocked read: the
+  allowance is a hierarchical constraint like any other, and reading it outside
+  the lock would reopen the race the lock exists to close (design 54)."
   [specs parent child-to-state]
   (if-let [allowed (and parent
                         (compiler/child-states-allowed specs (:node-type parent)
@@ -200,6 +300,13 @@
     (when (not= to-state (:local-state node))
       (outbox/cancel-for-node! conn (:tree-id node) (:node-id node)))
 
+    ;; 3b. a terminal node owes nothing: no transition remains that could consume
+    ;;     an outcome, so its outstanding effects are resolved rather than
+    ;;     stranded (design 16). Before the plan's own effects are created, so a
+    ;;     plan cannot cancel what it just decided to do.
+    (when terminal?
+      (effect/cancel-outstanding-for-node! conn (:tree-id node) (:node-id node)))
+
     ;; 4. durable effect intents; dispatchers run them only after commit
     (doseq [e (concat effects stores)]
       (effect/insert! conn e)
@@ -239,7 +346,9 @@
     ;; 7. the parent's aggregate view of this child
     (update-parent-counters! conn specs parent node ev facts* (:local-state node) to-state)
 
-    ;; 8. the checkpoint
+    ;; 8. the checkpoint. If a dev-only Fault transform rewrote this transition's
+    ;;    input or plan, its footprint rides along so the row can never present an
+    ;;    injected value as genuine (design: testing-api.md).
     (tlog/append! conn {:transition-id transition-id
                         :tree-id (:tree-id node)
                         :node-id (:node-id node)
@@ -252,7 +361,8 @@
                         :state-patch ops
                         :emitted-events (mapv :event-type (:emit p))
                         :created-effects (mapv :effect-name effects)
-                        :created-store-effects (mapv :effect-name stores)})
+                        :created-store-effects (mapv :effect-name stores)
+                        :debug-provenance (intercept/provenance)})
 
     {:outcome :transitioned
      :transition-id transition-id
@@ -296,9 +406,11 @@
     :transitioned  the node moved and a checkpoint was written
     :aggregated    the node's counters moved but no transition applied
     :ignored       nothing applied, and the route permits that
-    :rejected      a rule forbade the transition; the reason is recorded"
+    :rejected      a rule forbade the transition; the reason is recorded
+    :already-processed  another worker took this event first"
   [conn {:keys [handlers] :as _runtime} event-id]
-  (let [ev (event/fetch conn event-id)
+  (binding [intercept/*provenance* (atom [])]
+   (let [ev (event/lock! conn event-id)
         _ (when-not ev (throw (ex-info "Unknown event" {:type ::unknown-event :event-id event-id})))
         tree* (tree/fetch conn (:tree-id ev))
         _ (when-not tree* (throw (ex-info "Unknown tree" {:type ::unknown-tree :tree-id (:tree-id ev)})))
@@ -312,6 +424,12 @@
         source-type (get-in ev [:payload :source-node-type])]
 
     (cond
+      ;; Another worker held the row and has already settled this event. Its node
+      ;; has moved on, so re-evaluating here would find no transition from the new
+      ;; state and record a spurious rejection over the real outcome.
+      (not= event/status-received (:status ev))
+      {:outcome :already-processed :status (:status ev)}
+
       (nil? target)
       (if (ignorable? specs ev source-type)
         (do (event/mark! conn event-id event/status-ignored)
@@ -333,8 +451,22 @@
               {:outcome :rejected :reason reason}))
 
           :else
-          (let [ctx (load-context conn target (:requires t))
-                {:keys [ok? failures read-set]} (constraint/evaluate-all (:requires t) ctx)]
+          (let [ctx (load-context conn specs target t)
+                ;; Seam: ancestors are loaded and locked. Blocking here holds those
+                ;; locks open, which is how a parent-move race is made deterministic.
+                _ (intercept/hit! :transition/context-loaded {:node target :ctx ctx :event ev})
+                ;; Decide seam: the hierarchical verdict is computed, then a Level-2
+                ;; policy may fold an authorization denial into it, deciding over the
+                ;; claims frozen onto the event. Its evidence joins the read-set and
+                ;; is checkpointed with the transition, so the decision replays. The
+                ;; seam carries the transition and specs so the enforcer can resolve
+                ;; the pinned policy; with nothing installed, `hit!` returns the base
+                ;; verdict unchanged.
+                {:keys [ok? failures read-set]}
+                (intercept/hit! :transition/constraints-checked
+                                (assoc (constraint/evaluate-all (:requires t) ctx)
+                                       :node target :transition t :specs specs
+                                       :event ev :ctx ctx))]
             (if-not ok?
               (let [reason (str "hierarchical constraint(s) not satisfied: "
                                 (str/join "; " (map :reason failures)))]
@@ -351,10 +483,18 @@
                     _ (when-not handler
                         (throw (ex-info (format "No handler registered for %s" (:handler t))
                                         {:type ::missing-handler :handler (:handler t)})))
-                    p (-> (handler (assoc ctx :facts facts* :event ev) ev)
-                          plan/validate!
-                          (assoc :handler (:handler t)))
-                    _ (validate-plan-against-artifact! specs target p)
+                    ;; Before-transition seam: may rewrite the input the handler sees.
+                    {ctx* :ctx ev* :event} (intercept/hit! :transition/before-handler
+                                                           {:ctx (assoc ctx :facts facts* :event ev)
+                                                            :event ev})
+                    p0 (-> (handler ctx* ev*)
+                           plan/validate!
+                           (assoc :handler (:handler t)))
+                    ;; After-transition seam: may rewrite the plan before it is
+                    ;; validated against the artifact, so a rewritten plan is still
+                    ;; held to every artifact rule.
+                    p (intercept/hit! :transition/after-handler p0)
+                    _ (validate-plan-against-artifact! conn specs target t p)
                     _ (when-not (parent-state-allows-child?
                                  specs (:parent ctx)
                                  {:node-type (:node-type target) :state (:state p)})
@@ -362,23 +502,43 @@
                                                 (:node-type (:parent ctx)) (:local-state (:parent ctx))
                                                 (:node-type target) (:state p))
                                         {:type ::child-state-not-allowed})))
-                    result (persist-plan! conn specs target (:parent ctx) ev facts* p read-set)]
+                    result (persist-plan! conn specs target (:parent ctx) ev facts* p read-set)
+                    ;; Before-commit seam: everything is written but the transaction
+                    ;; has not returned. Crashing here rolls the whole thing back.
+                    ;; `:conn` is the transaction connection: an Observe hook may
+                    ;; enqueue telemetry on it, atomically with the transition, for
+                    ;; a dispatcher to ship after commit -- never external I/O here.
+                    _ (intercept/hit! :transition/before-commit
+                                      {:conn conn :node target :plan p :result result})]
                 (event/mark! conn event-id event/status-processed)
-                result))))))))
+                result )))))))))
 
 (defn submit-event!
-  "Ingest an external event. It is durable before it is processed."
-  [conn {:keys [event-id tree-id target-node-id event-type payload
-                correlation-key operator-id operator-reason]}]
-  (event/insert! conn {:event-id (or event-id (codec/sha256 (str tree-id target-node-id event-type
-                                                                (pr-str payload))))
-                       :tree-id tree-id
-                       :target-node-id target-node-id
-                       :event-type event-type
-                       :payload (or payload {})
-                       :correlation-key correlation-key
-                       :operator-id operator-id
-                       :operator-reason operator-reason}))
+  "Ingest an external event. It is durable before it is processed.
+
+  The `:event/before-submit` seam runs in the I/O zone, before persistence: this
+  is where Level-1 edge auth authenticates the caller and either rejects the
+  event or freezes the resolved claims onto it (design: testing-api.md).
+  `:credentials` (the raw token/headers) is transient — visible to the
+  authenticator, never persisted."
+  [conn {:keys [event-id tree-id target-node-id event-type payload correlation-key
+                operator-id operator-reason credentials actor claims]}]
+  (let [ev (intercept/hit!
+            :event/before-submit
+            {:event-id (or event-id (codec/sha256 (str tree-id target-node-id event-type
+                                                       (pr-str payload))))
+             :tree-id tree-id
+             :target-node-id target-node-id
+             :event-type event-type
+             :payload (or payload {})
+             :correlation-key correlation-key
+             :operator-id operator-id
+             :operator-reason operator-reason
+             :actor actor
+             :claims claims
+             :credentials credentials})]
+    ;; The credential resolved to actor/claims at the seam; it never reaches storage.
+    (event/insert! conn (dissoc ev :credentials))))
 
 (defn drain!
   "Process pending events until none remain, in separate transactions.
@@ -398,7 +558,8 @@
           event-id (first (remove failed pending))]
       (if (nil? event-id)
         outcomes
-        (let [outcome (try
+        (let [_ (intercept/hit! :event/claimed {:event-id event-id})
+              outcome (try
                         (db/in-tx [tx ds] (process-event! tx runtime event-id))
                         (catch Exception e
                           (db/in-tx [tx ds]

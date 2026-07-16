@@ -14,6 +14,7 @@
   (:require [voucha.compiler :as compiler]
             [voucha.constraint :as constraint]
             [voucha.db :as db]
+            [voucha.policy :as policy]
             [voucha.repo.artifact :as artifact]
             [voucha.repo.effect :as effect]
             [voucha.repo.event :as event]
@@ -36,21 +37,36 @@
 
 (defn transitions-from
   "Every transition the artifact declares out of this node's current state,
-  each annotated with whether its hierarchical constraints hold right now."
-  [conn tree-id node-id]
-  (let [specs (specs-of conn tree-id)
-        nd (node/fetch conn tree-id node-id)
-        ctx (context-for conn nd)]
-    (->> (:transitions specs)
-         (filter #(and (= (:node-type nd) (:node-type %))
-                       (= (:local-state nd) (:from %))))
-         (mapv (fn [t]
-                 (let [{:keys [ok? failures]} (constraint/evaluate-all (:requires t) ctx)]
-                   {:event (:on t)
-                    :to (:to t)
-                    :handler (:handler t)
-                    :allowed? ok?
-                    :blocked-by (mapv :reason failures)}))))))
+  each annotated with whether its hierarchical constraints hold right now.
+
+  With an `actor-context` ({:actor .. :claims ..}, the shape Level-1 freezes onto
+  an event), each transition's Level-2 policies are evaluated too, over the same
+  guard the kernel runs — so the explanation of a policy denial cannot drift from
+  the decision that produced it. Without one, policy-guarded transitions are
+  reported hierarchical-only and flagged `:requires-actor`."
+  ([conn tree-id node-id] (transitions-from conn tree-id node-id nil))
+  ([conn tree-id node-id actor-context]
+   (let [specs (specs-of conn tree-id)
+         nd (node/fetch conn tree-id node-id)
+         ctx (context-for conn nd)]
+     (->> (:transitions specs)
+          (filter #(and (= (:node-type nd) (:node-type %))
+                        (= (:local-state nd) (:from %))))
+          (mapv (fn [t]
+                  (let [{:keys [ok? failures]} (constraint/evaluate-all (:requires t) ctx)
+                        guarded? (seq (:policies t))
+                        pol (when (and guarded? actor-context)
+                              (policy/evaluate-policies specs t {:node nd :ctx ctx
+                                                                 :event actor-context}))
+                        allowed? (and ok? (or (nil? pol) (:ok? pol)))]
+                    (cond-> {:event (:on t)
+                             :to (:to t)
+                             :handler (:handler t)
+                             :allowed? allowed?
+                             :blocked-by (into (mapv :reason failures)
+                                               (map :reason (:failures pol)))}
+                      (and guarded? (nil? actor-context))
+                      (assoc :requires-actor true)))))))))
 
 (defn allowed-next-events
   [conn tree-id node-id]
@@ -64,11 +80,14 @@
   "The direct answer to 'why is this node stuck?'
 
   A node is stuck when the artifact offers it transitions but the hierarchy
-  forbids every one of them, or when it is waiting on an effect."
-  [conn tree-id node-id]
+  forbids every one of them, or when it is waiting on an effect. Pass an
+  `actor-context` to include Level-2 policy verdicts for that actor, answering
+  'why can *this actor* not make this move?'"
+  ([conn tree-id node-id] (why-stuck conn tree-id node-id nil))
+  ([conn tree-id node-id actor-context]
   (let [nd (node/fetch conn tree-id node-id)
         specs (specs-of conn tree-id)
-        ts (transitions-from conn tree-id node-id)
+        ts (transitions-from conn tree-id node-id actor-context)
         outstanding (filter #(not (contains? effect/terminal-statuses (:status %)))
                             (effect/by-owner conn tree-id node-id))]
     {:node-id node-id
@@ -84,7 +103,7 @@
                                                  :retry-count])
                                 outstanding)
      :parked-events (mapv #(select-keys % [:event-id :event-type :last-error])
-                          (filter #(= node-id (:target-node-id %)) (event/parked conn tree-id)))}))
+                          (filter #(= node-id (:target-node-id %)) (event/parked conn tree-id)))})))
 
 (defn node-view
   [conn tree-id node-id]
@@ -109,7 +128,8 @@
   [conn tree-id node-id]
   (mapv #(select-keys % [:from-state :to-state :handler-name :triggering-event-id
                          :artifact-id :hierarchical-context-hash :context-read-set
-                         :state-patch :created-effects :emitted-events :created-at])
+                         :state-patch :created-effects :emitted-events :debug-provenance
+                         :created-at])
         (tlog/history conn tree-id node-id)))
 
 ;; --- chain view (design 19, 56) ------------------------------------------------

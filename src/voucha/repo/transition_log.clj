@@ -14,7 +14,7 @@
   [conn {:keys [transition-id tree-id node-id artifact-id triggering-event-id
                 from-state to-state handler-name context-read-set
                 operation-inputs-hash operation-outputs state-patch
-                emitted-events created-effects created-store-effects]
+                emitted-events created-effects created-store-effects debug-provenance]
          :or {emitted-events [] created-effects [] created-store-effects []}}]
   (db/execute-one!
    conn
@@ -22,8 +22,8 @@
       (transition_id, tree_id, node_id, artifact_id, triggering_event_id,
        from_state, to_state, handler_name, hierarchical_context_hash,
        context_read_set, operation_inputs_hash, operation_outputs, state_patch,
-       emitted_events, created_effects, created_store_effects)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+       emitted_events, created_effects, created_store_effects, debug_provenance)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     transition-id tree-id node-id artifact-id triggering-event-id
     from-state to-state handler-name
     (when context-read-set (codec/content-hash context-read-set))
@@ -33,7 +33,8 @@
     (patch/encode (or state-patch []))
     (codec/->jsonb emitted-events)
     (codec/->jsonb created-effects)
-    (codec/->jsonb created-store-effects)])
+    (codec/->jsonb created-store-effects)
+    (some-> debug-provenance codec/->jsonb)])
   transition-id)
 
 (defn- ->entry
@@ -55,6 +56,7 @@
      :emitted-events (codec/<-jsonb (:emitted_events row))
      :created-effects (codec/<-jsonb (:created_effects row))
      :created-store-effects (codec/<-jsonb (:created_store_effects row))
+     :debug-provenance (codec/<-jsonb (:debug_provenance row))
      :created-at (:created_at row)}))
 
 (defn history

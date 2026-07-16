@@ -134,19 +134,17 @@ Goal: make the platform testable and inspectable (§56, §59–63).
 - [x] Test harness: `givenTree` (declarative tree/state setup) → `whenEvent` → `expectState` / `expectRejectedTransition` /
       `expectEffect` / `expectAwait` (§62)
 - [x] Fake effect dispatcher and fake store dispatcher with scripted ack/completion/failure/timeout (§61)
-- [ ] Local dev runtime: kernel + Postgres + fakes + admin API in one process (`dev` mode) (§61).
-      *Corrected by the 2026-07-09 audit (F4): the components exist as libraries
-      (`runtime/start-workers!`, embedded Postgres, fake adapters) but no `dev` command assembles them
-      and there is no admin API. Remediation in Phase 9.*
+- [x] Local dev runtime: kernel + Postgres + fakes + admin API in one process (`dev` mode) (§61).
+      *Claimed prematurely; corrected by the 2026-07-09 audit (F4) and built in Phase 9
+      (`voucha.dev`, `voucha.admin`).*
 - [x] Simulation controls: inject acknowledgement, completion, failure, timeout, manual intervention (§61)
 - [x] Inspection/query API: tree state, node states, allowed next events, blocked transitions with failing constraint,
       outstanding effects, external request ids, transition/event/effect history (§63)
 - [x] Chain view projection: profile-defined chain steps derived from node/effect states and aggregation rules,
       with per-step progress counts (§19, §56)
 - [x] CLI: `compile`, `send-event`, `inspect`, `why`, `history`, `graph`, `chain`, `profiles`, `replay`, `verify` (§60)
-- [ ] CLI: `init` and `dev` (§60).
-      *Corrected by the 2026-07-09 audit (F4): these two commands were claimed but never built.
-      Remediation in Phase 9.*
+- [x] CLI: `init` and `dev` (§60).
+      *Claimed prematurely; corrected by the 2026-07-09 audit (F4) and built in Phase 9.*
 - [x] Graph export of the compiled machine (DOT or similar) (§60)
 
 Exit criteria: from the CLI you can compile the standard profile, start dev mode, send events, watch the chain view advance, and answer "why is this node stuck?" (§63).
@@ -220,95 +218,147 @@ A transition validated against a parent's state can commit after that parent has
 because ancestor reads take no lock and nothing re-validates their versions at commit. The incidental
 protection from counter CAS only covers transitions whose from/to states are counted.
 
-- [ ] Reproduce the race as a failing test first: hold a kernel transaction open after constraint
+- [x] Reproduce the race as a failing test first: hold a kernel transaction open after constraint
       evaluation (Attempt `CREATED→DISPATCHING` under Operation not-CANCELLED), commit a concurrent
       `OperationCancelled`, and assert the attempt must NOT end up DISPATCHING under a CANCELLED
       operation. Use two real connections and a latch, as the optimistic-lock tests do.
-- [ ] Lock ancestors read by constraints: in `load-context`, when a transition's constraints read
+      *Amended while writing it: the end state alone cannot express the defect. `Attempt →
+      DISPATCHING` then `Operation → CANCELLED` is a legal serial history, so that pair of states is
+      reachable either way. What the old kernel permits is the **interleaving** — each transaction
+      validating against a context the other invalidates before commit. The test therefore asserts the
+      §54 guarantee directly: with a child mid-transition, the concurrent parent write must block
+      (`SET LOCAL lock_timeout`, then assert the timeout). It fails on the old kernel, where the cancel
+      commits straight through.*
+- [x] Lock ancestors read by constraints: in `load-context`, when a transition's constraints read
       ancestor state, load those rows with `SELECT ... FOR SHARE` so a concurrent parent transition
       (which updates the row under CAS) blocks until the child commits, and vice versa.
       *Preferred over CAS-bumping the parent's `lock_version`: a bump would serialise sibling
       transitions that merely read the same parent, destroying the parallel-siblings property
       (§54); FOR SHARE lets concurrent readers proceed and only conflicts reader-vs-writer.*
-- [ ] Extend the same guarantee to `parent-state-allows-child?`: the parent row it consults must be
+      *Refined during implementation: FOR SHARE alone deadlocks. A transition that folds counter
+      deltas into its parent later **upgrades** that share lock to exclusive, and two siblings both
+      upgrading wait on each other. Such transitions therefore take `FOR UPDATE` on the parent from
+      the start — which is exactly the serialisation the counter CAS already imposed, so nothing is
+      lost. The mode is read off the artifact's declared `:from`/`:to` states, so a transition that
+      writes no counter still takes only FOR SHARE and siblings still run in parallel.*
+- [x] Extend the same guarantee to `parent-state-allows-child?`: the parent row it consults must be
       the FOR SHARE-loaded one from context, never a separate unlocked read.
-- [ ] Deadlock note in `kernel.clj`: locks are always taken child-then-ancestor, upward; document why
+      *It already read `(:parent ctx)`; locking `load-context` was sufficient. Recorded in its
+      docstring so a later refactor cannot quietly reintroduce an unlocked read.*
+- [x] Deadlock note in `kernel.clj`: locks are always taken child-then-ancestor, upward; document why
       the ordering is consistent (a transition never locks another node's descendants).
-- [ ] Concurrency test: N sibling transitions under one parent proceed in parallel (FOR SHARE does
+      *Corrected during implementation: the order is **ancestor-then-child, shallowest first**. Taking
+      the child first deadlocks a Transaction's transition (locks Batch, writes its counters on File)
+      against its Batch's (locks File, writes Batch) — the two would hold and want the same pair in
+      opposite order. Locking shallowest-first makes every transaction on one root-to-leaf path acquire
+      rows in the same global order. The invariant that makes it total is unchanged: a transition locks
+      its ancestors and writes itself, and never locks another node's descendants.*
+- [x] Concurrency test: N sibling transitions under one parent proceed in parallel (FOR SHARE does
       not serialise readers) — guard against the fix quietly reintroducing a bottleneck.
 
 Exit criteria: the race test fails on the old kernel, passes on the new one; the parallel-siblings
-test shows no serialisation; full suite green.
+test shows no serialisation; full suite green. **Met** (`tests/voucha/concurrency_test.clj`).
 
 ### F2 — Complete the effect lifecycle (§27, §16)
 
 `COMPLETION_TIMED_OUT`/`CANCELLED` have no writers, `effect_instance.timeout_at` is never populated or
 scanned, and a node that fails leaves its outstanding effects stranded forever.
 
-- [ ] Cancel outstanding effects on owner terminality: when `persist-plan!` moves a node to a terminal
+- [x] Cancel outstanding effects on owner terminality: when `persist-plan!` moves a node to a terminal
       state, resolve the node's non-terminal effects — `CREATED`/`DISPATCH_FAILED` → `CANCELLED`
       (nothing external happened, or the failure is known); `DISPATCHED`/`ACKNOWLEDGED` → `CANCELLED`
       with `failure_payload` recording prior status and `requires-operator` when the external system
       may hold work (the external side is NOT assumed undone). Record each cancellation in
       `effect_attempt` so the history says why.
-- [ ] Effect-level completion timeout: add optional `:completion-timeout-ms` (+ `:timeout-event`) to
+      *`DISPATCHING` joins the operator-flagged bucket: an adapter call in flight may already have
+      reached the external system. The cancellation runs before the plan's own effects are inserted,
+      so a plan cannot cancel what it just decided to do. The `effect_attempt` number is computed in
+      SQL (`MAX(attempt_no)+1`) rather than from `retry_count`, because a dispatcher mid-call is about
+      to claim that number for itself.*
+- [x] Effect-level completion timeout: add optional `:completion-timeout-ms` (+ `:timeout-event`) to
       effect declarations; compiler validates the event is declared. `persist-plan!` populates
       `timeout_at`; a dispatcher scan moves `DISPATCHED`/`ACKNOWLEDGED` effects past `timeout_at` to
       `TIMED_OUT` and emits the timeout event (§27: acknowledged-but-never-completed is its own path,
       distinct from the transition-level `timeout_schedule`).
-- [ ] Cancelled/timed-out effects leave the metrics backlog (they are terminal) but surface in a new
+      *`dispatcher/fire-effect-timeouts!`, added to `run-once!`. The compiler rejects each half without
+      the other: a duration with no event, or an event with no duration, can never fire.*
+- [x] Cancelled/timed-out effects leave the metrics backlog (they are terminal) but surface in a new
       `metrics/unresolved-external-work` list when `requires-operator` is set — an operator must still
       reconcile work the external system may hold.
-- [ ] Declare `:completion-timeout-ms` on `mainframe.submitBatch` in the standard profile as the
+- [x] Declare `:completion-timeout-ms` on `mainframe.submitBatch` in the standard profile as the
       reference use.
-- [ ] Tests: batch timeout → FAILED cancels its DISPATCHED submit effect with operator flag;
+      *Required a new profile transition, `Batch SUBMITTED --MainframeBatchTimedOut--> FAILED`: the
+      timeout now outlives `SUBMISSION_PENDING`, which is the whole point, so the state it lands in
+      must be able to receive it.*
+- [x] Tests: batch timeout → FAILED cancels its DISPATCHED submit effect with operator flag;
       acknowledged effect past `timeout_at` → `TIMED_OUT` + event drives the node; `deliver-callback!`
       to a cancelled effect is refused as already-terminal.
 
 Exit criteria: no test scenario leaves a non-terminal effect owned by a terminal node; full suite green.
+**Met** (`tests/voucha/effect_lifecycle_test.clj`, which asserts the invariant with a direct query
+against `state_node` joined to `effect_instance`, not merely per-effect).
 
 ### F5 — Validate plan emissions against the artifact (§31, §65)
 
-- [ ] `validate-plan-against-artifact!` rejects a plan whose `:emit` contains an event type not in the
+- [x] `validate-plan-against-artifact!` rejects a plan whose `:emit` contains an event type not in the
       artifact's `:events` (undeclared events currently flow straight into `event_log`).
-- [ ] Validate `emit-to`: the target node must exist in the tree, and the event type must be declared;
+- [x] Validate `emit-to`: the target node must exist in the tree, and the event type must be declared;
       reject otherwise. Downward commands to a child created *in the same plan* must pass (validate
       against plan `:child` entries as well as persisted nodes).
-- [ ] Compiler: warn-level check that a transition's runtime-observable emissions (`:emit` on the
+- [x] Compiler: warn-level check that a transition's runtime-observable emissions (`:emit` on the
       spec) name events some route or transition can consume — an emitted event nothing listens to is
       almost always a typo. (Warning, not error: fire-and-forget audit events are legitimate.)
-- [ ] Tests: handler emitting an undeclared event aborts the transition atomically; `emit-to` to a
+      *`compiler/warnings` rides alongside the artifact, never inside it: warnings describe the
+      definition, they are not rules the kernel executes, and hashing them would make advice change
+      the artifact id. `txsm compile` prints them to stderr; `txsm dev` prints them in its banner.*
+- [x] Tests: handler emitting an undeclared event aborts the transition atomically; `emit-to` to a
       nonexistent node aborts; `emit-to` to a same-plan child succeeds (regression: `tx-post` does
       exactly this).
 
 Exit criteria: a plan cannot introduce an event type the artifact never declared; full suite green.
+**Met** (`tests/voucha/plan_validation_test.clj`).
 
 ### F4 — `txsm init` and `txsm dev` (§60, §61)
 
-- [ ] `txsm dev`: start embedded Postgres (promote the Zonky dependency into a `:dev` alias), run
+- [x] `txsm dev`: start embedded Postgres (promote the Zonky dependency into a `:dev` alias), run
       migrations, compile a definition var given on the command line, register its handlers, start
       kernel + dispatcher workers with fake adapters for any effect lacking a real one, and print the
       JDBC URL so `txsm inspect`/`send-event`/`chain` work against the running instance.
-- [ ] Minimal admin API in dev mode (§61): HTTP GET tree/node/why/chain + POST event, as a thin JSON
+      *`voucha.dev` lives under `dev/` rather than `src/`: it is the only namespace depending on an
+      embedded database, and a production runtime must never load it. The CLI reaches it with
+      `requiring-resolve` and says so if the alias is missing. A fake carries an effect only as far as
+      its declared lifecycle's first stop — DISPATCHED for a queue send, ACKNOWLEDGED for an effect
+      that acknowledges — because a fake that raced to COMPLETED would hide the states an operator
+      most needs to see. `dev` reports which effects it faked.*
+- [x] Minimal admin API in dev mode (§61): HTTP GET tree/node/why/chain + POST event, as a thin JSON
       wrapper over `voucha.inspect`/`kernel/submit-event!`. No auth (D11: deployment's concern);
       binds to localhost.
-- [ ] Simulation controls in dev mode: expose `deliver-callback!` and `fire-due-timeouts!` through the
+      *On the JDK's `com.sun.net.httpserver`, so dev mode adds no dependency. `POST /tree` was added
+      beyond the plan: without it a fresh project has nothing to send events to, and the §61 checklist
+      is not demonstrable. `GET /health` serves the metrics snapshot.*
+- [x] Simulation controls in dev mode: expose `deliver-callback!` and `fire-due-timeouts!` through the
       admin API so acknowledgement/completion/failure/timeout can be injected without a REPL (§61's
-      simulation list).
-- [ ] `txsm init`: scaffold a project — `deps.edn` depending on voucha, a definition stub extending
+      simulation list). *`POST /simulate/callback` and `POST /simulate/timeouts`; the latter fires both
+      the transition-level and the new effect-level scans.*
+- [x] `txsm init`: scaffold a project — `deps.edn` depending on voucha, a definition stub extending
       the standard profile, a handlers namespace stub, and a smoke test using the harness.
-- [ ] E2E test: `txsm dev` boots, accepts an event over the admin API, advances a node, answers `why`.
+      *The stub starts from the reference handlers and overrides one, so the generated project compiles,
+      boots under `txsm dev` and passes its own smoke test before the first edit. `init` refuses to
+      overwrite an existing file.*
+- [x] E2E test: `txsm dev` boots, accepts an event over the admin API, advances a node, answers `why`.
 
-Exit criteria: the §61 checklist is demonstrable end-to-end from a fresh `txsm init` project.
+Exit criteria: the §61 checklist is demonstrable end-to-end from a fresh `txsm init` project. **Met**:
+`tests/voucha/dev_test.clj` boots the real runtime (embedded Postgres, workers, HTTP server) and drives
+the reference app over HTTP; the scaffolded project's own smoke test passes against a local voucha.
 
 ### F7 — Update decisions.md D6 (documentation)
 
-- [ ] Rewrite D6 to describe the implemented mechanism: the kernel folds a child's state change into
+- [x] Rewrite D6 to describe the implemented mechanism: the kernel folds a child's state change into
       its parent's counters inside the child's own transaction (membership-based, decrement on exit);
       bubbled events trigger parent *transitions*, never counter maintenance. Record the original
       event-driven wording as superseded, with the reason (a handler that emits nothing left counters
       stale forever).
-- [ ] Cross-link D6 to the F1 fix once landed (counter CAS and FOR SHARE are the two halves of §54).
+- [x] Cross-link D6 to the F1 fix once landed (counter CAS and FOR SHARE are the two halves of §54).
 
 ### F3 / F6 / F8 — file as tickets (scope decisions, not defects)
 
@@ -317,12 +367,37 @@ Exit criteria: the §61 checklist is demonstrable end-to-end from a fresh `txsm 
       compiler check "missing operation version" (§8, §22, §33–35, §63; audit F3).
 - [ ] Ticket (enhancement, prio-low): per-effect retry policy — declared dispatch retry count/backoff
       and completion retry on the effect, superseding global dispatcher config (§29; audit F6).
+      *Note: the per-effect *timeout* half of F6 landed here as `:completion-timeout-ms`; only retry
+      policy remains.*
 - [ ] Ticket (enhancement, prio-low): F8 leftovers — populate or drop the three unused
       `external_*_id` columns; correlation-key routing for general inbound events; per-step chain
       restart policy; profile packaging as versioned libraries (D12 nuance).
 
 Exit criteria: three tickets exist via `.claude/skills/create-enhancement`, each carrying the audit
-section it traces to.
+section it traces to. **Blocked**: `GITEA_TOKEN` is unset (`.env.claude` is empty), so the skill cannot
+reach the tracker. The three bodies are written and ready at `tmp/phase9-tickets/`; file them with
+`.claude/skills/create-enhancement/scripts/create-enhancement --title=... --body-file=...` once a token
+is configured.
+
+### Found by the post-implementation code review (each fixed, each preceded by a red test)
+
+- [x] **A plan could land in a state its transition never declared.** `validate-plan-against-artifact!`
+      checked only that the state existed on the node type. Everything derived from the declared edge
+      was therefore unsound — reachability, graph export, chain views, and the F1 parent lock, which is
+      chosen from the declared `:to` *before* the handler runs. A handler reaching a counted state the
+      lock was not chosen for would have upgraded FOR SHARE to FOR UPDATE and deadlocked its siblings:
+      F1's fix undone. The plan's state must now equal the transition's `:to`.
+- [x] **A dispatcher could resurrect a cancelled effect** — F2 undone by a race. Adapters run outside
+      the transaction, so an effect can be cancelled while its adapter is still out; applying the late
+      outcome moved a terminal effect back to `ACKNOWLEDGED`, stranding it under a terminal node. Every
+      write that moves an effect now refuses a terminal one and emits no event.
+- [x] **Two workers could process one event.** `drain!` claims in a transaction that commits before
+      `process-event!` runs in another, so the claim held nothing. The second worker evaluated the event
+      against a node the first had already moved, found no transition, and overwrote `PROCESSED` with
+      `REJECTED`. Pre-existing; dev mode's worker threads made it reachable. `process-event!` now takes
+      the event row `FOR UPDATE` and returns `:already-processed` if it lost.
 
 Phase exit criteria: F1/F2/F5 landed with the failing-test-first discipline (each fix preceded by a
 red test), F4 demonstrable, decisions.md current, tickets filed, full suite green, CHANGES.md updated.
+**Met except ticket filing** (blocked on credentials, above). Suite: 149 tests, 595 assertions, green,
+stable across repeated runs.

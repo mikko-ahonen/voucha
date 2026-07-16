@@ -8,7 +8,8 @@
 
   Handlers are deterministic. They read `ctx`, they return a plan. They never
   call a database, a clock, or a mainframe."
-  (:require [voucha.plan :as plan]))
+  (:require [voucha.plan :as plan]
+            [voucha.profiles.file-batch-transaction :as fbt]))
 
 (defn- node-id [ctx] (get-in ctx [:node :node-id]))
 (defn- node-data [ctx] (get-in ctx [:node :local-data]))
@@ -313,3 +314,15 @@
    'attempt/completed at-completed
    'attempt/failed at-failed
    'attempt/timed-out at-timed-out})
+
+(def app
+  "What `txsm dev` and `txsm verify` need: a definition, the handlers implementing
+  its transitions, and the adapters that reach the outside world.
+
+  No adapters are named here, so `txsm dev` fakes every effect the profile
+  declares -- which is exactly what makes the reference application runnable
+  without a mainframe."
+  {:definition fbt/definition
+   :handlers handlers
+   :effect-adapters {}
+   :store-adapters {}})

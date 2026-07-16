@@ -17,7 +17,16 @@
 (def profile-name "file-batch-transaction")
 (def profile-version "v1")
 
+;; How long the batch waits for the mainframe to acknowledge its submission. The
+;; batch is still in SUBMISSION_PENDING, so this is a transition-level timeout.
 (def submit-timeout-ms (* 15 60 1000))
+
+;; How long the whole submission has to complete, measured from the moment the
+;; effect is created. It must outlive acknowledgement -- which moves the batch to
+;; SUBMITTED and disarms the timeout above -- so the deadline belongs to the
+;; effect rather than to any one state (design 27). Necessarily longer than
+;; `submit-timeout-ms`, which it subsumes.
+(def submit-completion-timeout-ms (* 60 60 1000))
 
 (def events
   #{;; File
@@ -92,6 +101,9 @@
     ;; dispatch must be resolved by asking, never by resubmitting (design 29).
     :uncertainty-policy :query
     :status-query "mainframe.batchStatus"
+    ;; Acknowledged and then silent is a distinct failure from never acknowledged.
+    :completion-timeout-ms submit-completion-timeout-ms
+    :timeout-event "MainframeBatchTimedOut"
     :ack-event "MainframeBatchAcknowledged"
     :completion-event "MainframeBatchCompleted"
     :failure-event "MainframeBatchFailed"}})
@@ -219,6 +231,12 @@
     :requires [{:constraint :counter :counter :tx-failed :op :> :value 0}]}
    {:node-type "Batch" :from "SUBMITTED" :on "MainframeBatchFailed" :to "FAILED"
     :handler 'batch/failed
+    :emit ["BatchCompleted"]}
+   ;; The submit effect's own completion timeout, arriving after acknowledgement
+   ;; moved the batch here. The mainframe may still be holding the batch, which is
+   ;; why cancelling the effect flags it for an operator rather than closing it.
+   {:node-type "Batch" :from "SUBMITTED" :on "MainframeBatchTimedOut" :to "FAILED"
+    :handler 'batch/submit-timed-out
     :emit ["BatchCompleted"]}
    {:node-type "Batch" :from "ENRICHMENT_PENDING" :on "BatchFailed" :to "FAILED"
     :handler 'batch/failed

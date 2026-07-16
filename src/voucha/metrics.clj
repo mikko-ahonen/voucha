@@ -5,7 +5,8 @@
   that will not settle, events that have parked, timeouts about to fire. Each is
   a query, not a counter kept in memory, so a freshly started process reports the
   same truth as one that has been up for a week."
-  (:require [voucha.db :as db]
+  (:require [voucha.codec :as codec]
+            [voucha.db :as db]
             [voucha.repo.effect :as effect]
             [voucha.repo.event :as event]))
 
@@ -40,6 +41,28 @@
                         WHERE status = ? AND next_attempt_at IS NULL
                           AND failure_payload->>'requires-operator' = 'true'"
                       effect/status-dispatch-failed])))
+
+(defn unresolved-external-work
+  "Work the external system may still hold, on effects the runtime has closed.
+
+  Cancelling an effect whose request may already have been sent settles the
+  runtime's side of it and nothing more (design 16, 27). The effect is terminal,
+  so it has left `effect-backlog` and no event will ever resolve it -- but a
+  human must still reconcile whatever the outside world is holding."
+  [conn]
+  (mapv (fn [r] {:effect-instance-id (:effect_instance_id r)
+                 :tree-id (:tree_id r)
+                 :owner-node-id (:owner_node_id r)
+                 :effect-name (:effect_name r)
+                 :status (:status r)
+                 :external-request-id (:external_request_id r)
+                 :prior-status (get (codec/<-jsonb (:failure_payload r)) :prior-status)})
+        (db/execute! conn
+                     (into ["SELECT * FROM effect_instance
+                              WHERE failure_payload->>'requires-operator' = 'true'
+                                AND status IN (?,?,?,?)
+                              ORDER BY updated_at"]
+                           (vec effect/terminal-statuses)))))
 
 (defn parked-events
   [conn]
@@ -94,6 +117,7 @@
     :due-timeouts (due-timeouts conn)
     :effect-backlog (effect-backlog conn)
     :uncertain-effects (count (uncertain-effects conn))
+    :unresolved-external-work (count (unresolved-external-work conn))
     :stalled-nodes (count (stalled-nodes conn stall-minutes))}))
 
 (defn log-line

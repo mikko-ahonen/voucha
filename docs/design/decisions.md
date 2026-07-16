@@ -39,12 +39,30 @@ External effects and store effects share `effect_instance` with an `effect_kind`
 additionally write `effect_write_log`. Lifecycle, idempotency, retry, timeout, and dispatcher-claiming
 machinery are built once; "outstanding effects for node" stays one query.
 
-## D6. Aggregation: event-driven parent counters
+## D6. Aggregation: kernel-maintained parent counters, folded in the child's transaction
 
-Child terminal transitions emit events that bubble to the parent; the parent's own transitions update
-aggregate counters in its `local_data`. The parent is the single writer of its aggregates, serialized by
-its `lock_version` — strong consistency without cross-node locking, and no COUNT(*) over large child
-sets on the hot path. (§55 event-driven parent update.)
+Aggregate counters live in the parent's `local_data` and count *current membership*: the number of
+children presently in a counted set of states. When a child transitions, the kernel folds the resulting
+deltas into its parent inside the child's own transaction — a decrement for each counted state the child
+leaves, an increment for each it enters. The parent row's `lock_version` still serialises the siblings
+that write it, so there is no COUNT(*) over large child sets on the hot path.
+
+Counters are runtime-owned state, maintained by the kernel, and the update is checkpointed like any other
+state change. Handlers never touch them. Bubbled events (`TransactionEnriched` → its Batch) still exist,
+but they trigger the parent's *transitions*; they do not maintain its counters.
+
+**Superseded wording.** This decision originally read: "child terminal transitions emit events that
+bubble to the parent; the parent's own transitions update aggregate counters." Implementation showed two
+faults. A domain author who forgot to emit — or who emitted an event the parent had no transition for —
+left the parent with counters that could never reconcile, and the failure was silent. And increment-only
+counting double-counted a child that entered a counted state and later left it (`ENRICHED`, then
+`FAILED`), so a batch could be "reconciled" by more children than it had. Membership counting maintained
+by the kernel fixes both: the counter cannot drift from the tree, because nothing but the tree writes it.
+
+`lock_version` covers only the rows a transition *writes*. The ancestors it *reads* — the parent state a
+constraint validated against — are covered by the row locks described in §54 and taken in
+`kernel/load-context`. The two are halves of one guarantee: nothing a transition depended on can change
+between its validation and its commit. See the audit's F1 finding and the Phase 9 remediation.
 
 ## D7. Poison events: bounded retry, then park
 
