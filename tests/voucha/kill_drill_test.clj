@@ -31,7 +31,7 @@
       (kernel/create-tree! tx {:tree-id "T" :artifact-id aid :root-node-id "F1"
                                :root-node-type "File"})
       (kernel/submit-event! tx {:event-id "e1" :tree-id "T" :target-node-id "F1"
-                                :event-type "FileParseRequested"}))))
+                                :event-type "FileReceived" :payload {:name "f" :batches []}}))))
 
 (defn- state-of [node-id]
   (:local-state (db/in-tx [tx *ds*] (node/fetch tx "T" node-id))))
@@ -39,8 +39,8 @@
 (defn- status-of [event-id]
   (:status (db/in-tx [tx *ds*] (event/fetch tx event-id))))
 
-(defn- parse-checkpoints []
-  (filterv #(= "PARSING" (:to-state %))
+(defn- receive-checkpoints []
+  (filterv #(= "WRITING_RECEIVE_FILE" (:to-state %))
            (db/in-tx [tx *ds*] (tlog/history tx "T" "F1"))))
 
 (defn- run-killdrill!
@@ -68,17 +68,17 @@
 
     (testing "the work that committed before the kill survived it"
       (is (= "PROCESSED" (status-of "e1")))
-      (is (= "PARSING" (state-of "F1")))
-      (is (= 1 (count (parse-checkpoints))) "exactly one parse checkpoint"))
+      (is (= "WRITING_RECEIVE_FILE" (state-of "F1")))
+      (is (= 1 (count (receive-checkpoints))) "exactly one receive-file checkpoint"))
 
     (testing "the transition that was in flight when the JVM died rolled back"
       (is (= "RECEIVED" (status-of "e2")) "still pending, nothing half-applied")
-      (is (not= "PARSED" (state-of "F1"))))
+      (is (not= "PROCESSING_BATCHES" (state-of "F1"))))
 
     (testing "a fresh runtime resumes from the checkpoint and finishes the work"
       (let [rt {:handlers app/handlers :event {:max-attempts 3}}]
         (kernel/drain! *ds* rt)
-        (is (= "PARSED" (state-of "F1")) "the in-flight event completed on restart")
+        (is (= "PROCESSING_BATCHES" (state-of "F1")) "the in-flight event completed on restart")
         (is (= "PROCESSED" (status-of "e2")))
-        (is (= 1 (count (parse-checkpoints)))
-            "and the already-committed parse was never re-executed")))))
+        (is (= 1 (count (receive-checkpoints)))
+            "and the already-committed receive-file was never re-executed")))))

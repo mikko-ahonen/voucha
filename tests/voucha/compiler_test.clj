@@ -247,44 +247,44 @@
         b (compiler/compile-definition fbt/definition)]
     (is (= (:artifact-id a) (:artifact-id b)))
     (is (= "file-batch-transaction" (:profile-name a)))
-    (is (= "v1" (:profile-version a)))))
+    (is (= "v2" (:profile-version a)))))
 
 (deftest standard-profile-encodes-the-design-constraints
   (let [{:keys [specs]} (compiler/compile-definition fbt/definition)]
-    (testing "a transaction cannot post unless its batch is at or past submission (design 14)"
-      (let [t (compiler/transition-for specs "Transaction" "ENRICHED" "TransactionReadyForPosting")]
+    (testing "a transaction cannot pay unless its batch is actively paying (design 14)"
+      (let [t (compiler/transition-for specs "Transaction" "TX_FCM_COMPLETE" "TransactionPayCommanded")]
         (is (= [{:constraint :parent-state
-                 :allowed ["ENRICHMENT_STORED" "SUBMISSION_PENDING" "SUBMITTED"]}]
+                 :allowed ["BATCH_PAYING"]}]
                (:requires t)))))
 
-    (testing "a batch cannot complete while a transaction is still POSTING (design 14, 16)"
-      (is (= ["POSTED" "FAILED" "REJECTED"]
-             (compiler/child-states-allowed specs "Batch" "COMPLETED" "Transaction")))
-      (is (not (contains? (set (compiler/child-states-allowed specs "Batch" "COMPLETED" "Transaction"))
-                          "POSTING"))))
+    (testing "a batch cannot complete while a transaction is still paying (design 14, 16)"
+      (is (= ["TX_COMPLETED" "TX_FAILED"]
+             (compiler/child-states-allowed specs "Batch" "BATCH_COMPLETED" "Transaction")))
+      (is (not (contains? (set (compiler/child-states-allowed specs "Batch" "BATCH_COMPLETED" "Transaction"))
+                          "TX_PAYING"))))
 
     (testing "a file cannot complete unless all batches are terminal (design 17)"
-      (let [t (compiler/transition-for specs "File" "BATCHES_CREATED" "BatchCompleted")]
+      (let [t (compiler/transition-for specs "File" "PROCESSING_BATCHES" "BatchSettled")]
         (is (= [{:constraint :counters-cover-children
                  :counters [:batches-completed :batches-failed]}]
                (:requires t)))))
 
-    (testing "an attempt cannot be retried if its parent operation is cancelled (design 14)"
-      (let [t (compiler/transition-for specs "Attempt" "CREATED" "AttemptDispatchRequested")]
-        (is (contains? (set (:forbidden (first (:requires t)))) "CANCELLED"))))
+    (testing "an attempt may run only while its payment is attempting that rail (design 14)"
+      (let [t (compiler/transition-for specs "Attempt" "ATTEMPT_NEW" "IpAttemptCommanded")]
+        (is (= ["PAYMENT_ATTEMPTING_IP"] (:allowed (first (:requires t)))))))
 
-    (testing "the mainframe effect resolves uncertainty by querying, never resubmitting (design 29)"
-      (let [e (compiler/effect-spec specs "mainframe.submitBatch")]
+    (testing "the IP rail effect resolves uncertainty by querying, never resubmitting (design 29)"
+      (let [e (compiler/effect-spec specs "rail.ip.send")]
         (is (= :query (:uncertainty-policy e)))
-        (is (= "mainframe.batchStatus" (:status-query e)))))
+        (is (= "rail.ip.status" (:status-query e)))))
 
     (testing "counters route child states to parent aggregates (D6)"
-      (is (= [:tx-enriched] (compiler/counters-watching specs "Batch" "Transaction" "ENRICHED")))
-      (is (= [:tx-failed] (compiler/counters-watching specs "Batch" "Transaction" "FAILED"))))
+      (is (= [:tx-paid] (compiler/counters-watching specs "Batch" "Transaction" "TX_COMPLETED")))
+      (is (= [:tx-failed] (compiler/counters-watching specs "Batch" "Transaction" "TX_FAILED"))))
 
     (testing "terminality is a per-node-type artifact fact, not a kernel constant"
-      (is (compiler/terminal? specs "Batch" "COMPLETED"))
-      (is (not (compiler/terminal? specs "Batch" "SUBMITTED"))))))
+      (is (compiler/terminal? specs "Batch" "BATCH_COMPLETED"))
+      (is (not (compiler/terminal? specs "Batch" "BATCH_PAYING"))))))
 
 (deftest kernel-has-no-knowledge-of-profile-concepts
   ;; Invariant (design 65): "No kernel logic that special-cases Batch or Transaction."
@@ -295,6 +295,6 @@
           ;; strip comments and docstrings is overkill; check code forms only by
           ;; looking for the words as quoted string literals used in logic
           offenders (filter #(re-find (re-pattern (str "\\(=\\s+\"" % "\"")) src)
-                            ["File" "Batch" "Transaction" "Operation" "Attempt"])]
+                            ["File" "Batch" "Transaction" "Payment" "Attempt"])]
       (is (empty? offenders)
           (format "%s compares against profile node type(s) %s" ns* offenders)))))

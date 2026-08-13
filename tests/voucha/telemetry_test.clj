@@ -40,7 +40,7 @@
 (defn- submit! [event-id]
   (db/in-tx [tx *ds*]
     (kernel/submit-event! tx {:event-id event-id :tree-id "T" :target-node-id "F1"
-                              :event-type "FileParseRequested"})))
+                              :event-type "FileReceived" :payload {:name "f" :batches []}})))
 
 (deftest an-audit-observer-emits-telemetry-atomically-then-after-commit
   (new-tree!)
@@ -51,7 +51,7 @@
     (submit! "e1")
     (kernel/drain! *ds* rt)
 
-    (is (= "PARSING" (state-of "F1")))
+    (is (= "WRITING_RECEIVE_FILE" (state-of "F1")))
     (testing "the telemetry row was written in the transition's own transaction"
       (is (= 1 (count (pending-telemetry)))))
     (testing "but not delivered: no I/O happened inside the kernel transaction"
@@ -63,9 +63,9 @@
       (let [rec (first @sink)]
         (is (= "F1" (:node-id rec)))
         (is (= "File" (:node-type rec)))
-        (is (= "RECEIVED" (:from rec)))
-        (is (= "PARSING" (:to rec)))
-        (is (= "file/start-parse" (:handler rec)))))))
+        (is (= "FILE_NEW" (:from rec)))
+        (is (= "WRITING_RECEIVE_FILE" (:to rec)))
+        (is (= "file/received" (:handler rec)))))))
 
 (deftest a-rolled-back-transition-emits-no-telemetry
   ;; Audit is atomic with the transition: install the observer, then a crash after
@@ -80,7 +80,7 @@
     (submit! "e2")
     (kernel/drain! *ds* rt)
 
-    (is (= "RECEIVED" (state-of "F1")) "the transition rolled back")
+    (is (= "FILE_NEW" (state-of "F1")) "the transition rolled back")
     (is (empty? (pending-telemetry)) "and so did its telemetry")
     (is (empty? @sink))))
 
@@ -89,5 +89,5 @@
   (let [rt {:handlers app/handlers :event {:max-attempts 5} :telemetry-sink (constantly nil)}]
     (submit! "e3")
     (kernel/drain! *ds* rt)
-    (is (= "PARSING" (state-of "F1")))
+    (is (= "WRITING_RECEIVE_FILE" (state-of "F1")))
     (is (empty? (pending-telemetry)) "the seam is inert until an observer is installed")))

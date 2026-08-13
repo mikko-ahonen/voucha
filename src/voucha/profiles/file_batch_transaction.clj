@@ -1,378 +1,454 @@
 (ns voucha.profiles.file-batch-transaction
-  "The standard MVP process profile (design 11):
+  "A comprehensive payment-engine process profile (design 11), modelled after a
+  reference payment engine:
 
-      File -> Batch -> Transaction -> Operation -> Attempt
+      File -> Batch -> Transaction -> Payment -> Attempt
 
-  This is a profile, not a kernel concept. Nothing in the kernel knows what a
-  Batch is; it reads these node types, states, constraints and counters out of a
-  compiled artifact like any other (design 12).
+  A File of Batches of Transactions is written to a receive file, then each Batch
+  is funded (bulk provisioning), its Transactions validated and screened for
+  financial crime (FCM), and each Transaction paid through a Payment. A Payment
+  reserves liquidity and then attempts one of two rails:
 
-  Child completion bubbles upward as a distinct event from the one that caused
-  it -- a Transaction reaching ENRICHED emits TransactionEnriched, which routes
-  to its Batch (design 31). Aggregating routes are marked :on-unsatisfied
-  :ignore: a batch that is not yet fully enriched simply does not advance when
-  one of its transactions finishes, which is progress, not an error."
+    * IP  -- an instant-payment rail: an asynchronous send, then an out-of-band
+             response that arrives later as a callback (a queued effect whose
+             outcome is delivered on a separate channel).
+    * SML -- a settlement rail: a synchronous debit that succeeds or fails in one
+             round trip.
+
+  Reserved liquidity is released as a compensating step (idempotent, so it is
+  safe on the retry and the release-if-reserved paths). At the Batch level a bulk
+  provisioner reserves funds up front and performs a release-and-credit afterward.
+  Both rail effects use the :query uncertainty policy (design 29): a payment whose
+  outcome is unknown is resolved by asking the rail, never by resending it.
+
+  This is a profile, not kernel logic. Nothing in the kernel knows what a rail is;
+  it reads these node types, states, effects, counters and constraints out of a
+  compiled artifact (design 12).
+
+  Orchestration idioms:
+
+    * A parent that creates children records their ids in `:children`, so it can
+      fan a downward command out to each (`command-children` in the handlers).
+    * A child bubbles a single settle event upward per milestone (design 31); the
+      parent aggregates with a counter and `:on-unsatisfied :ignore`, so a
+      not-yet-complete parent simply waits rather than rejecting.
+    * A worker-owned step is an effect: its completion or failure event drives the
+      next transition. A PE-owned step is an internal self-emit or an aggregate.
+
+  Simplification vs. the reference engine: the File- and Batch-level validation
+  and FCM *phases* are expressed as autonomous child flow plus parent aggregation
+  rather than strict lockstep phase choreography, which keeps the orchestration
+  legible while preserving the five-level hierarchy, the dual rails, liquidity and
+  provisioning compensation, and bounded retry."
   (:require [voucha.profile :as profile]))
 
 (def profile-name "file-batch-transaction")
-(def profile-version "v1")
-
-;; How long the batch waits for the mainframe to acknowledge its submission. The
-;; batch is still in SUBMISSION_PENDING, so this is a transition-level timeout.
-(def submit-timeout-ms (* 15 60 1000))
-
-;; How long the whole submission has to complete, measured from the moment the
-;; effect is created. It must outlive acknowledgement -- which moves the batch to
-;; SUBMITTED and disarms the timeout above -- so the deadline belongs to the
-;; effect rather than to any one state (design 27). Necessarily longer than
-;; `submit-timeout-ms`, which it subsumes.
-(def submit-completion-timeout-ms (* 60 60 1000))
+(def profile-version "v2")
 
 (def events
-  #{;; File
-    "FileParseRequested" "FileParsed" "FileParseFailed" "BatchesCreated" "FileFailed"
-    ;; Batch
-    "BatchValidationRequested" "BatchValidated" "BatchRejected"
-    "BatchEnrichmentRequested" "BatchEnrichmentStoreRequested" "BatchReadyForSubmission"
-    "BatchFailed" "BatchCompleted" "BatchPartiallyCompleted"
-    ;; Transaction
-    "TransactionValidationRequested" "TransactionValidated" "TransactionRejected"
-    "TransactionScreeningRequested" "TransactionScreened" "TransactionScreeningRejected"
-    "TransactionEnrichmentRequested" "TransactionEnrichmentCompleted"
-    "TransactionReadyForPosting" "TransactionPosted" "TransactionFailed"
-    "TransactionEnriched" "TransactionCompleted"
-    ;; Operation
-    "OperationStarted" "OperationCancelled" "OperationCompleted" "OperationFailed"
-    ;; Attempt
-    "AttemptDispatchRequested" "AttemptDispatched" "AttemptAcknowledged"
-    "AttemptCompleted" "AttemptFailed" "AttemptTimedOut"
-    ;; Effects
-    "EnrichmentStored" "EnrichmentStoreFailed"
-    "MainframeBatchAcknowledged" "MainframeBatchCompleted"
-    "MainframeBatchPartiallyCompleted" "MainframeBatchFailed" "MainframeBatchTimedOut"})
+  #{;; --- File ----------------------------------------------------------------
+    "FileReceived" "ReceiveFileWritten" "ReceiveFileWriteFailed"
+    "BatchSettled" "ResultFileWritten" "ResultFileWriteFailed"
+    ;; --- Batch ---------------------------------------------------------------
+    "BatchStartCommanded" "BatchProvisioned" "BatchProvisionDeclined"
+    "TransactionReady" "TransactionPaid" "TransactionFailedSettled"
+    "BatchReleaseCredited" "BatchReleaseCreditFailed" "BatchReleaseRetry" "BatchReleaseGaveUp"
+    ;; --- Transaction ---------------------------------------------------------
+    "TransactionStartCommanded" "TransactionValidated" "TransactionValidationFailed"
+    "TransactionFcmStart" "TransactionFcmCleared" "TransactionFcmFailed"
+    "TransactionFcmRetry" "TransactionFcmGaveUp"
+    "TransactionPayCommanded" "PaymentSettled" "PaymentFailedSettled"
+    ;; --- Payment -------------------------------------------------------------
+    "PaymentStartCommanded" "LiquidityReserved" "LiquidityReserveFailed"
+    "PaymentAttemptIp" "PaymentAttemptSml"
+    "AttemptSucceeded" "AttemptFailed"
+    "LiquidityReleased" "LiquidityReleaseFailed"
+    "PaymentRetry" "PaymentGaveUp"
+    ;; --- Attempt -------------------------------------------------------------
+    "IpAttemptCommanded" "SmlAttemptCommanded"
+    "IpPaymentSent" "IpPaymentResponseReceived" "IpPaymentFailed"
+    "SmlDebitSucceeded" "SmlDebitFailed"})
 
 (def effects
-  {"enrichment.store"
-   {:version "v1"
-    :kind :store
-    :adapter "enrichment-store"
-    :idempotency-key [:tree-id :node-id]
-    :correlation-key :node-id
-    ;; A store write keyed by (tree, node) is safe to repeat: the write log
-    ;; makes it idempotent (design 25, decision D8).
+  {;; --- Batch-level financial provisioning ---------------------------------
+   ;; Reserve funds for the whole batch before any transaction is paid. A DECLINED
+   ;; funding decision arrives as this effect's *failure* -- a business outcome,
+   ;; not a runtime error -- and closes the batch without paying.
+   "provision.reserve"
+   {:version "v1" :kind :external
+    :idempotency-key [:tree-id :node-id] :correlation-key :node-id
     :uncertainty-policy :retry-safe
-    :completion-event "EnrichmentStored"
-    :failure-event "EnrichmentStoreFailed"}
+    :completion-event "BatchProvisioned"
+    :failure-event "BatchProvisionDeclined"}
 
-   ;; A synchronous REST call. The adapter returns an outcome in one round trip,
-   ;; so there is no acknowledgement state to pass through.
-   "screening.check"
-   {:version "v1"
-    :kind :external
-    :idempotency-key [:tree-id :node-id]
-    :correlation-key :node-id
-    ;; The endpoint is a lookup keyed by the idempotency key: safe to call again.
+   ;; Post-payment: release the batch reservation and credit the beneficiary.
+   ;; Idempotent, so a transient failure is safe to retry (design 25).
+   "provision.releaseAndCredit"
+   {:version "v1" :kind :external
+    :idempotency-key [:tree-id :node-id] :correlation-key :node-id
     :uncertainty-policy :retry-safe
-    :completion-event "TransactionScreened"
-    :failure-event "TransactionScreeningRejected"}
+    :completion-event "BatchReleaseCredited"
+    :failure-event "BatchReleaseCreditFailed"}
 
-   ;; A queue send. Nothing is returned but the fact that the message left, so
-   ;; the effect rests in DISPATCHED; the consumer's acknowledgement and its
-   ;; eventual result arrive later on a different channel, correlated by
-   ;; correlation_key rather than by an external request id (design 28, 30).
-   "ledger.postInstruction"
-   {:version "v1"
-    :kind :external
-    :idempotency-key [:tree-id :node-id]
-    :correlation-key :node-id
-    ;; The broker deduplicates on message id, which is the idempotency key.
+   ;; --- Financial-crime screening (FCM), per transaction -------------------
+   "fcm.screen"
+   {:version "v1" :kind :external
+    :idempotency-key [:tree-id :node-id] :correlation-key :node-id
     :uncertainty-policy :retry-safe
-    :dispatch-event "AttemptDispatched"
-    :ack-event "AttemptAcknowledged"
-    :completion-event "AttemptCompleted"
-    :failure-event "AttemptFailed"}
+    :completion-event "TransactionFcmCleared"
+    :failure-event "TransactionFcmFailed"}
 
-   "mainframe.submitBatch"
-   {:version "v1"
-    :kind :external
-    :idempotency-key [:tree-id :node-id]
-    :correlation-key :node-id
-    ;; The mainframe returns a request id before completing, so an uncertain
-    ;; dispatch must be resolved by asking, never by resubmitting (design 29).
-    :uncertainty-policy :query
-    :status-query "mainframe.batchStatus"
-    ;; Acknowledged and then silent is a distinct failure from never acknowledged.
-    :completion-timeout-ms submit-completion-timeout-ms
-    :timeout-event "MainframeBatchTimedOut"
-    :ack-event "MainframeBatchAcknowledged"
-    :completion-event "MainframeBatchCompleted"
-    :failure-event "MainframeBatchFailed"}})
+   ;; --- Liquidity reservation / release (per payment) ----------------------
+   "liquidity.reserve"
+   {:version "v1" :kind :external
+    :idempotency-key [:tree-id :node-id] :correlation-key :node-id
+    :uncertainty-policy :retry-safe
+    :completion-event "LiquidityReserved"
+    :failure-event "LiquidityReserveFailed"}
+
+   ;; The compensating release. Safe to repeat and safe to call even when nothing
+   ;; was reserved -- the release-if-reserved path relies on that idempotence.
+   "liquidity.release"
+   {:version "v1" :kind :external
+    :idempotency-key [:tree-id :node-id] :correlation-key :node-id
+    :uncertainty-policy :retry-safe
+    :completion-event "LiquidityReleased"
+    :failure-event "LiquidityReleaseFailed"}
+
+   ;; --- Payment rails ------------------------------------------------------
+   ;; IP: asynchronous. The send leaves and the outcome returns later as a
+   ;; callback correlated by the attempt's key. An uncertain send is resolved by
+   ;; asking the rail, never by resending a payment (design 29).
+   "rail.ip.send"
+   {:version "v1" :kind :external
+    :idempotency-key [:tree-id :node-id] :correlation-key :node-id
+    :uncertainty-policy :query :status-query "rail.ip.status"
+    :dispatch-event "IpPaymentSent"
+    :completion-event "IpPaymentResponseReceived"
+    :failure-event "IpPaymentFailed"}
+
+   ;; SML: synchronous debit. One round trip yields success or failure; an
+   ;; uncertain outcome is resolved by querying, because a blind resend would
+   ;; double-debit.
+   "rail.sml.debit"
+   {:version "v1" :kind :external
+    :idempotency-key [:tree-id :node-id] :correlation-key :node-id
+    :uncertainty-policy :query :status-query "rail.sml.status"
+    :completion-event "SmlDebitSucceeded"
+    :failure-event "SmlDebitFailed"}
+
+   ;; --- File I/O (store effects) -------------------------------------------
+   "file.writeReceive"
+   {:version "v1" :kind :store :adapter "file-store"
+    :idempotency-key [:tree-id :node-id] :correlation-key :node-id
+    :uncertainty-policy :retry-safe
+    :completion-event "ReceiveFileWritten"
+    :failure-event "ReceiveFileWriteFailed"}
+
+   "file.writeResult"
+   {:version "v1" :kind :store :adapter "file-store"
+    :idempotency-key [:tree-id :node-id] :correlation-key :node-id
+    :uncertainty-policy :retry-safe
+    :completion-event "ResultFileWritten"
+    :failure-event "ResultFileWriteFailed"}})
+
+;; A transaction may pay only while its batch is actively paying, and an attempt
+;; may run only while its payment is attempting the matching rail -- the
+;; constraints that stop a late callback from moving a node under a finished
+;; parent (design 16).
+(def ^:private under-paying-batch {:constraint :parent-state :allowed ["BATCH_PAYING"]})
 
 (def node-types
   {"File"
    {:may-contain ["Batch"]
-    :initial-state "RECEIVED"
-    :states ["RECEIVED" "PARSING" "PARSED" "BATCHES_CREATED" "COMPLETED" "FAILED"]
-    :terminal-states ["COMPLETED" "FAILED"]
-    :failure-state "FAILED"
-    :counters {:batches-completed {:child-type "Batch"
-                                   :when-child-enters ["COMPLETED" "PARTIALLY_COMPLETED"]}
-               :batches-failed {:child-type "Batch"
-                                :when-child-enters ["FAILED" "REJECTED"]}}
-    :child-states-allowed {"COMPLETED" {"Batch" ["COMPLETED" "PARTIALLY_COMPLETED" "FAILED" "REJECTED"]}}}
+    :initial-state "FILE_NEW"
+    :states ["FILE_NEW" "WRITING_RECEIVE_FILE" "PROCESSING_BATCHES"
+             "WRITING_RESULT_FILE" "FILE_COMPLETED" "FILE_PERMANENT_FAILURE"]
+    :terminal-states ["FILE_COMPLETED" "FILE_PERMANENT_FAILURE"]
+    :failure-state "FILE_PERMANENT_FAILURE"
+    :may-emit-effects ["file.writeReceive" "file.writeResult"]
+    :counters {:batches-completed {:child-type "Batch" :when-child-enters ["BATCH_COMPLETED"]}
+               :batches-failed    {:child-type "Batch" :when-child-enters ["BATCH_PERMANENT_FAILURE"]}}
+    :child-states-allowed {"FILE_COMPLETED" {"Batch" ["BATCH_COMPLETED" "BATCH_PERMANENT_FAILURE"]}}}
 
    "Batch"
    {:may-contain ["Transaction"]
-    :initial-state "CREATED"
-    :states ["CREATED" "VALIDATING" "VALIDATED" "REJECTED"
-             "ENRICHMENT_PENDING" "ENRICHED" "ENRICHMENT_STORING" "ENRICHMENT_STORED"
-             "SUBMISSION_PENDING" "SUBMITTED" "COMPLETED" "PARTIALLY_COMPLETED" "FAILED"]
-    :terminal-states ["REJECTED" "COMPLETED" "PARTIALLY_COMPLETED" "FAILED"]
-    :failure-state "FAILED"
-    :may-emit-effects ["enrichment.store" "mainframe.submitBatch"]
-    :counters {:tx-enriched {:child-type "Transaction" :when-child-enters ["ENRICHED"]}
-               :tx-posted {:child-type "Transaction" :when-child-enters ["POSTED"]}
-               :tx-failed {:child-type "Transaction" :when-child-enters ["FAILED" "REJECTED"]}}
-    ;; Design 16: a completed batch may not hold a transaction still POSTING.
-    :child-states-allowed {"SUBMITTED" {"Transaction" ["POSTING" "POSTED" "FAILED" "REJECTED"]}
-                           "COMPLETED" {"Transaction" ["POSTED" "FAILED" "REJECTED"]}
-                           "PARTIALLY_COMPLETED" {"Transaction" ["POSTED" "FAILED" "REJECTED"]}}}
+    :initial-state "BATCH_NEW"
+    :states ["BATCH_NEW" "BATCH_PROVISIONING" "BATCH_PREPARING" "BATCH_PAYING"
+             "BATCH_RELEASE_AND_CREDIT" "BATCH_RELEASE_RETRY_WAIT"
+             "BATCH_COMPLETED" "BATCH_PERMANENT_FAILURE"]
+    :terminal-states ["BATCH_COMPLETED" "BATCH_PERMANENT_FAILURE"]
+    :failure-state "BATCH_PERMANENT_FAILURE"
+    :may-emit-effects ["provision.reserve" "provision.releaseAndCredit"]
+    :counters {:tx-ready  {:child-type "Transaction" :when-child-enters ["TX_FCM_COMPLETE"]}
+               :tx-paid   {:child-type "Transaction" :when-child-enters ["TX_COMPLETED"]}
+               :tx-failed {:child-type "Transaction" :when-child-enters ["TX_FAILED"]}}
+    :child-states-allowed {"BATCH_COMPLETED"         {"Transaction" ["TX_COMPLETED" "TX_FAILED"]}
+                           "BATCH_PERMANENT_FAILURE" {"Transaction" ["TX_COMPLETED" "TX_FAILED"]}}}
 
    "Transaction"
-   {:may-contain ["Operation"]
-    :initial-state "CREATED"
-    :states ["CREATED" "VALIDATING" "VALIDATED" "SCREENING" "ENRICHING" "ENRICHED"
-             "POSTING" "POSTED" "REJECTED" "FAILED"]
-    :terminal-states ["POSTED" "REJECTED" "FAILED"]
-    :failure-state "FAILED"
-    :may-emit-effects ["screening.check"]
-    :counters {:ops-completed {:child-type "Operation" :when-child-enters ["COMPLETED"]}
-               :ops-failed {:child-type "Operation" :when-child-enters ["FAILED" "CANCELLED"]}}}
+   {:may-contain ["Payment"]
+    :initial-state "TX_NEW"
+    :states ["TX_NEW" "TX_VALIDATING" "TX_VALIDATED"
+             "TX_FCM" "TX_FCM_RETRY_WAIT" "TX_FCM_COMPLETE"
+             "TX_PAYING" "TX_COMPLETED" "TX_FAILED"]
+    :terminal-states ["TX_COMPLETED" "TX_FAILED"]
+    :failure-state "TX_FAILED"
+    :may-emit-effects ["fcm.screen"]
+    :child-states-allowed {"TX_COMPLETED" {"Payment" ["PAYMENT_COMPLETED" "PAYMENT_PERMANENT_FAILURE"]}
+                           "TX_FAILED"    {"Payment" ["PAYMENT_COMPLETED" "PAYMENT_PERMANENT_FAILURE"]}}}
 
-   "Operation"
+   "Payment"
    {:may-contain ["Attempt"]
-    :initial-state "CREATED"
-    :states ["CREATED" "WAITING_FOR_ATTEMPT" "WAITING_FOR_EFFECT"
-             "COMPLETED" "FAILED" "CANCELLED"]
-    :terminal-states ["COMPLETED" "FAILED" "CANCELLED"]
-    :failure-state "FAILED"
-    :counters {:attempts-completed {:child-type "Attempt" :when-child-enters ["COMPLETED"]}
-               :attempts-failed {:child-type "Attempt" :when-child-enters ["FAILED" "TIMED_OUT"]}}}
+    :initial-state "PAYMENT_NEW"
+    :states ["PAYMENT_NEW" "PAYMENT_RESERVING" "PAYMENT_RESERVED"
+             "PAYMENT_ATTEMPTING_IP" "PAYMENT_ATTEMPTING_SML"
+             "PAYMENT_RELEASING" "PAYMENT_RELEASING_IF_RESERVED" "PAYMENT_RETRY_WAIT"
+             "PAYMENT_COMPLETED" "PAYMENT_PERMANENT_FAILURE"]
+    :terminal-states ["PAYMENT_COMPLETED" "PAYMENT_PERMANENT_FAILURE"]
+    :failure-state "PAYMENT_PERMANENT_FAILURE"
+    :may-emit-effects ["liquidity.reserve" "liquidity.release"]
+    :child-states-allowed {"PAYMENT_COMPLETED"         {"Attempt" ["ATTEMPT_SUCCEEDED" "ATTEMPT_FAILED"]}
+                           "PAYMENT_PERMANENT_FAILURE" {"Attempt" ["ATTEMPT_SUCCEEDED" "ATTEMPT_FAILED"]}}}
 
    "Attempt"
    {:may-contain []
-    :may-emit-effects ["ledger.postInstruction"]
-    :initial-state "CREATED"
-    :states ["CREATED" "DISPATCHING" "DISPATCHED" "ACKNOWLEDGED"
-             "COMPLETED" "FAILED" "TIMED_OUT"]
-    :terminal-states ["COMPLETED" "FAILED" "TIMED_OUT"]
-    :failure-state "FAILED"}})
+    :may-emit-effects ["rail.ip.send" "rail.sml.debit"]
+    :initial-state "ATTEMPT_NEW"
+    :states ["ATTEMPT_NEW" "ATTEMPT_IP_SENDING" "ATTEMPT_IP_WAITING"
+             "ATTEMPT_SML_DEBITING" "ATTEMPT_SUCCEEDED" "ATTEMPT_FAILED"]
+    :terminal-states ["ATTEMPT_SUCCEEDED" "ATTEMPT_FAILED"]
+    :failure-state "ATTEMPT_FAILED"}})
 
 (def transitions
-  [;; --- File ------------------------------------------------------------------
-   {:node-type "File" :from "RECEIVED" :on "FileParseRequested" :to "PARSING"
-    :handler 'file/start-parse}
-   {:node-type "File" :from "PARSING" :on "FileParsed" :to "PARSED"
-    :handler 'file/parsed}
-   {:node-type "File" :from "PARSING" :on "FileParseFailed" :to "FAILED"
-    :handler 'file/parse-failed}
-   {:node-type "File" :from "PARSED" :on "BatchesCreated" :to "BATCHES_CREATED"
-    :handler 'file/batches-created}
-   {:node-type "File" :from "BATCHES_CREATED" :on "BatchCompleted" :to "COMPLETED"
-    :handler 'file/complete
-    ;; Design 17: a file completes only when every batch is terminal.
-    :requires [{:constraint :counters-cover-children
-                :counters [:batches-completed :batches-failed]}]}
-   {:node-type "File" :from "BATCHES_CREATED" :on "FileFailed" :to "FAILED"
+  [;; ============================ File ==================================
+   {:node-type "File" :from "FILE_NEW" :on "FileReceived" :to "WRITING_RECEIVE_FILE"
+    :handler 'file/received
+    :effects ["file.writeReceive"] :await ["ReceiveFileWritten"]}
+   {:node-type "File" :from "WRITING_RECEIVE_FILE" :on "ReceiveFileWritten" :to "PROCESSING_BATCHES"
+    :handler 'file/start-batches}
+   {:node-type "File" :from "WRITING_RECEIVE_FILE" :on "ReceiveFileWriteFailed" :to "FILE_PERMANENT_FAILURE"
+    :handler 'file/fail}
+   ;; Aggregate: every batch has completed or permanently failed.
+   {:node-type "File" :from "PROCESSING_BATCHES" :on "BatchSettled" :to "WRITING_RESULT_FILE"
+    :handler 'file/write-result
+    :effects ["file.writeResult"] :await ["ResultFileWritten"]
+    :requires [{:constraint :counters-cover-children :counters [:batches-completed :batches-failed]}]}
+   {:node-type "File" :from "WRITING_RESULT_FILE" :on "ResultFileWritten" :to "FILE_COMPLETED"
+    :handler 'file/complete}
+   {:node-type "File" :from "WRITING_RESULT_FILE" :on "ResultFileWriteFailed" :to "FILE_PERMANENT_FAILURE"
     :handler 'file/fail}
 
-   ;; --- Batch -----------------------------------------------------------------
-   {:node-type "Batch" :from "CREATED" :on "BatchValidationRequested" :to "VALIDATING"
-    :handler 'batch/start-validation
-    :requires [{:constraint :ancestor-state :node-type "File" :forbidden ["FAILED"]}]}
-   {:node-type "Batch" :from "VALIDATING" :on "BatchValidated" :to "VALIDATED"
-    :handler 'batch/validated}
-   {:node-type "Batch" :from "VALIDATING" :on "BatchRejected" :to "REJECTED"
-    :handler 'batch/rejected
-    :emit ["BatchCompleted"]}
-   {:node-type "Batch" :from "VALIDATED" :on "BatchEnrichmentRequested" :to "ENRICHMENT_PENDING"
-    :handler 'batch/start-enrichment}
-   ;; Bubbled from children; ignored until every transaction is enriched.
-   {:node-type "Batch" :from "ENRICHMENT_PENDING" :on "TransactionEnriched" :to "ENRICHED"
-    :handler 'batch/enriched
-    :requires [{:constraint :all-children-in :child-type "Transaction" :states ["ENRICHED"]}]}
-   {:node-type "Batch" :from "ENRICHED" :on "BatchEnrichmentStoreRequested" :to "ENRICHMENT_STORING"
-    :handler 'batch/store-enrichment
-    :effects ["enrichment.store"]
-    :await ["EnrichmentStored"]}
-   {:node-type "Batch" :from "ENRICHMENT_STORING" :on "EnrichmentStored" :to "ENRICHMENT_STORED"
-    :handler 'batch/enrichment-stored}
-   {:node-type "Batch" :from "ENRICHMENT_STORED" :on "BatchReadyForSubmission" :to "SUBMISSION_PENDING"
-    :handler 'batch/submit
-    :effects ["mainframe.submitBatch"]
-    :await ["MainframeBatchAcknowledged"]
-    :timeout {:after-ms submit-timeout-ms :event "MainframeBatchTimedOut"}
-    ;; Design 15: do not submit a batch whose file was cancelled or failed.
-    :requires [{:constraint :ancestor-state :node-type "File" :forbidden ["FAILED"]}]}
-   {:node-type "Batch" :from "SUBMISSION_PENDING" :on "MainframeBatchAcknowledged" :to "SUBMITTED"
-    :handler 'batch/acknowledged}
-   {:node-type "Batch" :from "SUBMISSION_PENDING" :on "MainframeBatchTimedOut" :to "FAILED"
-    :handler 'batch/submit-timed-out
-    :emit ["BatchCompleted"]}
-   {:node-type "Batch" :from "SUBMITTED" :on "MainframeBatchCompleted" :to "COMPLETED"
+   ;; ============================ Batch =================================
+   ;; Provision first: the funding decision gates whether the batch pays at all.
+   {:node-type "Batch" :from "BATCH_NEW" :on "BatchStartCommanded" :to "BATCH_PROVISIONING"
+    :handler 'batch/provision
+    :effects ["provision.reserve"] :await ["BatchProvisioned"]
+    :requires [{:constraint :ancestor-state :node-type "File" :forbidden ["FILE_PERMANENT_FAILURE"]}]}
+   {:node-type "Batch" :from "BATCH_PROVISIONING" :on "BatchProvisioned" :to "BATCH_PREPARING"
+    :handler 'batch/prepare}
+   {:node-type "Batch" :from "BATCH_PROVISIONING" :on "BatchProvisionDeclined" :to "BATCH_COMPLETED"
+    :handler 'batch/declined
+    :emit ["BatchSettled"]}
+   ;; Aggregate: every transaction is screened (ready) or has failed.
+   {:node-type "Batch" :from "BATCH_PREPARING" :on "TransactionReady" :to "BATCH_PAYING"
+    :handler 'batch/start-paying
+    :requires [{:constraint :counters-cover-children :counters [:tx-ready :tx-failed]}]}
+   {:node-type "Batch" :from "BATCH_PREPARING" :on "TransactionFailedSettled" :to "BATCH_PAYING"
+    :handler 'batch/start-paying
+    :requires [{:constraint :counters-cover-children :counters [:tx-ready :tx-failed]}]}
+   ;; Aggregate: every transaction is paid or failed -> release funds and credit.
+   {:node-type "Batch" :from "BATCH_PAYING" :on "TransactionPaid" :to "BATCH_RELEASE_AND_CREDIT"
+    :handler 'batch/release-and-credit
+    :effects ["provision.releaseAndCredit"] :await ["BatchReleaseCredited"]
+    :requires [{:constraint :counters-cover-children :counters [:tx-paid :tx-failed]}]}
+   {:node-type "Batch" :from "BATCH_PAYING" :on "TransactionFailedSettled" :to "BATCH_RELEASE_AND_CREDIT"
+    :handler 'batch/release-and-credit
+    :effects ["provision.releaseAndCredit"] :await ["BatchReleaseCredited"]
+    :requires [{:constraint :counters-cover-children :counters [:tx-paid :tx-failed]}]}
+   {:node-type "Batch" :from "BATCH_RELEASE_AND_CREDIT" :on "BatchReleaseCredited" :to "BATCH_COMPLETED"
     :handler 'batch/completed
-    :emit ["BatchCompleted"]
-    ;; A batch may not close while a transaction is still POSTING (design 14).
-    :requires [{:constraint :counters-cover-children :counters [:tx-posted :tx-failed]}
-               {:constraint :no-outstanding-effects :scope :node}]}
-   {:node-type "Batch" :from "SUBMITTED" :on "MainframeBatchPartiallyCompleted" :to "PARTIALLY_COMPLETED"
-    :handler 'batch/partially-completed
-    :emit ["BatchCompleted"]
-    :requires [{:constraint :counter :counter :tx-failed :op :> :value 0}]}
-   {:node-type "Batch" :from "SUBMITTED" :on "MainframeBatchFailed" :to "FAILED"
-    :handler 'batch/failed
-    :emit ["BatchCompleted"]}
-   ;; The submit effect's own completion timeout, arriving after acknowledgement
-   ;; moved the batch here. The mainframe may still be holding the batch, which is
-   ;; why cancelling the effect flags it for an operator rather than closing it.
-   {:node-type "Batch" :from "SUBMITTED" :on "MainframeBatchTimedOut" :to "FAILED"
-    :handler 'batch/submit-timed-out
-    :emit ["BatchCompleted"]}
-   {:node-type "Batch" :from "ENRICHMENT_PENDING" :on "BatchFailed" :to "FAILED"
-    :handler 'batch/failed
-    :emit ["BatchCompleted"]}
-   {:node-type "Batch" :from "ENRICHMENT_STORING" :on "EnrichmentStoreFailed" :to "FAILED"
-    :handler 'batch/failed
-    :emit ["BatchCompleted"]}
+    :emit ["BatchSettled"]}
+   {:node-type "Batch" :from "BATCH_RELEASE_AND_CREDIT" :on "BatchReleaseCreditFailed" :to "BATCH_RELEASE_RETRY_WAIT"
+    :handler 'batch/release-decide
+    :emit ["BatchReleaseRetry" "BatchReleaseGaveUp"]}
+   {:node-type "Batch" :from "BATCH_RELEASE_RETRY_WAIT" :on "BatchReleaseRetry" :to "BATCH_RELEASE_AND_CREDIT"
+    :handler 'batch/release-and-credit
+    :effects ["provision.releaseAndCredit"] :await ["BatchReleaseCredited"]}
+   {:node-type "Batch" :from "BATCH_RELEASE_RETRY_WAIT" :on "BatchReleaseGaveUp" :to "BATCH_PERMANENT_FAILURE"
+    :handler 'batch/fail
+    :emit ["BatchSettled"]}
 
-   ;; --- Transaction -----------------------------------------------------------
-   {:node-type "Transaction" :from "CREATED" :on "TransactionValidationRequested" :to "VALIDATING"
-    :handler 'transaction/start-validation}
-   {:node-type "Transaction" :from "VALIDATING" :on "TransactionValidated" :to "VALIDATED"
-    :handler 'transaction/validated}
-   {:node-type "Transaction" :from "VALIDATING" :on "TransactionRejected" :to "REJECTED"
-    :handler 'transaction/rejected
-    :emit ["TransactionCompleted"]}
-   {:node-type "Transaction" :from "VALIDATED" :on "TransactionEnrichmentRequested" :to "ENRICHING"
-    :handler 'transaction/start-enrichment
-    :requires [{:constraint :parent-state :allowed ["ENRICHMENT_PENDING"]}]}
-   ;; Synchronous REST screening, an optional step before enrichment.
-   {:node-type "Transaction" :from "VALIDATED" :on "TransactionScreeningRequested" :to "SCREENING"
-    :handler 'transaction/screen
-    :effects ["screening.check"]
-    :await ["TransactionScreened"]}
-   {:node-type "Transaction" :from "SCREENING" :on "TransactionScreened" :to "ENRICHING"
-    :handler 'transaction/screened
-    :requires [{:constraint :parent-state :allowed ["ENRICHMENT_PENDING"]}]}
-   {:node-type "Transaction" :from "SCREENING" :on "TransactionScreeningRejected" :to "REJECTED"
-    :handler 'transaction/screening-rejected
-    :emit ["TransactionCompleted"]}
-   {:node-type "Transaction" :from "ENRICHING" :on "TransactionEnrichmentCompleted" :to "ENRICHED"
-    :handler 'transaction/enriched
-    :emit ["TransactionEnriched"]}
-   {:node-type "Transaction" :from "ENRICHING" :on "TransactionFailed" :to "FAILED"
-    :handler 'transaction/failed
-    :emit ["TransactionCompleted"]}
-   ;; Design 14: a transaction cannot post unless its batch is at or past submission.
-   {:node-type "Transaction" :from "ENRICHED" :on "TransactionReadyForPosting" :to "POSTING"
-    :handler 'transaction/post
-    :requires [{:constraint :parent-state
-                :allowed ["ENRICHMENT_STORED" "SUBMISSION_PENDING" "SUBMITTED"]}]}
-   {:node-type "Transaction" :from "POSTING" :on "TransactionPosted" :to "POSTED"
-    :handler 'transaction/posted
-    :emit ["TransactionCompleted"]}
-   ;; Posting delegated to Operation/Attempt children: the transaction posts once
-   ;; every operation it created has completed.
-   {:node-type "Transaction" :from "POSTING" :on "OperationCompleted" :to "POSTED"
-    :handler 'transaction/posted-by-operations
-    :emit ["TransactionCompleted"]
-    :requires [{:constraint :all-children-in :child-type "Operation" :states ["COMPLETED"]}]}
-   {:node-type "Transaction" :from "POSTING" :on "TransactionFailed" :to "FAILED"
-    :handler 'transaction/failed
-    :emit ["TransactionCompleted"]}
+   ;; ========================= Transaction =============================
+   {:node-type "Transaction" :from "TX_NEW" :on "TransactionStartCommanded" :to "TX_VALIDATING"
+    :handler 'tx/start-validation
+    :emit ["TransactionValidated" "TransactionValidationFailed"]}
+   {:node-type "Transaction" :from "TX_VALIDATING" :on "TransactionValidated" :to "TX_VALIDATED"
+    :handler 'tx/validated
+    :emit ["TransactionFcmStart"]}
+   {:node-type "Transaction" :from "TX_VALIDATING" :on "TransactionValidationFailed" :to "TX_FAILED"
+    :handler 'tx/fail
+    :emit ["TransactionFailedSettled"]}
+   {:node-type "Transaction" :from "TX_VALIDATED" :on "TransactionFcmStart" :to "TX_FCM"
+    :handler 'tx/start-fcm
+    :effects ["fcm.screen"] :await ["TransactionFcmCleared"]}
+   {:node-type "Transaction" :from "TX_FCM" :on "TransactionFcmCleared" :to "TX_FCM_COMPLETE"
+    :handler 'tx/fcm-cleared
+    :emit ["TransactionReady"]}
+   {:node-type "Transaction" :from "TX_FCM" :on "TransactionFcmFailed" :to "TX_FCM_RETRY_WAIT"
+    :handler 'tx/fcm-decide
+    :emit ["TransactionFcmRetry" "TransactionFcmGaveUp"]}
+   {:node-type "Transaction" :from "TX_FCM_RETRY_WAIT" :on "TransactionFcmRetry" :to "TX_FCM"
+    :handler 'tx/start-fcm
+    :effects ["fcm.screen"] :await ["TransactionFcmCleared"]}
+   {:node-type "Transaction" :from "TX_FCM_RETRY_WAIT" :on "TransactionFcmGaveUp" :to "TX_FAILED"
+    :handler 'tx/fail
+    :emit ["TransactionFailedSettled"]}
+   {:node-type "Transaction" :from "TX_FCM_COMPLETE" :on "TransactionPayCommanded" :to "TX_PAYING"
+    :handler 'tx/start-paying
+    :requires [under-paying-batch]}
+   {:node-type "Transaction" :from "TX_PAYING" :on "PaymentSettled" :to "TX_COMPLETED"
+    :handler 'tx/paid
+    :emit ["TransactionPaid"]}
+   {:node-type "Transaction" :from "TX_PAYING" :on "PaymentFailedSettled" :to "TX_FAILED"
+    :handler 'tx/payment-failed
+    :emit ["TransactionFailedSettled"]}
 
-   ;; --- Operation -------------------------------------------------------------
-   {:node-type "Operation" :from "CREATED" :on "OperationStarted" :to "WAITING_FOR_ATTEMPT"
-    :handler 'operation/started}
-   {:node-type "Operation" :from "WAITING_FOR_ATTEMPT" :on "AttemptDispatched" :to "WAITING_FOR_EFFECT"
-    :handler 'operation/attempt-dispatched}
-   {:node-type "Operation" :from "WAITING_FOR_EFFECT" :on "AttemptCompleted" :to "COMPLETED"
-    :handler 'operation/completed
-    :emit ["OperationCompleted"]}
-   ;; Design 17: an operation fails only once its attempts are exhausted.
-   {:node-type "Operation" :from "WAITING_FOR_EFFECT" :on "AttemptFailed" :to "FAILED"
-    :handler 'operation/failed
-    :emit ["OperationFailed"]
-    :requires [{:constraint :counter :counter :attempts-failed :op :>= :value 3}]}
-   {:node-type "Operation" :from "WAITING_FOR_ATTEMPT" :on "OperationCancelled" :to "CANCELLED"
-    :handler 'operation/cancelled
-    :emit ["OperationFailed"]}
+   ;; =========================== Payment ===============================
+   {:node-type "Payment" :from "PAYMENT_NEW" :on "PaymentStartCommanded" :to "PAYMENT_RESERVING"
+    :handler 'payment/reserve
+    :effects ["liquidity.reserve"] :await ["LiquidityReserved"]}
+   {:node-type "Payment" :from "PAYMENT_RESERVING" :on "LiquidityReserved" :to "PAYMENT_RESERVED"
+    :handler 'payment/reserved
+    :emit ["PaymentAttemptIp" "PaymentAttemptSml"]}
+   {:node-type "Payment" :from "PAYMENT_RESERVING" :on "LiquidityReserveFailed" :to "PAYMENT_RETRY_WAIT"
+    :handler 'payment/decide-retry
+    :emit ["PaymentRetry" "PaymentGaveUp"]}
+   {:node-type "Payment" :from "PAYMENT_RESERVED" :on "PaymentAttemptIp" :to "PAYMENT_ATTEMPTING_IP"
+    :handler 'payment/attempt-ip}
+   {:node-type "Payment" :from "PAYMENT_RESERVED" :on "PaymentAttemptSml" :to "PAYMENT_ATTEMPTING_SML"
+    :handler 'payment/attempt-sml}
+   ;; IP rail: a completed attempt completes the payment directly; a failed
+   ;; attempt releases the reservation if it took.
+   {:node-type "Payment" :from "PAYMENT_ATTEMPTING_IP" :on "AttemptSucceeded" :to "PAYMENT_COMPLETED"
+    :handler 'payment/completed
+    :emit ["PaymentSettled"]}
+   {:node-type "Payment" :from "PAYMENT_ATTEMPTING_IP" :on "AttemptFailed" :to "PAYMENT_RELEASING_IF_RESERVED"
+    :handler 'payment/release-if-reserved
+    :effects ["liquidity.release"] :await ["LiquidityReleased"]}
+   ;; SML rail: success releases the reservation before completing; failure
+   ;; releases-if-reserved before deciding whether to retry.
+   {:node-type "Payment" :from "PAYMENT_ATTEMPTING_SML" :on "AttemptSucceeded" :to "PAYMENT_RELEASING"
+    :handler 'payment/release
+    :effects ["liquidity.release"] :await ["LiquidityReleased"]}
+   {:node-type "Payment" :from "PAYMENT_ATTEMPTING_SML" :on "AttemptFailed" :to "PAYMENT_RELEASING_IF_RESERVED"
+    :handler 'payment/release-if-reserved
+    :effects ["liquidity.release"] :await ["LiquidityReleased"]}
+   {:node-type "Payment" :from "PAYMENT_RELEASING" :on "LiquidityReleased" :to "PAYMENT_COMPLETED"
+    :handler 'payment/completed
+    :emit ["PaymentSettled"]}
+   ;; A release that fails on the success path is best-effort: complete anyway,
+   ;; recording that the hold must be reconciled out of band.
+   {:node-type "Payment" :from "PAYMENT_RELEASING" :on "LiquidityReleaseFailed" :to "PAYMENT_COMPLETED"
+    :handler 'payment/completed-unreleased
+    :emit ["PaymentSettled"]}
+   {:node-type "Payment" :from "PAYMENT_RELEASING_IF_RESERVED" :on "LiquidityReleased" :to "PAYMENT_RETRY_WAIT"
+    :handler 'payment/decide-retry
+    :emit ["PaymentRetry" "PaymentGaveUp"]}
+   {:node-type "Payment" :from "PAYMENT_RELEASING_IF_RESERVED" :on "LiquidityReleaseFailed" :to "PAYMENT_RETRY_WAIT"
+    :handler 'payment/decide-retry
+    :emit ["PaymentRetry" "PaymentGaveUp"]}
+   {:node-type "Payment" :from "PAYMENT_RETRY_WAIT" :on "PaymentRetry" :to "PAYMENT_RESERVING"
+    :handler 'payment/reserve
+    :effects ["liquidity.reserve"] :await ["LiquidityReserved"]}
+   {:node-type "Payment" :from "PAYMENT_RETRY_WAIT" :on "PaymentGaveUp" :to "PAYMENT_PERMANENT_FAILURE"
+    :handler 'payment/fail
+    :emit ["PaymentFailedSettled"]}
 
-   ;; --- Attempt ---------------------------------------------------------------
-   {:node-type "Attempt" :from "CREATED" :on "AttemptDispatchRequested" :to "DISPATCHING"
-    :handler 'attempt/start-dispatch
-    :effects ["ledger.postInstruction"]
-    :await ["AttemptDispatched"]
-    ;; Design 14: an attempt cannot be retried if its parent operation is cancelled.
-    :requires [{:constraint :parent-state :forbidden ["CANCELLED" "FAILED" "COMPLETED"]}]}
-   {:node-type "Attempt" :from "DISPATCHING" :on "AttemptDispatched" :to "DISPATCHED"
-    :handler 'attempt/dispatched}
-   {:node-type "Attempt" :from "DISPATCHED" :on "AttemptAcknowledged" :to "ACKNOWLEDGED"
-    :handler 'attempt/acknowledged}
-   {:node-type "Attempt" :from "DISPATCHED" :on "AttemptTimedOut" :to "TIMED_OUT"
-    :handler 'attempt/timed-out
+   ;; =========================== Attempt ===============================
+   ;; IP rail: asynchronous send, then wait for the rail's response callback.
+   {:node-type "Attempt" :from "ATTEMPT_NEW" :on "IpAttemptCommanded" :to "ATTEMPT_IP_SENDING"
+    :handler 'attempt/ip-send
+    :effects ["rail.ip.send"] :await ["IpPaymentSent"]
+    :requires [{:constraint :parent-state :allowed ["PAYMENT_ATTEMPTING_IP"]}]}
+   {:node-type "Attempt" :from "ATTEMPT_IP_SENDING" :on "IpPaymentSent" :to "ATTEMPT_IP_WAITING"
+    :handler 'attempt/ip-sent}
+   {:node-type "Attempt" :from "ATTEMPT_IP_WAITING" :on "IpPaymentResponseReceived" :to "ATTEMPT_SUCCEEDED"
+    :handler 'attempt/succeeded
+    :emit ["AttemptSucceeded"]}
+   {:node-type "Attempt" :from "ATTEMPT_IP_WAITING" :on "IpPaymentFailed" :to "ATTEMPT_FAILED"
+    :handler 'attempt/failed
     :emit ["AttemptFailed"]}
-   {:node-type "Attempt" :from "ACKNOWLEDGED" :on "AttemptCompleted" :to "COMPLETED"
-    :handler 'attempt/completed}
-   {:node-type "Attempt" :from "ACKNOWLEDGED" :on "AttemptFailed" :to "FAILED"
-    :handler 'attempt/failed}])
+   ;; SML rail: synchronous debit.
+   {:node-type "Attempt" :from "ATTEMPT_NEW" :on "SmlAttemptCommanded" :to "ATTEMPT_SML_DEBITING"
+    :handler 'attempt/sml-debit
+    :effects ["rail.sml.debit"] :await ["SmlDebitSucceeded"]
+    :requires [{:constraint :parent-state :allowed ["PAYMENT_ATTEMPTING_SML"]}]}
+   {:node-type "Attempt" :from "ATTEMPT_SML_DEBITING" :on "SmlDebitSucceeded" :to "ATTEMPT_SUCCEEDED"
+    :handler 'attempt/succeeded
+    :emit ["AttemptSucceeded"]}
+   {:node-type "Attempt" :from "ATTEMPT_SML_DEBITING" :on "SmlDebitFailed" :to "ATTEMPT_FAILED"
+    :handler 'attempt/failed
+    :emit ["AttemptFailed"]}])
 
 (def routing
-  [{:event "TransactionEnriched" :from-node-type "Transaction" :to-node-type "Batch"
+  [;; Transaction -> Batch
+   {:event "TransactionReady" :from-node-type "Transaction" :to-node-type "Batch"
     :scope :upward :on-unsatisfied :ignore}
-   {:event "TransactionCompleted" :from-node-type "Transaction" :to-node-type "Batch"
+   {:event "TransactionPaid" :from-node-type "Transaction" :to-node-type "Batch"
     :scope :upward :on-unsatisfied :ignore}
-   {:event "BatchCompleted" :from-node-type "Batch" :to-node-type "File"
+   {:event "TransactionFailedSettled" :from-node-type "Transaction" :to-node-type "Batch"
     :scope :upward :on-unsatisfied :ignore}
-   {:event "OperationCompleted" :from-node-type "Operation" :to-node-type "Transaction"
+   ;; Payment -> Transaction
+   {:event "PaymentSettled" :from-node-type "Payment" :to-node-type "Transaction"
     :scope :upward :on-unsatisfied :ignore}
-   {:event "OperationFailed" :from-node-type "Operation" :to-node-type "Transaction"
+   {:event "PaymentFailedSettled" :from-node-type "Payment" :to-node-type "Transaction"
     :scope :upward :on-unsatisfied :ignore}
-   {:event "AttemptDispatched" :from-node-type "Attempt" :to-node-type "Operation"
+   ;; Attempt -> Payment
+   {:event "AttemptSucceeded" :from-node-type "Attempt" :to-node-type "Payment"
     :scope :upward :on-unsatisfied :ignore}
-   {:event "AttemptCompleted" :from-node-type "Attempt" :to-node-type "Operation"
+   {:event "AttemptFailed" :from-node-type "Attempt" :to-node-type "Payment"
     :scope :upward :on-unsatisfied :ignore}
-   {:event "AttemptFailed" :from-node-type "Attempt" :to-node-type "Operation"
+   ;; Batch -> File
+   {:event "BatchSettled" :from-node-type "Batch" :to-node-type "File"
     :scope :upward :on-unsatisfied :ignore}])
 
 (def chain-views
-  {"BatchChain"
-   {:node-type "Batch"
+  {"PaymentChain"
+   {:node-type "Transaction"
     :steps [{:name "Validate"
-             :active-states ["CREATED" "VALIDATING"]
-             :complete-states ["VALIDATED" "ENRICHMENT_PENDING" "ENRICHED"
-                               "ENRICHMENT_STORING" "ENRICHMENT_STORED"
-                               "SUBMISSION_PENDING" "SUBMITTED" "COMPLETED" "PARTIALLY_COMPLETED"]
-             :failed-states ["REJECTED"]}
-            {:name "Enrich"
-             :active-states ["ENRICHMENT_PENDING"]
-             :complete-states ["ENRICHED" "ENRICHMENT_STORING" "ENRICHMENT_STORED"
-                               "SUBMISSION_PENDING" "SUBMITTED" "COMPLETED" "PARTIALLY_COMPLETED"]
-             :progress-counters [:tx-enriched :tx-failed]}
-            {:name "Store enrichment"
-             :active-states ["ENRICHMENT_STORING"]
-             :complete-states ["ENRICHMENT_STORED" "SUBMISSION_PENDING" "SUBMITTED"
-                               "COMPLETED" "PARTIALLY_COMPLETED"]}
-            {:name "Submit"
-             :active-states ["SUBMISSION_PENDING"]
-             :complete-states ["SUBMITTED" "COMPLETED" "PARTIALLY_COMPLETED"]}
-            {:name "Reconcile"
-             :active-states ["SUBMITTED"]
-             :complete-states ["COMPLETED" "PARTIALLY_COMPLETED"]
-             :progress-counters [:tx-posted :tx-failed]}
-            {:name "Complete"
-             :active-states []
-             :complete-states ["COMPLETED" "PARTIALLY_COMPLETED"]}]}})
+             :active-states ["TX_NEW" "TX_VALIDATING"]
+             :complete-states ["TX_VALIDATED" "TX_FCM" "TX_FCM_RETRY_WAIT" "TX_FCM_COMPLETE"
+                               "TX_PAYING" "TX_COMPLETED"]
+             :failed-states ["TX_FAILED"]}
+            {:name "Screen (FCM)"
+             :active-states ["TX_FCM" "TX_FCM_RETRY_WAIT"]
+             :complete-states ["TX_FCM_COMPLETE" "TX_PAYING" "TX_COMPLETED"]
+             :failed-states ["TX_FAILED"]}
+            {:name "Pay"
+             :active-states ["TX_PAYING"]
+             :complete-states ["TX_COMPLETED"]
+             :failed-states ["TX_FAILED"]}]}
+
+   "BatchChain"
+   {:node-type "Batch"
+    :steps [{:name "Provision"
+             :active-states ["BATCH_NEW" "BATCH_PROVISIONING"]
+             :complete-states ["BATCH_PREPARING" "BATCH_PAYING" "BATCH_RELEASE_AND_CREDIT"
+                               "BATCH_COMPLETED"]
+             :failed-states ["BATCH_PERMANENT_FAILURE"]}
+            {:name "Prepare"
+             :active-states ["BATCH_PREPARING"]
+             :complete-states ["BATCH_PAYING" "BATCH_RELEASE_AND_CREDIT" "BATCH_COMPLETED"]
+             :progress-counters [:tx-ready :tx-failed]}
+            {:name "Pay"
+             :active-states ["BATCH_PAYING"]
+             :complete-states ["BATCH_RELEASE_AND_CREDIT" "BATCH_COMPLETED"]
+             :progress-counters [:tx-paid :tx-failed]}
+            {:name "Release & credit"
+             :active-states ["BATCH_RELEASE_AND_CREDIT" "BATCH_RELEASE_RETRY_WAIT"]
+             :complete-states ["BATCH_COMPLETED"]
+             :failed-states ["BATCH_PERMANENT_FAILURE"]}]}})
 
 (def definition
   {:profile {:name profile-name :version profile-version}

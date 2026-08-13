@@ -13,8 +13,8 @@
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [voucha.compiler :as compiler]
             [voucha.db :as db]
+            [voucha.example.batch :as app]
             [voucha.kernel :as kernel]
-            [voucha.kernel-test :as kt]
             [voucha.plan :as plan]
             [voucha.profiles.file-batch-transaction :as fbt]
             [voucha.repo.artifact :as artifact]
@@ -24,6 +24,8 @@
 
 (use-fixtures :once tdb/with-db)
 (use-fixtures :each tdb/clean-db)
+
+(def ^:private runtime {:handlers app/handlers :event {:max-attempts 3}})
 
 (defn- new-tree! []
   (let [aid (db/in-tx [tx *ds*]
@@ -35,7 +37,7 @@
     aid))
 
 (defn- with-handler [sym f]
-  (assoc kt/runtime :handlers (assoc kt/handlers sym f)))
+  (assoc runtime :handlers (assoc app/handlers sym f)))
 
 (defn- send! [rt node-id event-type]
   (db/in-tx [tx *ds*]
@@ -53,70 +55,71 @@
 
 (deftest a-handler-cannot-emit-an-event-the-artifact-never-declared
   (new-tree!)
-  (let [rt (with-handler 'file/start-parse
-             (fn [_ _] (-> (plan/plan) (plan/state "PARSING") (plan/emit "FileMisspelledd"))))]
-    (send! rt "F1" "FileParseRequested")
+  (let [rt (with-handler 'file/received
+             (fn [_ _] (-> (plan/plan) (plan/state "WRITING_RECEIVE_FILE") (plan/emit "FileMisspelledd"))))]
+    (send! rt "F1" "FileReceived")
 
-    (is (= "RECEIVED" (state-of "F1")) "the transition was aborted")
-    (is (= ["FileParseRequested"] (event-types))
+    (is (= "FILE_NEW" (state-of "F1")) "the transition was aborted")
+    (is (= ["FileReceived"] (event-types))
         "the undeclared event never reached the event log")
     (is (empty? (db/in-tx [tx *ds*] (tlog/history tx "T" "F1")))
         "and no checkpoint survived: the abort is atomic, like any other")))
 
 (deftest a-handler-cannot-command-a-node-that-does-not-exist
   (new-tree!)
-  (let [rt (with-handler 'file/start-parse
+  (let [rt (with-handler 'file/received
              (fn [_ _] (-> (plan/plan)
-                           (plan/state "PARSING")
-                           (plan/emit-to "B-does-not-exist" "BatchValidationRequested"))))]
-    (send! rt "F1" "FileParseRequested")
-    (is (= "RECEIVED" (state-of "F1")))
-    (is (= ["FileParseRequested"] (event-types)))))
+                           (plan/state "WRITING_RECEIVE_FILE")
+                           (plan/emit-to "B-does-not-exist" "BatchStartCommanded"))))]
+    (send! rt "F1" "FileReceived")
+    (is (= "FILE_NEW" (state-of "F1")))
+    (is (= ["FileReceived"] (event-types)))))
 
 (deftest a-downward-command-may-address-a-child-the-same-plan-creates
-  ;; Regression guard: the reference app's `transaction/post` creates an Operation
+  ;; Regression guard: the reference app's `tx/start-paying` creates a Payment
   ;; and commands it to start, in one plan. The child does not exist in the
   ;; database when the plan is validated -- only in the plan.
   (new-tree!)
-  (let [rt (with-handler 'file/start-parse
+  (let [rt (with-handler 'file/received
              (fn [_ _] (-> (plan/plan)
-                           (plan/state "PARSING")
+                           (plan/state "WRITING_RECEIVE_FILE")
                            (plan/child "B9" "Batch")
-                           (plan/emit-to "B9" "BatchValidationRequested"))))]
-    (send! rt "F1" "FileParseRequested")
-    (is (= "PARSING" (state-of "F1")))
-    (is (= "VALIDATING" (state-of "B9"))
+                           (plan/emit-to "B9" "BatchStartCommanded"))))]
+    (send! rt "F1" "FileReceived")
+    (is (= "WRITING_RECEIVE_FILE" (state-of "F1")))
+    (is (= "BATCH_PROVISIONING" (state-of "B9"))
         "the command reached the child the same transition created")))
 
 (deftest emitting-a-declared-event-to-an-existing-node-still-works
   (new-tree!)
   (db/in-tx [tx *ds*]
     (kernel/add-child! tx {:tree-id "T" :parent-node-id "F1" :node-id "B1" :node-type "Batch"}))
-  (let [rt (with-handler 'file/start-parse
+  (let [rt (with-handler 'file/received
              (fn [_ _] (-> (plan/plan)
-                           (plan/state "PARSING")
-                           (plan/emit-to "B1" "BatchValidationRequested"))))]
-    (send! rt "F1" "FileParseRequested")
-    (is (= "PARSING" (state-of "F1")))
-    (is (= "VALIDATING" (state-of "B1")))))
+                           (plan/state "WRITING_RECEIVE_FILE")
+                           (plan/emit-to "B1" "BatchStartCommanded"))))]
+    (send! rt "F1" "FileReceived")
+    (is (= "WRITING_RECEIVE_FILE" (state-of "F1")))
+    (is (= "BATCH_PROVISIONING" (state-of "B1")))))
 
 ;; --- a plan may not land somewhere its transition did not declare -----------------
 
 (deftest a-handler-cannot-land-in-a-state-its-transition-did-not-declare
-  ;; The artifact declares `File PARSING --FileParsed--> PARSED`. A handler that
-  ;; returns FAILED instead reaches a state the artifact defines, so the old
-  ;; `:invalid-target-state` check passed it -- and then everything derived from
-  ;; the declared edge was a lie: the reachability analysis, the graph export, the
-  ;; chain view, and (since Phase 9) the row lock the kernel took on the parent,
-  ;; which is chosen from the declared :to before the handler runs.
+  ;; The artifact declares `File WRITING_RECEIVE_FILE --ReceiveFileWritten-->
+  ;; PROCESSING_BATCHES`. A handler that returns FILE_PERMANENT_FAILURE instead
+  ;; reaches a state the artifact defines, so the old `:invalid-target-state`
+  ;; check passed it -- and then everything derived from the declared edge was a
+  ;; lie: the reachability analysis, the graph export, the chain view, and (since
+  ;; Phase 9) the row lock the kernel took on the parent, which is chosen from the
+  ;; declared :to before the handler runs.
   (new-tree!)
-  (let [rt (with-handler 'file/parsed
-             (fn [_ _] (-> (plan/plan) (plan/state "FAILED"))))]
-    (send! rt "F1" "FileParseRequested")
-    (is (= "PARSING" (state-of "F1")))
-    (send! rt "F1" "FileParsed")
-    (is (= "PARSING" (state-of "F1"))
-        "the transition was aborted: FAILED is a real File state, but not this transition's")))
+  (let [rt (with-handler 'file/start-batches
+             (fn [_ _] (-> (plan/plan) (plan/state "FILE_PERMANENT_FAILURE"))))]
+    (send! rt "F1" "FileReceived")
+    (is (= "WRITING_RECEIVE_FILE" (state-of "F1")))
+    (send! rt "F1" "ReceiveFileWritten")
+    (is (= "WRITING_RECEIVE_FILE" (state-of "F1"))
+        "the transition was aborted: FILE_PERMANENT_FAILURE is a real File state, but not this transition's")))
 
 ;; --- the compiler warns about emissions nothing listens to -----------------------
 
@@ -127,8 +130,9 @@
   (testing "an event declared, emitted, and consumed by nobody is flagged"
     (let [d (-> fbt/definition
                 (update :events conj "NobodyListens")
-                (update :transitions conj {:node-type "File" :from "PARSED" :on "FileFailed"
-                                           :to "FAILED" :handler 'file/fail
+                (update :transitions conj {:node-type "File" :from "PROCESSING_BATCHES"
+                                           :on "ResultFileWritten" :to "WRITING_RESULT_FILE"
+                                           :handler 'file/write-result
                                            :emit ["NobodyListens"]}))
           {:keys [warnings]} (compiler/compile-definition d)]
       (is (= [:unconsumed-event] (mapv :code warnings)))

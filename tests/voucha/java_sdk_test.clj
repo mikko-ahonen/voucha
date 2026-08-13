@@ -7,7 +7,10 @@
 
   The point of these tests is that Java is an authoring surface only: a Java
   handler compiles into the same transition spec, produces the same plan data,
-  and lands in the same transition log as a Clojure one."
+  and lands in the same transition log as a Clojure one. Here the Java class
+  authors the File-receive store, batch provisioning (call + timeout), batch
+  preparation (child creation), and batch completion (emit + counter read); every
+  other transition stays in Clojure."
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [voucha.compiler :as compiler]
             [voucha.db :as db]
@@ -33,8 +36,8 @@
 (def scanned (delay (jsdk/scan BatchTransitions)))
 
 (defn- java-definition
-  "The standard profile, with the Batch transitions the Java class declares
-  substituted for the profile's own. Everything else stays as it was."
+  "The standard profile, with the transitions the Java class declares substituted
+  for the profile's own. Everything else stays as it was."
   []
   (let [java-transitions (:transitions @scanned)
         claimed (into #{} (map (juxt :node-type :from :on)) java-transitions)]
@@ -43,17 +46,24 @@
                            java-transitions)))))
 
 (defn- clojure-handlers []
-  ;; The non-Batch handlers still come from Clojure; only Batch is authored in Java.
+  ;; The transitions the Java class does not claim still run their Clojure handlers.
   (require 'voucha.example.batch)
   @(resolve 'voucha.example.batch/handlers))
 
 (defn- rt []
   (runtime/runtime
    {:handlers (merge (clojure-handlers) (:handlers @scanned))
-    :effect-adapters {"mainframe.submitBatch"
-                      (fake/effect-adapter [{:outcome :acknowledged
-                                             :external-request-id "MF-JAVA-1"}])}
-    :store-adapters {"enrichment.store" (fake/store-adapter)}
+    :effect-adapters {"provision.reserve"          (fake/effect-adapter [{:outcome :completed
+                                                                          :external-request-id "PROV-JAVA-1"}])
+                      "provision.releaseAndCredit" (fake/effect-adapter [{:outcome :completed
+                                                                          :external-request-id "CREDIT-JAVA"}])
+                      "fcm.screen"                 (fake/effect-adapter [{:outcome :completed}])
+                      "liquidity.reserve"          (fake/effect-adapter [{:outcome :completed}])
+                      "liquidity.release"          (fake/effect-adapter [{:outcome :completed}])
+                      "rail.sml.debit"             (fake/effect-adapter [{:outcome :completed}])
+                      "rail.ip.send"               (fake/effect-adapter [{:outcome :dispatched}])}
+    :store-adapters {"file.writeReceive" (fake/store-adapter)
+                     "file.writeResult"  (fake/store-adapter)}
     :config {:dispatcher {:batch-size 10 :backoff-ms 20 :max-attempts 3}}}))
 
 (defn- install! []
@@ -74,19 +84,22 @@
 (defn- data-of [node-id]
   (:local-data (db/in-tx [tx *ds*] (node/fetch tx tree-id node-id))))
 
+(defn- effects-of [node-id]
+  (db/in-tx [tx *ds*] (effect/by-owner tx tree-id node-id)))
+
 ;; --- scanning ------------------------------------------------------------------
 
 (deftest annotations-become-transition-specs
   (let [{:keys [transitions handlers]} @scanned
-        submit (first (filter #(= "BatchReadyForSubmission" (:on %)) transitions))]
-    (is (= 6 (count transitions)))
-    (is (= {:node-type "Batch" :from "ENRICHMENT_STORED" :on "BatchReadyForSubmission"
-            :to "SUBMISSION_PENDING"
-            :handler 'BatchTransitions/submit
-            :effects ["mainframe.submitBatch"]
-            :await ["MainframeBatchAcknowledged"]}
-           submit))
-    (is (contains? handlers 'BatchTransitions/submit))))
+        provision (first (filter #(= "BatchStartCommanded" (:on %)) transitions))]
+    (is (= 4 (count transitions)))
+    (is (= {:node-type "Batch" :from "BATCH_NEW" :on "BatchStartCommanded"
+            :to "BATCH_PROVISIONING"
+            :handler 'BatchTransitions/provision
+            :effects ["provision.reserve"]
+            :await ["BatchProvisioned"]}
+           provision))
+    (is (contains? handlers 'BatchTransitions/provision))))
 
 (deftest scanning-is-order-stable
   (testing "the artifact id must not depend on JVM reflection order"
@@ -106,71 +119,53 @@
     (db/in-tx [tx *ds*]
       (kernel/create-tree! tx {:tree-id tree-id :artifact-id aid :root-node-id "F1"
                                :root-node-type "File"}))
-    (send! r "F1" "FileParseRequested" {:filename "java.csv"})
-    (send! r "F1" "FileParsed" {:record-count 1})
-    (send! r "F1" "BatchesCreated" {:batch-ids ["B1"]})
-
-    (testing "a Java transition creates child nodes and reads its own patch back"
-      (send! r "B1" "BatchValidationRequested" {})
-      (send! r "B1" "BatchValidated" {:transaction-ids ["TX1"]})
-      (is (= "VALIDATED" (state-of "B1")))
-      (is (= 1 (:validated-count (data-of "B1"))))
-      (is (= 1 (:child-count (data-of "B1"))))
-      (is (= "CREATED" (state-of "TX1"))))
-
-    (send! r "B1" "BatchEnrichmentRequested" {})
-    (send! r "TX1" "TransactionValidationRequested" {})
-    (send! r "TX1" "TransactionValidated" {})
-    (send! r "TX1" "TransactionEnrichmentRequested" {})
-    (send! r "TX1" "TransactionEnrichmentCompleted" {:enrichment {}})
-    (is (= "ENRICHED" (state-of "B1")))
 
     (testing "design 41: .store(...) creates a store effect, it does not write"
-      (send! r "B1" "BatchEnrichmentStoreRequested" {})
-      (is (= "ENRICHMENT_STORING" (state-of "B1")))
-      (let [[e] (db/in-tx [tx *ds*] (effect/by-owner tx tree-id "B1"))]
-        (is (= "enrichment.store" (:effect-name e)))
-        (is (= "CREATED" (:status e)))
-        (is (= 1 (:enriched (:request-payload e)))
-            "the Java handler read the kernel's aggregate counter"))
+      (send! r "F1" "FileReceived" {:name "java.csv"
+                                    :batches [{:batch-id "B1"
+                                               :transactions [{:tx-id "TX1" :amount 100 :payment-type "SML"}]}]})
+      (is (= "WRITING_RECEIVE_FILE" (state-of "F1")))
+      (let [[e] (effects-of "F1")]
+        (is (= "file.writeReceive" (:effect-name e)))
+        (is (= "CREATED" (:status e)) "no I/O happened inside the transition")
+        (is (= 1 (:batch-count (:request-payload e))) "the Java handler counted the batches"))
       (dispatcher/run-once! *ds* r)
-      (kernel/drain! *ds* r)
-      (is (= "ENRICHMENT_STORED" (state-of "B1"))))
+      (kernel/drain! *ds* r))
 
     (testing "design 38: .call(...) creates an effect intent and arms a timeout"
-      (send! r "B1" "BatchReadyForSubmission" {})
-      (is (= "SUBMISSION_PENDING" (state-of "B1")))
-      (let [e (first (filter #(= "mainframe.submitBatch" (:effect-name %))
-                             (db/in-tx [tx *ds*] (effect/by-owner tx tree-id "B1"))))]
+      (is (= "BATCH_PROVISIONING" (state-of "B1")))
+      (let [e (first (filter #(= "provision.reserve" (:effect-name %)) (effects-of "B1")))]
         (is (= "CREATED" (:status e)) "no I/O happened inside the transition")
-        (is (= "B1" (:batch-id (:request-payload e)))))
+        (is (= 1 (:count (:request-payload e))))
+        (is (= 100 (:amount (:request-payload e)))))
       (is (= 1 (:n (db/in-tx [tx *ds*]
                      (db/execute-one! tx ["SELECT COUNT(*) AS n FROM timeout_schedule
                                             WHERE status = 'PENDING'"]))))))
 
-    (testing "design 39: the acknowledgement's external id enters node state"
+    (testing "a Java transition creates child nodes, reads its own patch back, and
+              design 39: the funding decision's external id enters node state"
       (dispatcher/run-once! *ds* r)
       (kernel/drain! *ds* r)
-      (is (= "SUBMITTED" (state-of "B1")))
-      (is (= "MF-JAVA-1" (:mainframe-request-id (data-of "B1")))))
+      (is (= "BATCH_PREPARING" (state-of "B1")))
+      (is (= 1 (:validated-count (data-of "B1"))))
+      (is (= 1 (:child-count (data-of "B1"))))
+      (is (= "PROV-JAVA-1" (:provision-ref (data-of "B1"))))
+      (is (= "TX_NEW" (state-of "TX1"))))
 
-    (testing "design 40: completion, with the hierarchy still enforced"
-      (send! r "TX1" "TransactionReadyForPosting" {})
-      (send! r "TX1" "TransactionPosted" {:posting-id "L1"})
-      ;; The mainframe answers later, carrying the external batch id. Its
-      ;; callback becomes the MainframeBatchCompleted event the Java handler
-      ;; consumes -- there is no separate manual step.
-      (dispatcher/deliver-callback! *ds* {:external-request-id "MF-JAVA-1"
-                                          :outcome :completed
-                                          :payload {:external-batch-id "EXT-JAVA"}})
-      (kernel/drain! *ds* r)
-      (is (= "COMPLETED" (state-of "B1")))
-      (is (= "EXT-JAVA" (:external-batch-id (data-of "B1"))))
-      (is (= "COMPLETED" (state-of "F1")) "and it bubbled to the file"))
+    ;; The Java plan surface has no downward command, so the child is commanded on
+    ;; by a separate event -- exactly as the design's Java examples were driven.
+    (send! r "TX1" "TransactionStartCommanded" {:amount 100 :payment-type "SML"})
+    (runtime/settle! *ds* r)
+
+    (testing "design 40: completion carries the external id, reads a counter, and bubbles"
+      (is (= "BATCH_COMPLETED" (state-of "B1")))
+      (is (= 1 (:paid (data-of "B1"))) "the Java handler read the kernel's aggregate counter")
+      (is (= "CREDIT-JAVA" (:credit-ref (data-of "B1"))))
+      (is (= "FILE_COMPLETED" (state-of "F1")) "and it bubbled to the file"))
 
     (testing "the transition log names the Java handler like any other"
       (is (contains? (set (map :handler-name (db/in-tx [tx *ds*] (tlog/history tx tree-id "B1"))))
-                     "BatchTransitions/submit")))
+                     "BatchTransitions/provision")))
 
     (testing "Java handlers are deterministic and replay reproduces them"
       (let [result (db/in-tx [tx *ds*]
@@ -182,15 +177,15 @@
   ;; The artifact governs, whatever the language. Batch may emit these two;
   ;; nothing else, and no annotation can grant it.
   (let [specs (:specs (compiler/compile-definition (java-definition)))]
-    (is (= ["enrichment.store" "mainframe.submitBatch"]
+    (is (= ["provision.reserve" "provision.releaseAndCredit"]
            (:may-emit-effects (compiler/node-type-spec specs "Batch"))))))
 
 (deftest the-compiler-rejects-a-java-transition-that-lies
   ;; An annotation claiming an await the effect cannot produce is caught at
   ;; compile time, exactly as it would be for a Clojure definition.
   (let [d (update (java-definition) :transitions
-                  (fn [ts] (mapv (fn [t] (if (= "BatchReadyForSubmission" (:on t))
-                                           (assoc t :await ["EnrichmentStored"])
+                  (fn [ts] (mapv (fn [t] (if (= "BatchStartCommanded" (:on t))
+                                           (assoc t :await ["ReceiveFileWritten"])
                                            t))
                                  ts)))
         codes (set (map :code (compiler/validate d)))]

@@ -9,12 +9,12 @@
   A transition that reads its parent and then commits minutes later has validated
   against a parent that may no longer exist in that state.
 
-  Note what these tests do *not* assert. `Attempt CREATED -> DISPATCHING` under a
-  `WAITING_FOR_ATTEMPT` operation, followed by `Operation -> CANCELLED`, is a
-  legal serial history: the resulting pair of states is reachable either way. The
-  defect is not the end state, it is that the two transactions interleave -- each
-  validating against a context the other invalidates before commit. So the test
-  asserts the guarantee itself: while a child holds a constraint read on its
+  Note what these tests do *not* assert. `Attempt ATTEMPT_NEW -> ATTEMPT_IP_SENDING`
+  under a `PAYMENT_ATTEMPTING_IP` payment, followed by `Payment -> PAYMENT_COMPLETED`,
+  is a legal serial history: the resulting pair of states is reachable either way.
+  The defect is not the end state, it is that the two transactions interleave --
+  each validating against a context the other invalidates before commit. So the
+  test asserts the guarantee itself: while a child holds a constraint read on its
   parent, the parent cannot move."
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [voucha.compiler :as compiler]
@@ -81,65 +81,65 @@
 ;; --- F1: a parent read by a constraint cannot move under the child ------------
 
 (deftest a-parent-read-by-a-constraint-cannot-move-before-the-child-commits
-  ;; `Attempt CREATED -> DISPATCHING` requires its parent Operation to be none of
-  ;; CANCELLED / FAILED / COMPLETED (design 14). Neither CREATED nor DISPATCHING
-  ;; is a counted state, so the incidental parent CAS in `update-parent-counters!`
-  ;; never fires and nothing else protects the read.
-  (given-nodes! [{:id "F1" :type "File" :state "BATCHES_CREATED"}
-                 {:id "B1" :type "Batch" :state "SUBMITTED" :parent "F1"}
-                 {:id "TX0" :type "Transaction" :state "POSTING" :parent "B1"}
-                 {:id "OP1" :type "Operation" :state "WAITING_FOR_ATTEMPT" :parent "TX0"}
-                 {:id "A1" :type "Attempt" :state "CREATED" :parent "OP1"}])
-  (submit! "ev-dispatch" "A1" "AttemptDispatchRequested")
-  (submit! "ev-cancel" "OP1" "OperationCancelled")
+  ;; `Attempt ATTEMPT_NEW -> ATTEMPT_IP_SENDING` requires its parent Payment to be
+  ;; PAYMENT_ATTEMPTING_IP (design 14, 16). Neither ATTEMPT_NEW nor
+  ;; ATTEMPT_IP_SENDING is a counted state, so the incidental parent CAS in
+  ;; `update-parent-counters!` never fires and nothing else protects the read.
+  (given-nodes! [{:id "F1" :type "File" :state "PROCESSING_BATCHES"}
+                 {:id "B1" :type "Batch" :state "BATCH_PAYING" :parent "F1"}
+                 {:id "TX0" :type "Transaction" :state "TX_PAYING" :parent "B1"}
+                 {:id "P1" :type "Payment" :state "PAYMENT_ATTEMPTING_IP" :parent "TX0"}
+                 {:id "A1" :type "Attempt" :state "ATTEMPT_NEW" :parent "P1"}])
+  (submit! "ev-dispatch" "A1" "IpAttemptCommanded")
+  (submit! "ev-settle" "P1" "AttemptSucceeded")
 
   (let [reached-handler (promise)
         release (promise)
-        paused (assoc-in runtime [:handlers 'attempt/start-dispatch]
+        paused (assoc-in runtime [:handlers 'attempt/ip-send]
                          (fn [ctx ev]
                            ;; Past constraint evaluation, before commit: exactly the
-                           ;; window in which the audit's race commits the cancel.
+                           ;; window in which the audit's race commits the parent move.
                            (deliver reached-handler true)
                            (deref release 10000 :timed-out)
-                           (app/at-start-dispatch ctx ev)))
+                           (app/attempt-ip-send ctx ev)))
         attempt (future (db/in-tx [tx *ds*] (kernel/process-event! tx paused "ev-dispatch")))]
 
     (is (deref reached-handler 10000 false)
         "the attempt's transition validated its parent and is mid-flight")
 
-    (let [cancel (process-with-lock-timeout runtime "ev-cancel")]
-      (is (instance? Exception cancel)
-          "OperationCancelled must not commit while a child holds the parent state it validated against")
-      (is (re-find #"lock timeout" (str (ex-message cancel)))
+    (let [settle (process-with-lock-timeout runtime "ev-settle")]
+      (is (instance? Exception settle)
+          "AttemptSucceeded must not commit while a child holds the parent state it validated against")
+      (is (re-find #"lock timeout" (str (ex-message settle)))
           "it is blocked by a row lock, not by some other failure"))
 
     (deliver release true)
     (is (= :transitioned (:outcome @attempt)))
-    (is (= "DISPATCHING" (state-of "A1")))
-    (is (= "WAITING_FOR_ATTEMPT" (state-of "OP1"))
-        "the cancel rolled back entirely"))
+    (is (= "ATTEMPT_IP_SENDING" (state-of "A1")))
+    (is (= "PAYMENT_ATTEMPTING_IP" (state-of "P1"))
+        "the parent move rolled back entirely"))
 
-  (testing "once the child has committed, the cancel applies"
+  (testing "once the child has committed, the parent move applies"
     (kernel/drain! *ds* runtime)
-    (is (= "CANCELLED" (state-of "OP1")))))
+    (is (= "PAYMENT_COMPLETED" (state-of "P1")))))
 
 ;; --- F1: the fix must not serialise siblings ----------------------------------
 
 (deftest siblings-that-only-read-their-parent-still-run-in-parallel
   ;; Guard against the fix quietly reintroducing a bottleneck. `Transaction
-  ;; CREATED -> VALIDATING` reads its Batch (every transition does, for the
+  ;; TX_NEW -> TX_VALIDATING` reads its Batch (every transition does, for the
   ;; child-state allowance in design 16) but writes none of its counters. Two such
   ;; siblings must be able to sit inside their transitions at the same moment.
-  (given-nodes! [{:id "F1" :type "File" :state "BATCHES_CREATED"}
-                 {:id "B1" :type "Batch" :state "VALIDATED" :parent "F1"}
-                 {:id "TX0" :type "Transaction" :state "CREATED" :parent "B1"}
-                 {:id "TX1" :type "Transaction" :state "CREATED" :parent "B1"}])
-  (submit! "ev-0" "TX0" "TransactionValidationRequested")
-  (submit! "ev-1" "TX1" "TransactionValidationRequested")
+  (given-nodes! [{:id "F1" :type "File" :state "PROCESSING_BATCHES"}
+                 {:id "B1" :type "Batch" :state "BATCH_PREPARING" :parent "F1"}
+                 {:id "TX0" :type "Transaction" :state "TX_NEW" :parent "B1"}
+                 {:id "TX1" :type "Transaction" :state "TX_NEW" :parent "B1"}])
+  (submit! "ev-0" "TX0" "TransactionStartCommanded")
+  (submit! "ev-1" "TX1" "TransactionStartCommanded")
 
   (let [both-inside (CountDownLatch. 2)
         overlapped (atom 0)
-        rt (assoc-in runtime [:handlers 'transaction/start-validation]
+        rt (assoc-in runtime [:handlers 'tx/start-validation]
                      (fn [ctx ev]
                        (.countDown both-inside)
                        (when (.await both-inside 5 TimeUnit/SECONDS)
@@ -151,4 +151,4 @@
     (is (= 2 @overlapped)
         "both siblings held a constraint read on the same parent concurrently")
     (is (every? #(= :transitioned (:outcome %)) outcomes))
-    (is (= ["VALIDATING" "VALIDATING"] [(state-of "TX0") (state-of "TX1")]))))
+    (is (= ["TX_VALIDATING" "TX_VALIDATING"] [(state-of "TX0") (state-of "TX1")]))))

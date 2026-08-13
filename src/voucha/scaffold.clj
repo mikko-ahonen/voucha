@@ -110,12 +110,12 @@
 
 (use-fixtures :once with-db)
 
-(deftest a-file-starts-parsing-when-asked
+(deftest a-file-starts-processing-when-received
   (-> (harness/for-artifact *ds* d/definition {:handlers (:handlers d/app)})
-      (harness/given-tree [{:id \"F1\" :type \"File\" :state \"RECEIVED\"}])
-      (harness/when-event \"F1\" \"FileParseRequested\" {:filename \"payments.csv\"})
+      (harness/given-tree [{:id \"F1\" :type \"File\" :state \"FILE_NEW\"}])
+      (harness/when-event \"F1\" \"FileReceived\" {:name \"payments.csv\" :batches []})
       (harness/expect-transitioned)
-      (harness/expect-state \"F1\" \"PARSING\"))
+      (harness/expect-state \"F1\" \"WRITING_RECEIVE_FILE\"))
   (is true \"the harness throws on an unmet expectation\"))
 " ns-base ns-base))
 
@@ -133,7 +133,7 @@ A voucha process definition on the standard `FileBatchTransaction` profile.
 that has no adapter, and serves an admin API on `127.0.0.1:8710`:
 
     curl -XPOST localhost:8710/tree  -d '{\"tree-id\":\"t1\",\"root-node-id\":\"F1\",\"root-node-type\":\"File\"}'
-    curl -XPOST localhost:8710/event -d '{\"tree-id\":\"t1\",\"node-id\":\"F1\",\"event-type\":\"FileParseRequested\",\"payload\":{\"filename\":\"payments.csv\"}}'
+    curl -XPOST localhost:8710/event -d '{\"tree-id\":\"t1\",\"node-id\":\"F1\",\"event-type\":\"FileReceived\",\"payload\":{\"name\":\"payments.csv\",\"batches\":[]}}'
     curl localhost:8710/why/t1/F1
     curl -XPOST localhost:8710/simulate/callback -d '{\"external-request-id\":\"...\",\"outcome\":\"completed\"}'
     curl -XPOST localhost:8710/simulate/timeouts -d '{}'

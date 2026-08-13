@@ -71,7 +71,7 @@
 
 (def ^:private runtime {:handlers app/handlers :event {:max-attempts 5}})
 
-(defn- given-attempt-under-live-operation! []
+(defn- given-attempt-under-live-payment! []
   (let [aid (db/in-tx [tx *ds*]
               (let [a (compiler/compile-definition fbt/definition)]
                 (artifact/insert! tx a)
@@ -79,10 +79,10 @@
     (db/in-tx [tx *ds*]
       (kernel/create-tree! tx {:tree-id "T" :artifact-id aid :root-node-id "F1"
                                :root-node-type "File"})
-      (doseq [[id typ parent state] [["B1" "Batch" "F1" "SUBMITTED"]
-                                     ["TX0" "Transaction" "B1" "POSTING"]
-                                     ["OP1" "Operation" "TX0" "WAITING_FOR_ATTEMPT"]
-                                     ["A1" "Attempt" "OP1" "CREATED"]]]
+      (doseq [[id typ parent state] [["B1" "Batch" "F1" "BATCH_PAYING"]
+                                     ["TX1" "Transaction" "B1" "TX_VALIDATING"]
+                                     ["P1" "Payment" "TX1" "PAYMENT_ATTEMPTING_IP"]
+                                     ["A1" "Attempt" "P1" "ATTEMPT_NEW"]]]
         (node/insert! tx {:tree-id "T" :node-id id :parent-node-id parent
                           :node-type typ :local-state state
                           :local-data {:child-count 0 :counters {}}})))))
@@ -102,14 +102,15 @@
       (kernel/process-event! tx runtime event-id))
     (catch Exception e e)))
 
-(deftest block-holds-the-f1-lock-so-a-parent-cannot-move-under-the-child
+(deftest block-holds-the-payment-lock-so-a-parent-cannot-move-under-the-child
   ;; The same guarantee as concurrency_test, but the pause is installed at the
   ;; `:transition/context-loaded` seam instead of hand-rolled inside a handler.
-  ;; The attempt's transition locks its parent Operation FOR SHARE at that seam;
-  ;; blocking there holds the lock, so a concurrent OperationCancelled must wait.
-  (given-attempt-under-live-operation!)
-  (submit! "ev-dispatch" "A1" "AttemptDispatchRequested")
-  (submit! "ev-cancel" "OP1" "OperationCancelled")
+  ;; The attempt's transition locks its parent Payment FOR SHARE at that seam
+  ;; (its :parent-state constraint reads the payment); blocking there holds the
+  ;; lock, so a concurrent AttemptSucceeded that would settle the payment must wait.
+  (given-attempt-under-live-payment!)
+  (submit! "ev-dispatch" "A1" "IpAttemptCommanded")
+  (submit! "ev-settle" "P1" "AttemptSucceeded")
 
   (debug/block! :transition/context-loaded :release
                 :match #(= "A1" (:node-id (:node %)))
@@ -118,22 +119,22 @@
   (let [attempt (future (db/in-tx [tx *ds*] (kernel/process-event! tx runtime "ev-dispatch")))]
     (try
       (Thread/sleep 250)                ; let the attempt reach the seam and park
-      (is (= "CREATED" (state-of "A1")) "the attempt is parked mid-transition, uncommitted")
+      (is (= "ATTEMPT_NEW" (state-of "A1")) "the attempt is parked mid-transition, uncommitted")
 
-      (let [cancel (process-with-lock-timeout "ev-cancel")]
-        (is (instance? Exception cancel)
-            "OperationCancelled cannot commit while the child holds the parent lock")
-        (is (re-find #"lock timeout" (str (ex-message cancel)))))
+      (let [settle (process-with-lock-timeout "ev-settle")]
+        (is (instance? Exception settle)
+            "AttemptSucceeded cannot commit while the child holds the parent lock")
+        (is (re-find #"lock timeout" (str (ex-message settle)))))
 
       (finally (debug/signal :release)))
 
     (is (= :transitioned (:outcome @attempt)))
-    (is (= "DISPATCHING" (state-of "A1")))
-    (is (= "WAITING_FOR_ATTEMPT" (state-of "OP1")) "the blocked cancel rolled back"))
+    (is (= "ATTEMPT_IP_SENDING" (state-of "A1")))
+    (is (= "PAYMENT_ATTEMPTING_IP" (state-of "P1")) "the blocked settle rolled back"))
 
-  (testing "once the child has committed, the cancel applies"
+  (testing "once the child has committed, the payment settles"
     (kernel/drain! *ds* runtime)
-    (is (= "CANCELLED" (state-of "OP1")))))
+    (is (= "PAYMENT_COMPLETED" (state-of "P1")))))
 
 ;; --- the proof: a dispatch-time request transform ----------------------------
 
@@ -156,15 +157,15 @@
         store (reify adapter/StoreAdapter
                 (write [_ effect]
                   (reset! captured (:request-payload effect))
-                  {:target "enrichment_store" :record-key (:owner-node-id effect)
+                  {:target "file_store" :record-key (:owner-node-id effect)
                    :payload (:request-payload effect)}))
-        rt {:handlers {} :store-adapters {"enrichment.store" store}
+        rt {:handlers {} :store-adapters {"file.writeReceive" store}
             :dispatcher {:batch-size 10}}]
     (db/in-tx [tx *ds*]
       (effect/insert! tx {:effect-instance-id "E1" :tree-id "T" :owner-node-id "B1"
-                          :effect-kind :store :effect-name "enrichment.store"
+                          :effect-kind :store :effect-name "file.writeReceive"
                           :effect-version "v1" :artifact-id aid
-                          :idempotency-key "enrichment.store:v1:T:B1" :correlation-key "B1"
+                          :idempotency-key "file.writeReceive:v1:T:B1" :correlation-key "B1"
                           :uncertainty-policy :retry-safe :request-payload {:batch-id "B1"}}))
 
     (debug/transform! :effect/before-dispatch

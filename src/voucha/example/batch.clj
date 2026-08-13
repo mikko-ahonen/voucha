@@ -1,327 +1,361 @@
 (ns voucha.example.batch
-  "Reference application on the standard FileBatchTransaction profile (design 67).
+  "Reference application on the payment-engine profile (design 67).
 
   This proves the profile, not a hard-coded kernel. Every rule these handlers
-  rely on -- that a transaction cannot post before its batch is submitted, that
-  a batch cannot close while a transaction is still posting, that a file
-  completes only when all its batches are terminal -- lives in the artifact.
+  rely on -- that a transaction pays only under an actively-paying batch, that a
+  rail attempt runs only under a payment attempting that rail, that a file
+  finalizes only when every batch is terminal -- lives in the artifact.
 
-  Handlers are deterministic. They read `ctx`, they return a plan. They never
-  call a database, a clock, or a mainframe."
+  Handlers are deterministic: they read `ctx` and the event, and return a plan.
+  They never call a database, a clock, or a payment rail. Anything from the
+  outside world arrives as an event payload; anything sent to it is an effect the
+  plan declares and a dispatcher runs after commit."
   (:require [voucha.plan :as plan]
             [voucha.profiles.file-batch-transaction :as fbt]))
 
+(def ^:private max-retries 3)
+
 (defn- node-id [ctx] (get-in ctx [:node :node-id]))
-(defn- node-data [ctx] (get-in ctx [:node :local-data]))
+(defn- data [ctx] (get-in ctx [:node :local-data]))
 (defn- payload [ev k] (get-in ev [:payload k]))
+(defn- retries [ctx k] (get (data ctx) k 0))
 
-;; --- File ---------------------------------------------------------------------
+(defn- command-each
+  "Fan a downward command out to every existing child id in `ids` (design 31)."
+  ([p ids event-type] (command-each p ids event-type (constantly {})))
+  ([p ids event-type payload-fn]
+   (reduce (fn [p id] (plan/emit-to p id event-type (payload-fn id))) p ids)))
 
-(defn start-parse
+(defn- create-and-command
+  "Create a child per spec and command it into its first phase. `id-fn` names the
+  child from its spec; `payload-fn` builds the command payload."
+  [p specs node-type event-type id-fn payload-fn]
+  (reduce (fn [p spec]
+            (let [id (id-fn spec)]
+              (-> p (plan/child id node-type) (plan/emit-to id event-type (payload-fn spec)))))
+          p specs))
+
+;; ============================== File =================================
+
+(defn file-received
+  "The inbound file is written to a receive file before anything is processed.
+  The batch/transaction structure travels on the event payload."
   [_ctx ev]
   (-> (plan/plan)
-      (plan/state "PARSING")
-      (plan/patch (list 'assoc-in [:filename] (payload ev :filename)))))
+      (plan/state "WRITING_RECEIVE_FILE")
+      (plan/patch (list 'assoc-in [:batches] (payload ev :batches)))
+      (plan/store "file.writeReceive" {:name (payload ev :name)
+                                       :batch-count (count (payload ev :batches))})
+      (plan/await* "ReceiveFileWritten")))
 
-(defn parsed
-  "The parse result arrives as event payload -- the handler does not read a file."
-  [_ctx ev]
-  (-> (plan/plan)
-      (plan/state "PARSED")
-      (plan/patch (list 'assoc-in [:record-count] (payload ev :record-count)))))
-
-(defn parse-failed
-  [_ctx ev]
-  (-> (plan/plan)
-      (plan/state "FAILED")
-      (plan/patch (list 'assoc-in [:error] (payload ev :error)))))
-
-(defn batches-created
-  "Create one Batch child per batch described in the event."
-  [ctx ev]
-  (reduce (fn [p batch-id] (plan/child p batch-id "Batch"))
-          (-> (plan/plan) (plan/state "BATCHES_CREATED"))
-          (payload ev :batch-ids)))
-
-(defn complete
-  "Reached only when the artifact's aggregate rule says every batch is terminal."
+(defn file-start-batches
+  "Create one Batch child per batch in the file and set each one going."
   [ctx _ev]
-  (let [{:keys [counters]} (node-data ctx)]
+  (let [batches (:batches (data ctx))]
     (-> (plan/plan)
-        (plan/state "COMPLETED")
-        (plan/patch (list 'assoc-in [:batches-failed] (get counters :batches-failed 0))))))
+        (plan/state "PROCESSING_BATCHES")
+        (plan/patch (list 'assoc-in [:children] (mapv :batch-id batches)))
+        (create-and-command batches "Batch" "BatchStartCommanded"
+                            :batch-id (fn [b] {:transactions (:transactions b)})))))
 
-(defn fail [_ctx _ev] (-> (plan/plan) (plan/state "FAILED")))
+(defn file-write-result
+  "Every batch is terminal (the artifact's aggregate rule holds). Write the result
+  file summarising the outcome."
+  [ctx _ev]
+  (let [{:keys [counters]} (data ctx)]
+    (-> (plan/plan)
+        (plan/state "WRITING_RESULT_FILE")
+        (plan/store "file.writeResult" {:completed (get counters :batches-completed 0)
+                                        :failed (get counters :batches-failed 0)})
+        (plan/await* "ResultFileWritten"))))
 
-;; --- Batch --------------------------------------------------------------------
+(defn file-complete [_ctx _ev] (-> (plan/plan) (plan/state "FILE_COMPLETED")))
 
-(defn start-validation
-  [_ctx _ev] (-> (plan/plan) (plan/state "VALIDATING")))
-
-(defn validated
-  "Create a Transaction child per record in the validated batch."
-  [_ctx ev]
-  (reduce (fn [p tx-id] (plan/child p tx-id "Transaction"))
-          (-> (plan/plan)
-              (plan/state "VALIDATED")
-              (plan/patch (list 'assoc-in [:validated-count] (count (payload ev :transaction-ids)))))
-          (payload ev :transaction-ids)))
-
-(defn rejected
+(defn file-fail
   [_ctx ev]
   (-> (plan/plan)
-      (plan/state "REJECTED")
-      (plan/patch (list 'assoc-in [:rejection-reason] (payload ev :reason)))
-      (plan/emit "BatchCompleted")))
+      (plan/state "FILE_PERMANENT_FAILURE")
+      (plan/patch (list 'assoc-in [:error] (or (payload ev :error) "file I/O failed")))))
 
-(defn start-enrichment
-  [_ctx _ev] (-> (plan/plan) (plan/state "ENRICHMENT_PENDING")))
+;; ============================== Batch ================================
 
-(defn enriched
-  "Bubbled from a transaction. Only reached once the aggregate rule holds."
+(defn batch-provision
+  "Reserve funds for the whole batch before paying any transaction. A DECLINED
+  decision comes back as this effect's failure."
+  [_ctx ev]
+  (let [txns (payload ev :transactions)]
+    (-> (plan/plan)
+        (plan/state "BATCH_PROVISIONING")
+        (plan/patch (list 'assoc-in [:transactions] txns))
+        (plan/call "provision.reserve" {:amount (reduce + 0 (map :amount txns))
+                                        :count (count txns)})
+        (plan/await* "BatchProvisioned"))))
+
+(defn batch-prepare
+  "Funding approved: create a Transaction child per record and start each."
+  [ctx _ev]
+  (let [txns (:transactions (data ctx))]
+    (-> (plan/plan)
+        (plan/state "BATCH_PREPARING")
+        (plan/patch (list 'assoc-in [:children] (mapv :tx-id txns)))
+        (create-and-command txns "Transaction" "TransactionStartCommanded"
+                            :tx-id identity))))
+
+(defn batch-declined
+  [_ctx _ev]
+  (-> (plan/plan) (plan/state "BATCH_COMPLETED")
+      (plan/patch (list 'assoc-in [:outcome] "declined"))
+      (plan/emit "BatchSettled")))
+
+(defn batch-start-paying
+  "Every transaction is screened or has failed: command the survivors to pay."
   [ctx _ev]
   (-> (plan/plan)
-      (plan/state "ENRICHED")
-      (plan/patch (list 'assoc-in [:enriched-count]
-                        (get-in (node-data ctx) [:counters :tx-enriched] 0)))))
+      (plan/state "BATCH_PAYING")
+      (command-each (:children (data ctx)) "TransactionPayCommanded")))
 
-(defn store-enrichment
-  "Decides that enrichment should be stored. Does not write a database."
-  [ctx _ev]
-  (-> (plan/plan)
-      (plan/state "ENRICHMENT_STORING")
-      (plan/store "enrichment.store" {:batch-id (node-id ctx)
-                                      :enriched (get-in (node-data ctx) [:counters :tx-enriched] 0)})
-      (plan/await* "EnrichmentStored")))
-
-(defn enrichment-stored
-  [_ctx ev]
-  (-> (plan/plan)
-      (plan/state "ENRICHMENT_STORED")
-      (plan/patch (list 'assoc-in [:enrichment-ref] (payload ev :record-key)))))
-
-(defn submit
-  "Creates an effect intent. `mainframe.submitBatch` performs no I/O here."
-  [ctx _ev]
-  (-> (plan/plan)
-      (plan/state "SUBMISSION_PENDING")
-      (plan/call "mainframe.submitBatch"
-                 {:batch-id (node-id ctx)
-                  :enrichment-ref (:enrichment-ref (node-data ctx))})
-      (plan/await* "MainframeBatchAcknowledged")
-      (plan/timeout-after (* 15 60 1000) "MainframeBatchTimedOut")))
-
-(defn acknowledged
-  "The mainframe returned a durable request id before finishing the work."
-  [_ctx ev]
-  (-> (plan/plan)
-      (plan/state "SUBMITTED")
-      (plan/patch (list 'assoc-in [:mainframe-request-id] (payload ev :request-id)))))
-
-(defn completed
-  [_ctx ev]
-  (-> (plan/plan)
-      (plan/state "COMPLETED")
-      (plan/patch (list 'assoc-in [:external-batch-id] (payload ev :external-batch-id)))
-      (plan/emit "BatchCompleted")))
-
-(defn partially-completed
-  "Some transactions failed, and the batch's policy tolerates that."
-  [ctx ev]
-  (-> (plan/plan)
-      (plan/state "PARTIALLY_COMPLETED")
-      (plan/patch (list 'assoc-in [:external-batch-id] (payload ev :external-batch-id))
-                  (list 'assoc-in [:failed-count]
-                        (get-in (node-data ctx) [:counters :tx-failed] 0)))
-      (plan/emit "BatchCompleted")))
-
-(defn failed
-  [_ctx ev]
-  (-> (plan/plan)
-      (plan/state "FAILED")
-      (plan/patch (list 'assoc-in [:error] (or (payload ev :error) "unspecified")))
-      (plan/emit "BatchCompleted")))
-
-(defn submit-timed-out
+(defn batch-release-and-credit
+  "Every transaction is settled: release the reservation and credit."
   [_ctx _ev]
   (-> (plan/plan)
-      (plan/state "FAILED")
-      (plan/patch (list 'assoc-in [:error] "mainframe submission timed out"))
-      (plan/emit "BatchCompleted")))
+      (plan/state "BATCH_RELEASE_AND_CREDIT")
+      (plan/call "provision.releaseAndCredit" {})
+      (plan/await* "BatchReleaseCredited")))
 
-;; --- Transaction ----------------------------------------------------------------
-
-(defn tx-start-validation [_ctx _ev] (-> (plan/plan) (plan/state "VALIDATING")))
-(defn tx-validated [_ctx _ev] (-> (plan/plan) (plan/state "VALIDATED")))
-
-(defn tx-rejected
-  [_ctx ev]
-  (-> (plan/plan)
-      (plan/state "REJECTED")
-      (plan/patch (list 'assoc-in [:reason] (payload ev :reason)))
-      (plan/emit "TransactionCompleted")))
-
-(defn tx-start-enrichment [_ctx _ev] (-> (plan/plan) (plan/state "ENRICHING")))
-
-(defn tx-screen
-  "Synchronous REST screening. Decides that the call should happen; the adapter
-  makes it, after this transaction commits."
+(defn batch-completed
   [ctx _ev]
-  (-> (plan/plan)
-      (plan/state "SCREENING")
-      (plan/call "screening.check" {:transaction-id (node-id ctx)
-                                    :amount (:amount (node-data ctx))})
-      (plan/await* "TransactionScreened")))
+  (let [{:keys [counters]} (data ctx)]
+    (-> (plan/plan) (plan/state "BATCH_COMPLETED")
+        (plan/patch (list 'assoc-in [:paid] (get counters :tx-paid 0))
+                    (list 'assoc-in [:failed] (get counters :tx-failed 0)))
+        (plan/emit "BatchSettled"))))
 
-(defn tx-screened
-  [_ctx ev]
-  (-> (plan/plan)
-      (plan/state "ENRICHING")
-      (plan/patch (list 'assoc-in [:screening-result] (payload ev :result))
-                  (list 'assoc-in [:screening-reference] (payload ev :reference)))))
-
-(defn tx-screening-rejected
-  [_ctx ev]
-  (-> (plan/plan)
-      (plan/state "REJECTED")
-      (plan/patch (list 'assoc-in [:reason] (or (payload ev :reason) "screening rejected")))
-      (plan/emit "TransactionCompleted")))
-
-(defn tx-enriched
-  [_ctx ev]
-  (-> (plan/plan)
-      (plan/state "ENRICHED")
-      (plan/patch (list 'assoc-in [:enrichment] (payload ev :enrichment)))
-      (plan/emit "TransactionEnriched")))
-
-(defn tx-failed
-  [_ctx ev]
-  (-> (plan/plan)
-      (plan/state "FAILED")
-      (plan/patch (list 'assoc-in [:error] (payload ev :error)))
-      (plan/emit "TransactionCompleted")))
-
-(defn tx-post
-  "Posting is delegated: the transaction creates an Operation child and commands
-  it to start. The queue send happens two levels down, on an Attempt."
+(defn batch-release-decide
+  "Release-and-credit failed transiently: wait and retry, up to a bound."
   [ctx _ev]
-  (let [op-id (str "OP-" (node-id ctx))]
-    (-> (plan/plan)
-        (plan/state "POSTING")
-        (plan/child op-id "Operation")
-        (plan/emit-to op-id "OperationStarted"))))
+  (let [n (retries ctx :release-retries)]
+    (if (< n max-retries)
+      (-> (plan/plan) (plan/state "BATCH_RELEASE_RETRY_WAIT")
+          (plan/patch (list 'inc-in [:release-retries] 1))
+          (plan/emit-to (node-id ctx) "BatchReleaseRetry"))
+      (-> (plan/plan) (plan/state "BATCH_RELEASE_RETRY_WAIT")
+          (plan/emit-to (node-id ctx) "BatchReleaseGaveUp")))))
 
-(defn tx-posted-by-operations
-  "Reached only when the artifact's aggregate rule says every operation completed."
+(defn batch-fail
   [_ctx _ev]
-  (-> (plan/plan)
-      (plan/state "POSTED")
-      (plan/emit "TransactionCompleted")))
+  (-> (plan/plan) (plan/state "BATCH_PERMANENT_FAILURE")
+      (plan/patch (list 'assoc-in [:error] "release-and-credit exhausted its retries"))
+      (plan/emit "BatchSettled")))
 
-(defn tx-posted
-  [_ctx ev]
-  (-> (plan/plan)
-      (plan/state "POSTED")
-      (plan/patch (list 'assoc-in [:ledger-posting-id] (payload ev :posting-id)))
-      (plan/emit "TransactionCompleted")))
+;; ========================== Transaction ==============================
 
-;; --- Operation / Attempt ----------------------------------------------------------
-
-(defn op-started
-  "An operation is a unit of work; an attempt is one try at it."
-  [ctx _ev]
-  (let [attempt-id (str (node-id ctx) "-A1")]
+(defn tx-start-validation
+  "Validate deterministically from the record: a non-positive amount is invalid.
+  The command was addressed to this node, so `:target-node-id` is its own id."
+  [ctx ev]
+  (let [amount (payload ev :amount)
+        ptype (payload ev :payment-type)]
     (-> (plan/plan)
-        (plan/state "WAITING_FOR_ATTEMPT")
-        (plan/child attempt-id "Attempt")
-        (plan/emit-to attempt-id "AttemptDispatchRequested"))))
-(defn op-attempt-dispatched [_ctx _ev] (-> (plan/plan) (plan/state "WAITING_FOR_EFFECT")))
-(defn op-completed [_ctx _ev] (-> (plan/plan) (plan/state "COMPLETED") (plan/emit "OperationCompleted")))
-(defn op-failed [_ctx _ev] (-> (plan/plan) (plan/state "FAILED") (plan/emit "OperationFailed")))
-(defn op-cancelled [_ctx _ev] (-> (plan/plan) (plan/state "CANCELLED") (plan/emit "OperationFailed")))
+        (plan/state "TX_VALIDATING")
+        (plan/patch (list 'assoc-in [:amount] amount)
+                    (list 'assoc-in [:payment-type] ptype))
+        (plan/emit-to (node-id ctx)
+                      (if (and (number? amount) (pos? amount))
+                        "TransactionValidated"
+                        "TransactionValidationFailed")))))
 
-(defn at-start-dispatch
-  "Post the instruction onto a queue. Nothing comes back but the send; the
-  consumer answers later, correlated by this node's id."
+(defn tx-validated
   [ctx _ev]
-  (-> (plan/plan)
-      (plan/state "DISPATCHING")
-      (plan/call "ledger.postInstruction" {:attempt-id (node-id ctx)})
-      (plan/await* "AttemptDispatched")))
-(defn at-dispatched [_ctx _ev] (-> (plan/plan) (plan/state "DISPATCHED") (plan/emit "AttemptDispatched")))
-(defn at-acknowledged
-  "The queue consumer has the message. It has not done the work yet."
-  [_ctx ev]
-  (-> (plan/plan)
-      (plan/state "ACKNOWLEDGED")
-      (plan/patch (list 'assoc-in [:consumer] (payload ev :consumer))
-                  (list 'assoc-in [:message-id] (payload ev :message-id)))))
-(defn at-completed
-  [_ctx ev]
-  (-> (plan/plan)
-      (plan/state "COMPLETED")
-      (plan/patch (list 'assoc-in [:ledger-posting-id] (payload ev :posting-id)))
-      (plan/emit "AttemptCompleted")))
-(defn at-failed [_ctx _ev] (-> (plan/plan) (plan/state "FAILED") (plan/emit "AttemptFailed")))
-(defn at-timed-out [_ctx _ev] (-> (plan/plan) (plan/state "TIMED_OUT") (plan/emit "AttemptFailed")))
+  (-> (plan/plan) (plan/state "TX_VALIDATED")
+      (plan/emit-to (node-id ctx) "TransactionFcmStart")))
 
-;; --- registry ---------------------------------------------------------------------
+(defn tx-start-fcm
+  "Screen the transaction for financial crime. Synchronous external check."
+  [ctx _ev]
+  (-> (plan/plan) (plan/state "TX_FCM")
+      (plan/call "fcm.screen" {:tx-id (node-id ctx) :amount (:amount (data ctx))})
+      (plan/await* "TransactionFcmCleared")))
+
+(defn tx-fcm-cleared
+  [_ctx _ev]
+  (-> (plan/plan) (plan/state "TX_FCM_COMPLETE") (plan/emit "TransactionReady")))
+
+(defn tx-fcm-decide
+  "A transient FCM error retries; a persistent one fails the transaction."
+  [ctx _ev]
+  (let [n (retries ctx :fcm-retries)]
+    (if (< n max-retries)
+      (-> (plan/plan) (plan/state "TX_FCM_RETRY_WAIT")
+          (plan/patch (list 'inc-in [:fcm-retries] 1))
+          (plan/emit-to (node-id ctx) "TransactionFcmRetry"))
+      (-> (plan/plan) (plan/state "TX_FCM_RETRY_WAIT")
+          (plan/emit-to (node-id ctx) "TransactionFcmGaveUp")))))
+
+(defn tx-start-paying
+  "Create the Payment child and start it. Payment happens one level down."
+  [ctx _ev]
+  (let [pid (str (node-id ctx) "-P")]
+    (-> (plan/plan) (plan/state "TX_PAYING")
+        (plan/child pid "Payment")
+        (plan/emit-to pid "PaymentStartCommanded"
+                      {:payment-type (:payment-type (data ctx)) :amount (:amount (data ctx))}))))
+
+(defn tx-paid [_ctx _ev]
+  (-> (plan/plan) (plan/state "TX_COMPLETED") (plan/emit "TransactionPaid")))
+
+(defn tx-payment-failed [_ctx _ev]
+  (-> (plan/plan) (plan/state "TX_FAILED") (plan/emit "TransactionFailedSettled")))
+
+(defn tx-fail
+  [_ctx ev]
+  (-> (plan/plan) (plan/state "TX_FAILED")
+      (plan/patch (list 'assoc-in [:error] (or (payload ev :reason) "validation/screening failed")))
+      (plan/emit "TransactionFailedSettled")))
+
+;; ============================ Payment ================================
+
+(defn payment-reserve
+  "Reserve liquidity for this payment. Re-entered on retry, where the payment's
+  data is already local."
+  [ctx ev]
+  (cond-> (-> (plan/plan) (plan/state "PAYMENT_RESERVING")
+              (plan/call "liquidity.reserve" {:amount (or (:amount (data ctx)) (payload ev :amount))})
+              (plan/await* "LiquidityReserved"))
+    (payload ev :payment-type)
+    (plan/patch (list 'assoc-in [:payment-type] (payload ev :payment-type))
+                (list 'assoc-in [:amount] (payload ev :amount)))))
+
+(defn payment-reserved
+  "Reservation held: route to the rail the record asked for."
+  [ctx _ev]
+  (-> (plan/plan) (plan/state "PAYMENT_RESERVED")
+      (plan/emit-to (node-id ctx)
+                    (if (= "SML" (:payment-type (data ctx))) "PaymentAttemptSml" "PaymentAttemptIp"))))
+
+(defn payment-attempt-ip
+  [ctx _ev]
+  (let [n (retries ctx :attempts)
+        aid (str (node-id ctx) "-A" n)]
+    (-> (plan/plan) (plan/state "PAYMENT_ATTEMPTING_IP")
+        (plan/child aid "Attempt")
+        (plan/emit-to aid "IpAttemptCommanded" {:amount (:amount (data ctx))}))))
+
+(defn payment-attempt-sml
+  [ctx _ev]
+  (let [n (retries ctx :attempts)
+        aid (str (node-id ctx) "-A" n)]
+    (-> (plan/plan) (plan/state "PAYMENT_ATTEMPTING_SML")
+        (plan/child aid "Attempt")
+        (plan/emit-to aid "SmlAttemptCommanded" {:amount (:amount (data ctx))}))))
+
+(defn payment-release
+  [_ctx _ev]
+  (-> (plan/plan) (plan/state "PAYMENT_RELEASING")
+      (plan/call "liquidity.release" {}) (plan/await* "LiquidityReleased")))
+
+(defn payment-release-if-reserved
+  [_ctx _ev]
+  (-> (plan/plan) (plan/state "PAYMENT_RELEASING_IF_RESERVED")
+      (plan/call "liquidity.release" {}) (plan/await* "LiquidityReleased")))
+
+(defn payment-completed [_ctx _ev]
+  (-> (plan/plan) (plan/state "PAYMENT_COMPLETED") (plan/emit "PaymentSettled")))
+
+(defn payment-completed-unreleased [_ctx _ev]
+  (-> (plan/plan) (plan/state "PAYMENT_COMPLETED")
+      (plan/patch (list 'assoc-in [:hold-unreleased] true))
+      (plan/emit "PaymentSettled")))
+
+(defn payment-decide-retry
+  "A reserve or attempt failure retries the whole payment, up to a bound, then
+  gives up permanently."
+  [ctx _ev]
+  (let [n (retries ctx :attempts)]
+    (if (< n max-retries)
+      (-> (plan/plan) (plan/state "PAYMENT_RETRY_WAIT")
+          (plan/patch (list 'inc-in [:attempts] 1))
+          (plan/emit-to (node-id ctx) "PaymentRetry"))
+      (-> (plan/plan) (plan/state "PAYMENT_RETRY_WAIT")
+          (plan/emit-to (node-id ctx) "PaymentGaveUp")))))
+
+(defn payment-fail [_ctx _ev]
+  (-> (plan/plan) (plan/state "PAYMENT_PERMANENT_FAILURE") (plan/emit "PaymentFailedSettled")))
+
+;; ============================ Attempt ================================
+
+(defn attempt-ip-send
+  [ctx ev]
+  (-> (plan/plan) (plan/state "ATTEMPT_IP_SENDING")
+      (plan/call "rail.ip.send" {:amount (payload ev :amount) :attempt (node-id ctx)})
+      (plan/await* "IpPaymentSent")))
+
+(defn attempt-ip-sent [_ctx _ev] (-> (plan/plan) (plan/state "ATTEMPT_IP_WAITING")))
+
+(defn attempt-sml-debit
+  [ctx ev]
+  (-> (plan/plan) (plan/state "ATTEMPT_SML_DEBITING")
+      (plan/call "rail.sml.debit" {:amount (payload ev :amount) :attempt (node-id ctx)})
+      (plan/await* "SmlDebitSucceeded")))
+
+(defn attempt-succeeded [_ctx ev]
+  (-> (plan/plan) (plan/state "ATTEMPT_SUCCEEDED")
+      (plan/patch (list 'assoc-in [:rail-ref] (payload ev :rail-ref)))
+      (plan/emit "AttemptSucceeded")))
+
+(defn attempt-failed [_ctx ev]
+  (-> (plan/plan) (plan/state "ATTEMPT_FAILED")
+      (plan/patch (list 'assoc-in [:error] (or (payload ev :error) "rail rejected the payment")))
+      (plan/emit "AttemptFailed")))
+
+;; ============================ registry ===============================
 
 (def handlers
-  {'file/start-parse start-parse
-   'file/parsed parsed
-   'file/parse-failed parse-failed
-   'file/batches-created batches-created
-   'file/complete complete
-   'file/fail fail
+  {'file/received file-received
+   'file/start-batches file-start-batches
+   'file/write-result file-write-result
+   'file/complete file-complete
+   'file/fail file-fail
 
-   'batch/start-validation start-validation
-   'batch/validated validated
-   'batch/rejected rejected
-   'batch/start-enrichment start-enrichment
-   'batch/enriched enriched
-   'batch/store-enrichment store-enrichment
-   'batch/enrichment-stored enrichment-stored
-   'batch/submit submit
-   'batch/acknowledged acknowledged
-   'batch/completed completed
-   'batch/partially-completed partially-completed
-   'batch/failed failed
-   'batch/submit-timed-out submit-timed-out
+   'batch/provision batch-provision
+   'batch/prepare batch-prepare
+   'batch/declined batch-declined
+   'batch/start-paying batch-start-paying
+   'batch/release-and-credit batch-release-and-credit
+   'batch/completed batch-completed
+   'batch/release-decide batch-release-decide
+   'batch/fail batch-fail
 
-   'transaction/start-validation tx-start-validation
-   'transaction/validated tx-validated
-   'transaction/rejected tx-rejected
-   'transaction/start-enrichment tx-start-enrichment
-   'transaction/screen tx-screen
-   'transaction/screened tx-screened
-   'transaction/screening-rejected tx-screening-rejected
-   'transaction/enriched tx-enriched
-   'transaction/failed tx-failed
-   'transaction/post tx-post
-   'transaction/posted tx-posted
-   'transaction/posted-by-operations tx-posted-by-operations
+   'tx/start-validation tx-start-validation
+   'tx/validated tx-validated
+   'tx/start-fcm tx-start-fcm
+   'tx/fcm-cleared tx-fcm-cleared
+   'tx/fcm-decide tx-fcm-decide
+   'tx/start-paying tx-start-paying
+   'tx/paid tx-paid
+   'tx/payment-failed tx-payment-failed
+   'tx/fail tx-fail
 
-   'operation/started op-started
-   'operation/attempt-dispatched op-attempt-dispatched
-   'operation/completed op-completed
-   'operation/failed op-failed
-   'operation/cancelled op-cancelled
+   'payment/reserve payment-reserve
+   'payment/reserved payment-reserved
+   'payment/attempt-ip payment-attempt-ip
+   'payment/attempt-sml payment-attempt-sml
+   'payment/release payment-release
+   'payment/release-if-reserved payment-release-if-reserved
+   'payment/completed payment-completed
+   'payment/completed-unreleased payment-completed-unreleased
+   'payment/decide-retry payment-decide-retry
+   'payment/fail payment-fail
 
-   'attempt/start-dispatch at-start-dispatch
-   'attempt/dispatched at-dispatched
-   'attempt/acknowledged at-acknowledged
-   'attempt/completed at-completed
-   'attempt/failed at-failed
-   'attempt/timed-out at-timed-out})
+   'attempt/ip-send attempt-ip-send
+   'attempt/ip-sent attempt-ip-sent
+   'attempt/sml-debit attempt-sml-debit
+   'attempt/succeeded attempt-succeeded
+   'attempt/failed attempt-failed})
 
 (def app
-  "What `txsm dev` and `txsm verify` need: a definition, the handlers implementing
-  its transitions, and the adapters that reach the outside world.
-
-  No adapters are named here, so `txsm dev` fakes every effect the profile
-  declares -- which is exactly what makes the reference application runnable
-  without a mainframe."
+  "A definition, the handlers implementing its transitions, and (empty) adapter
+  maps -- `txsm dev` fakes every effect the profile declares, which is what makes
+  the reference application runnable without a payment rail."
   {:definition fbt/definition
    :handlers handlers
    :effect-adapters {}

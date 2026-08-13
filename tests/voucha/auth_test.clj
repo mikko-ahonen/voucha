@@ -37,7 +37,7 @@
 (defn- submit! [attrs]
   (db/in-tx [tx *ds*]
     (kernel/submit-event! tx (merge {:tree-id "T" :target-node-id "F1"
-                                     :event-type "FileParseRequested"}
+                                     :event-type "FileReceived" :payload {:name "f" :batches []}}
                                     attrs))))
 
 (deftest an-authenticator-freezes-claims-and-rejects-without-a-credential

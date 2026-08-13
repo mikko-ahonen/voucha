@@ -3,10 +3,20 @@
 
   The last deftest in this namespace walks the core invariant list from design
   65 explicitly. The rest of the tests exercise the mechanisms those invariants
-  depend on."
+  depend on.
+
+  The domain vocabulary is the payment-engine profile (File -> Batch ->
+  Transaction -> Payment -> Attempt). The handlers are re-exported from the
+  reference application `voucha.example.batch`, because several sibling test
+  namespaces import `voucha.kernel-test/handlers`. Where a test needs to probe a
+  *kernel* property that no well-behaved handler would trigger -- a poison event,
+  an effect the artifact forbids, a state the artifact does not define, an atomic
+  rollback -- it installs a purpose-built handler over that set."
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
+            [voucha.codec :as codec]
             [voucha.compiler :as compiler]
             [voucha.db :as db]
+            [voucha.example.batch :as app]
             [voucha.kernel :as kernel]
             [voucha.plan :as plan]
             [voucha.profiles.file-batch-transaction :as fbt]
@@ -23,86 +33,34 @@
 ;; --- handlers for the standard profile ---------------------------------------
 ;;
 ;; Handlers are deterministic: they receive context and an event, and return a
-;; plan. None of them performs I/O.
+;; plan. None of them performs I/O. We re-use the reference application's set
+;; rather than a bespoke one, so the artifact these tests pin is the same one the
+;; end-to-end example runs.
 
-(defn- to [s] (fn [_ctx _ev] (-> (plan/plan) (plan/state s))))
-
-(defn- to-emit
-  [s & events]
-  (fn [_ctx _ev] (reduce plan/emit (-> (plan/plan) (plan/state s)) events)))
-
-(def handlers
-  {'file/start-parse (to "PARSING")
-   'file/parsed (to "PARSED")
-   'file/parse-failed (to "FAILED")
-   'file/batches-created (to "BATCHES_CREATED")
-   'file/complete (to "COMPLETED")
-   'file/fail (to "FAILED")
-
-   'batch/start-validation (to "VALIDATING")
-   'batch/validated (to "VALIDATED")
-   'batch/rejected (to-emit "REJECTED" "BatchCompleted")
-   'batch/start-enrichment (to "ENRICHMENT_PENDING")
-   'batch/enriched (to "ENRICHED")
-   'batch/store-enrichment
-   (fn [ctx _ev]
-     (-> (plan/plan)
-         (plan/state "ENRICHMENT_STORING")
-         (plan/store "enrichment.store" {:batch-id (get-in ctx [:node :node-id])})
-         (plan/await* "EnrichmentStored")))
-   'batch/enrichment-stored (to "ENRICHMENT_STORED")
-   'batch/submit
-   (fn [ctx _ev]
-     (-> (plan/plan)
-         (plan/state "SUBMISSION_PENDING")
-         (plan/call "mainframe.submitBatch" {:batch-id (get-in ctx [:node :node-id])})
-         (plan/await* "MainframeBatchAcknowledged")
-         (plan/timeout-after fbt/submit-timeout-ms "MainframeBatchTimedOut")))
-   'batch/acknowledged
-   (fn [_ctx ev]
-     (-> (plan/plan)
-         (plan/state "SUBMITTED")
-         (plan/patch (list 'assoc-in [:mainframe-request-id]
-                           (get-in ev [:payload :request-id])))))
-   'batch/completed (to-emit "COMPLETED" "BatchCompleted")
-   'batch/partially-completed (to-emit "PARTIALLY_COMPLETED" "BatchCompleted")
-   'batch/failed (to-emit "FAILED" "BatchCompleted")
-   'batch/submit-timed-out (to-emit "FAILED" "BatchCompleted")
-
-   'transaction/start-validation (to "VALIDATING")
-   'transaction/validated (to "VALIDATED")
-   'transaction/rejected (to-emit "REJECTED" "TransactionCompleted")
-   'transaction/start-enrichment (to "ENRICHING")
-   'transaction/enriched (to-emit "ENRICHED" "TransactionEnriched")
-   'transaction/failed (to-emit "FAILED" "TransactionCompleted")
-   'transaction/post (to "POSTING")
-   'transaction/posted (to-emit "POSTED" "TransactionCompleted")
-
-   'operation/started (to "WAITING_FOR_ATTEMPT")
-   'operation/attempt-dispatched (to "WAITING_FOR_EFFECT")
-   'operation/completed (to-emit "COMPLETED" "OperationCompleted")
-   'operation/failed (to-emit "FAILED" "OperationFailed")
-   'operation/cancelled (to-emit "CANCELLED" "OperationFailed")
-
-   'attempt/start-dispatch (to "DISPATCHING")
-   'attempt/dispatched (to-emit "DISPATCHED" "AttemptDispatched")
-   'attempt/acknowledged (to "ACKNOWLEDGED")
-   'attempt/completed (to-emit "COMPLETED" "AttemptCompleted")
-   'attempt/failed (to-emit "FAILED" "AttemptFailed")
-   'attempt/timed-out (to-emit "TIMED_OUT" "AttemptFailed")})
+(def handlers app/handlers)
 
 (def runtime {:handlers handlers :event {:max-attempts 3}})
 
 ;; --- fixtures ----------------------------------------------------------------
 
-(defn- install-artifact! []
+(defn- install-artifact!
+  "Compile and store `fbt/definition`, returning its artifact id."
+  []
   (db/in-tx [tx *ds*]
     (let [a (compiler/compile-definition fbt/definition)]
       (artifact/insert! tx a)
       (:artifact-id a))))
 
+(defn- install-definition!
+  "Compile and store an arbitrary definition, returning its artifact id."
+  [d]
+  (db/in-tx [tx *ds*]
+    (let [a (compiler/compile-definition d)]
+      (artifact/insert! tx a)
+      (:artifact-id a))))
+
 (defn- new-tree!
-  "A file with one batch and `n` transactions."
+  "A file with one batch and `n` transactions, all in their initial states."
   [n]
   (let [aid (install-artifact!)]
     (db/in-tx [tx *ds*]
@@ -115,6 +73,12 @@
         (kernel/add-child! tx {:tree-id "T" :parent-node-id "B1"
                                :node-id (str "TX" i) :node-type "Transaction"})))
     aid))
+
+(defn- add!
+  [parent-id node-id node-type]
+  (db/in-tx [tx *ds*]
+    (kernel/add-child! tx {:tree-id "T" :parent-node-id parent-id
+                           :node-id node-id :node-type node-type})))
 
 (defn- send!
   ([node-id event-type] (send! node-id event-type {}))
@@ -131,24 +95,33 @@
 (defn- data-of [node-id]
   (:local-data (db/in-tx [tx *ds*] (node/fetch tx "T" node-id))))
 
-(defn- advance-batch-to-enrichment! []
-  (send! "B1" "BatchValidationRequested")
-  (send! "B1" "BatchValidated")
-  (send! "B1" "BatchEnrichmentRequested"))
+(defn- set-state!
+  "Force a node's local-state directly, leaving its runtime-owned data intact.
+  Test scaffolding: it establishes a hierarchical precondition (a parent in a
+  particular state) without driving the parent's own multi-step orchestration,
+  which under this profile would fan out and create its own children."
+  [node-id state]
+  (db/in-tx [tx *ds*]
+    (let [n (node/fetch tx "T" node-id)]
+      (node/update-state! tx (assoc n :local-state state)))))
 
-(defn- enrich! [tx-id]
-  (send! tx-id "TransactionValidationRequested")
-  (send! tx-id "TransactionValidated")
-  (send! tx-id "TransactionEnrichmentRequested")
-  (send! tx-id "TransactionEnrichmentCompleted"))
+(defn- ready!
+  "Drive a freshly created Transaction from TX_NEW up to TX_FCM_COMPLETE: validate
+  it (a positive amount cascades straight through), then clear its FCM screen
+  manually (no dispatcher is running to complete the `fcm.screen` effect).
+  Reaching TX_FCM_COMPLETE emits `TransactionReady`, which bubbles to the batch.
+  Returns the drain outcomes of that final, bubbling step."
+  [tx-id]
+  (send! tx-id "TransactionStartCommanded" {:amount 100 :payment-type "SML"})
+  (send! tx-id "TransactionFcmCleared"))
 
 ;; --- tree construction --------------------------------------------------------
 
 (deftest tree-starts-in-artifact-declared-initial-states
   (new-tree! 2)
-  (is (= "RECEIVED" (state-of "F1")))
-  (is (= "CREATED" (state-of "B1")))
-  (is (= "CREATED" (state-of "TX0"))))
+  (is (= "FILE_NEW" (state-of "F1")))
+  (is (= "BATCH_NEW" (state-of "B1")))
+  (is (= "TX_NEW" (state-of "TX0"))))
 
 (deftest adding-a-child-updates-the-parent-child-count-and-logs-it
   (new-tree! 2)
@@ -175,145 +148,157 @@
 
 (deftest an-event-drives-a-transition-and-writes-a-checkpoint
   (new-tree! 1)
-  (let [[outcome] (send! "F1" "FileParseRequested")]
+  (let [[outcome] (send! "F1" "FileReceived" {:name "f" :batches []})]
     (is (= :transitioned (:outcome outcome)))
-    (is (= "PARSING" (state-of "F1"))))
-  (let [[entry] (filter #(= "file/start-parse" (:handler-name %))
+    (is (= "WRITING_RECEIVE_FILE" (state-of "F1"))))
+  (let [[entry] (filter #(= "file/received" (:handler-name %))
                         (db/in-tx [tx *ds*] (tlog/history tx "T" "F1")))]
-    (is (= "RECEIVED" (:from-state entry)))
-    (is (= "PARSING" (:to-state entry)))
+    (is (= "FILE_NEW" (:from-state entry)))
+    (is (= "WRITING_RECEIVE_FILE" (:to-state entry)))
     (is (some? (:triggering-event-id entry)))))
 
 (deftest an-event-with-no-matching-transition-is-rejected-with-a-reason
   (new-tree! 1)
-  (let [[outcome] (send! "F1" "FileParsed")]
+  (let [[outcome] (send! "F1" "ReceiveFileWritten")]
     (is (= :rejected (:outcome outcome)))
-    (is (re-find #"File has no transition from RECEIVED on FileParsed" (:reason outcome))))
-  (is (= "RECEIVED" (state-of "F1")) "a rejected event leaves state untouched")
+    (is (re-find #"File has no transition from FILE_NEW on ReceiveFileWritten" (:reason outcome))))
+  (is (= "FILE_NEW" (state-of "F1")) "a rejected event leaves state untouched")
   (is (= event/status-rejected
          (:status (db/in-tx [tx *ds*] (first (db/execute! tx ["SELECT * FROM event_log"])))))))
 
 (deftest a-patch-mutates-runtime-owned-node-data
   (new-tree! 0)
-  (advance-batch-to-enrichment!)
-  ;; ENRICHMENT_PENDING with zero children: the counter constraint is vacuously true
-  (send! "B1" "TransactionEnriched" {:source-node-type "Transaction"
-                                     :source-from-state "ENRICHING"
-                                     :source-to-state "ENRICHED"
-                                     :source-node-id "none"})
-  (send! "B1" "BatchEnrichmentStoreRequested")
-  (send! "B1" "EnrichmentStored")
-  (send! "B1" "BatchReadyForSubmission")
-  (send! "B1" "MainframeBatchAcknowledged" {:request-id "REQ-42"})
-  (is (= "SUBMITTED" (state-of "B1")))
-  (is (= "REQ-42" (:mainframe-request-id (data-of "B1")))))
+  ;; A handler reads a value off the event payload and writes it into the node's
+  ;; runtime-owned data. Here the file's batch manifest travels on FileReceived
+  ;; and is patched into the File node.
+  (let [batches [{:batch-id "B1" :transactions [{:tx-id "B1-T1" :amount 100 :payment-type "IP"}]}]]
+    (send! "F1" "FileReceived" {:name "reference-file" :batches batches})
+    (is (= "WRITING_RECEIVE_FILE" (state-of "F1")))
+    (is (= batches (:batches (data-of "F1"))))))
 
 ;; --- hierarchical validation ---------------------------------------------------
 
-(deftest a-transaction-cannot-post-while-its-batch-is-not-yet-at-submission
-  ;; Design 14's headline example. The transaction is locally ready; the
-  ;; hierarchy forbids it.
-  (new-tree! 1)
-  (advance-batch-to-enrichment!)
-  (enrich! "TX0")
-  (is (= "ENRICHED" (state-of "TX0")))
-  (is (= "ENRICHED" (state-of "B1")) "batch advanced once all transactions enriched")
+(deftest a-transaction-cannot-pay-while-its-batch-is-not-yet-paying
+  ;; Design 14's headline example, in the payment vocabulary: the transaction is
+  ;; locally ready (screened, TX_FCM_COMPLETE), but a transaction may pay only
+  ;; while its batch is actively paying (BATCH_PAYING). Its sibling not yet being
+  ;; screened, the batch is still preparing, so the hierarchy forbids the pay.
+  (new-tree! 2)
+  (set-state! "B1" "BATCH_PREPARING")
+  (ready! "TX0")
+  (is (= "TX_FCM_COMPLETE" (state-of "TX0")))
+  (is (= "BATCH_PREPARING" (state-of "B1")) "one of two transactions screened: the batch waits")
 
-  (let [[outcome] (send! "TX0" "TransactionReadyForPosting")]
+  (let [[outcome] (send! "TX0" "TransactionPayCommanded")]
     (is (= :rejected (:outcome outcome)))
-    (is (re-find #"parent is ENRICHED, must be one of" (:reason outcome)))
-    (is (= "ENRICHED" (state-of "TX0")) "the transaction did not move"))
+    (is (re-find #"parent is BATCH_PREPARING, must be one of BATCH_PAYING" (:reason outcome)))
+    (is (= "TX_FCM_COMPLETE" (state-of "TX0")) "the transaction did not move"))
 
-  (testing "once the batch reaches submission, the same event succeeds"
-    (send! "B1" "BatchEnrichmentStoreRequested")
-    (send! "B1" "EnrichmentStored")
-    (let [[outcome] (send! "TX0" "TransactionReadyForPosting")]
+  (testing "once the batch is paying, the same event succeeds"
+    (set-state! "B1" "BATCH_PAYING")
+    (let [[outcome] (send! "TX0" "TransactionPayCommanded")]
       (is (= :transitioned (:outcome outcome)))
-      (is (= "POSTING" (state-of "TX0"))))))
+      (is (= "TX_PAYING" (state-of "TX0"))))))
 
 (deftest a-rejected-transition-reports-every-blocking-rule
-  (new-tree! 1)
-  (advance-batch-to-enrichment!)
-  (enrich! "TX0")
-  (send! "B1" "BatchEnrichmentStoreRequested")
-  (send! "B1" "EnrichmentStored")
-  (send! "B1" "BatchReadyForSubmission")
-  (send! "B1" "MainframeBatchAcknowledged" {:request-id "R"})
-  ;; TX0 is still ENRICHED, and the submit effect is outstanding: two rules fail.
-  (let [[outcome] (send! "B1" "MainframeBatchCompleted")]
-    (is (= :rejected (:outcome outcome)))
-    (is (= 2 (count (:blocked-by outcome)))
-        "an operator asking why a node is stuck sees all blocking rules, not just the first")
-    (is (re-find #"0 of 1 children" (:reason outcome)))
-    (is (re-find #"outstanding effect" (:reason outcome)))))
+  ;; The profile as shipped declares at most one constraint per transition. To
+  ;; exercise the kernel property that an operator sees *every* failing rule --
+  ;; not just the first -- we pin a variant artifact whose pay transition also
+  ;; requires the File to have completed. With the batch not yet paying AND the
+  ;; file still processing, both rules fail at once.
+  (let [def+ (update fbt/definition :transitions
+                     (fn [ts]
+                       (mapv (fn [t]
+                               (if (and (= "Transaction" (:node-type t))
+                                        (= "TransactionPayCommanded" (:on t)))
+                                 (update t :requires conj
+                                         {:constraint :ancestor-state :node-type "File"
+                                          :allowed ["FILE_COMPLETED"]})
+                                 t))
+                             ts)))
+        aid (install-definition! def+)]
+    (db/in-tx [tx *ds*]
+      (kernel/create-tree! tx {:tree-id "T" :artifact-id aid :root-node-id "F1" :root-node-type "File"})
+      (kernel/add-child! tx {:tree-id "T" :parent-node-id "F1" :node-id "B1" :node-type "Batch"})
+      (kernel/add-child! tx {:tree-id "T" :parent-node-id "B1" :node-id "TX0" :node-type "Transaction"}))
+    (ready! "TX0")
+    (is (= "TX_FCM_COMPLETE" (state-of "TX0")))
+    ;; TX0 is ready, but its batch is not paying and the file is not complete.
+    (let [[outcome] (send! "TX0" "TransactionPayCommanded")]
+      (is (= :rejected (:outcome outcome)))
+      (is (= 2 (count (:blocked-by outcome)))
+          "an operator asking why a node is stuck sees all blocking rules, not just the first")
+      (is (re-find #"parent is BATCH_NEW, must be one of BATCH_PAYING" (:reason outcome)))
+      (is (re-find #"File ancestor is FILE_NEW, must be one of FILE_COMPLETED" (:reason outcome))))))
 
-(deftest an-attempt-cannot-dispatch-under-a-cancelled-operation
-  ;; Design 14: "An attempt cannot be retried if its parent operation is CANCELLED."
+(deftest an-attempt-cannot-run-under-a-failed-payment
+  ;; Design 14: "an attempt cannot be retried if its parent is finished." Here an
+  ;; attempt may send on the IP rail only while its payment is attempting that
+  ;; rail (PAYMENT_ATTEMPTING_IP). A payment that has permanently failed forbids
+  ;; it -- the constraint that stops a late callback moving a node under a dead
+  ;; parent (design 16).
   (install-artifact!)
   (db/in-tx [tx *ds*]
     (let [aid (:artifact-id (compiler/compile-definition fbt/definition))]
       (kernel/create-tree! tx {:tree-id "T" :artifact-id aid :root-node-id "F1" :root-node-type "File"})
       (kernel/add-child! tx {:tree-id "T" :parent-node-id "F1" :node-id "B1" :node-type "Batch"})
       (kernel/add-child! tx {:tree-id "T" :parent-node-id "B1" :node-id "TX0" :node-type "Transaction"})
-      (kernel/add-child! tx {:tree-id "T" :parent-node-id "TX0" :node-id "OP1" :node-type "Operation"})
-      (kernel/add-child! tx {:tree-id "T" :parent-node-id "OP1" :node-id "A1" :node-type "Attempt"})))
-  (send! "OP1" "OperationStarted")
-  (send! "OP1" "OperationCancelled")
-  (is (= "CANCELLED" (state-of "OP1")))
-  (let [[outcome] (send! "A1" "AttemptDispatchRequested")]
+      (kernel/add-child! tx {:tree-id "T" :parent-node-id "TX0" :node-id "P0" :node-type "Payment"})
+      (kernel/add-child! tx {:tree-id "T" :parent-node-id "P0" :node-id "A0" :node-type "Attempt"})))
+  (set-state! "P0" "PAYMENT_PERMANENT_FAILURE")
+  (is (= "PAYMENT_PERMANENT_FAILURE" (state-of "P0")))
+  (let [[outcome] (send! "A0" "IpAttemptCommanded")]
     (is (= :rejected (:outcome outcome)))
-    (is (re-find #"parent is CANCELLED, which is forbidden" (:reason outcome)))
-    (is (= "CREATED" (state-of "A1")))))
+    (is (re-find #"parent is PAYMENT_PERMANENT_FAILURE, must be one of PAYMENT_ATTEMPTING_IP" (:reason outcome)))
+    (is (= "ATTEMPT_NEW" (state-of "A0")))))
 
 ;; --- aggregation and bubbling --------------------------------------------------
 
 (deftest child-completion-bubbles-and-updates-parent-counters
   (new-tree! 3)
-  (advance-batch-to-enrichment!)
+  (set-state! "B1" "BATCH_PREPARING")
 
-  (enrich! "TX0")
-  (is (= 1 (get-in (data-of "B1") [:counters :tx-enriched])))
-  (is (= "ENRICHMENT_PENDING" (state-of "B1"))
-      "the batch waits: one of three transactions is enriched")
+  (ready! "TX0")
+  (is (= 1 (get-in (data-of "B1") [:counters :tx-ready])))
+  (is (= "BATCH_PREPARING" (state-of "B1"))
+      "the batch waits: one of three transactions is screened")
 
-  (enrich! "TX1")
-  (is (= 2 (get-in (data-of "B1") [:counters :tx-enriched])))
-  (is (= "ENRICHMENT_PENDING" (state-of "B1")))
+  (ready! "TX1")
+  (is (= 2 (get-in (data-of "B1") [:counters :tx-ready])))
+  (is (= "BATCH_PREPARING" (state-of "B1")))
 
-  (enrich! "TX2")
-  (is (= 3 (get-in (data-of "B1") [:counters :tx-enriched])))
-  (is (= "ENRICHED" (state-of "B1"))
-      "the third enrichment satisfies the aggregate and the batch advances"))
+  (ready! "TX2")
+  (is (= 3 (get-in (data-of "B1") [:counters :tx-ready])))
+  (is (= "BATCH_PAYING" (state-of "B1"))
+      "the third screening satisfies the aggregate and the batch advances to paying"))
 
 (deftest counters-track-current-membership-not-cumulative-visits
   ;; Regression guard: a child that enters a counted state and later leaves it
   ;; must decrement. An increment-only counter would let a batch "reconcile"
   ;; with more accounted children than it has.
   (new-tree! 1)
-  (advance-batch-to-enrichment!)
-  (enrich! "TX0")
-  (is (= 1 (get-in (data-of "B1") [:counters :tx-enriched])))
+  (set-state! "B1" "BATCH_PAYING")
+  (ready! "TX0")
+  (is (= 1 (get-in (data-of "B1") [:counters :tx-ready])))
 
-  (send! "B1" "BatchEnrichmentStoreRequested")
-  (send! "B1" "EnrichmentStored")
-  (send! "TX0" "TransactionReadyForPosting")
-  (send! "TX0" "TransactionFailed")
+  (send! "TX0" "TransactionPayCommanded")   ; leaves TX_FCM_COMPLETE for TX_PAYING
+  (send! "TX0" "PaymentFailedSettled")       ; and then fails
 
   (let [counters (:counters (data-of "B1"))]
     (is (= 1 (:tx-failed counters)))
     (is (= 1 (:child-count (data-of "B1"))))
-    (is (= 1 (+ (:tx-enriched counters 0) (:tx-posted counters 0) (:tx-failed counters 0)))
+    (is (= 1 (+ (:tx-ready counters 0) (:tx-paid counters 0) (:tx-failed counters 0)))
         "exactly one child is accounted for, not two")))
 
 (deftest an-aggregating-event-that-does-not-satisfy-its-constraint-is-not-an-error
   (new-tree! 2)
-  (advance-batch-to-enrichment!)
-  (let [outcomes (enrich! "TX0")
+  (set-state! "B1" "BATCH_PREPARING")
+  (let [outcomes (ready! "TX0")
         bubble (last outcomes)]
     (is (= :ignored (:outcome bubble))
-        "a batch that is not yet fully enriched waits; that is progress, not a rejection")
+        "a batch that is not yet fully screened waits; that is progress, not a rejection")
     (is (seq (:blocked-by bubble)) "and it still explains what it is waiting for")
-    (is (= 1 (get-in (data-of "B1") [:counters :tx-enriched]))
+    (is (= 1 (get-in (data-of "B1") [:counters :tx-ready]))
         "the counter advanced even though the parent transition did not")))
 
 (deftest a-file-completes-only-when-every-batch-is-terminal
@@ -323,82 +308,91 @@
       (kernel/create-tree! tx {:tree-id "T" :artifact-id aid :root-node-id "F1" :root-node-type "File"})
       (kernel/add-child! tx {:tree-id "T" :parent-node-id "F1" :node-id "B1" :node-type "Batch"})
       (kernel/add-child! tx {:tree-id "T" :parent-node-id "F1" :node-id "B2" :node-type "Batch"})))
-  (send! "F1" "FileParseRequested")
-  (send! "F1" "FileParsed")
-  (send! "F1" "BatchesCreated")
+  (set-state! "F1" "PROCESSING_BATCHES")
 
-  (send! "B1" "BatchValidationRequested")
-  (send! "B1" "BatchRejected")
-  (is (= "REJECTED" (state-of "B1")))
-  (is (= "BATCHES_CREATED" (state-of "F1")) "one batch terminal, one still open")
-  (is (= 1 (get-in (data-of "F1") [:counters :batches-failed])))
+  ;; A batch whose provisioning is declined settles straight to BATCH_COMPLETED
+  ;; and bubbles BatchSettled up to the file.
+  (send! "B1" "BatchStartCommanded" {:transactions []})
+  (send! "B1" "BatchProvisionDeclined")
+  (is (= "BATCH_COMPLETED" (state-of "B1")))
+  (is (= "PROCESSING_BATCHES" (state-of "F1")) "one batch terminal, one still open")
+  (is (= 1 (get-in (data-of "F1") [:counters :batches-completed])))
 
-  (send! "B2" "BatchValidationRequested")
-  (send! "B2" "BatchRejected")
-  (is (= "COMPLETED" (state-of "F1")) "both batches terminal, so the file completes"))
+  (send! "B2" "BatchStartCommanded" {:transactions []})
+  (send! "B2" "BatchProvisionDeclined")
+  (is (= "WRITING_RESULT_FILE" (state-of "F1"))
+      "both batches terminal, so the file leaves PROCESSING_BATCHES")
+  (send! "F1" "ResultFileWritten")
+  (is (= "FILE_COMPLETED" (state-of "F1")) "and then finalizes"))
 
 ;; --- effects are intents -------------------------------------------------------
 
 (deftest a-transition-creates-effect-intents-not-io
   (new-tree! 0)
-  (advance-batch-to-enrichment!)
-  (send! "B1" "TransactionEnriched" {:source-node-type "Transaction"
-                                     :source-from-state "ENRICHING"
-                                     :source-to-state "ENRICHED"
-                                     :source-node-id "none"})
-  (let [[outcome] (send! "B1" "BatchEnrichmentStoreRequested")]
+  (let [[outcome] (send! "F1" "FileReceived" {:name "f" :batches []})]
     (is (= :transitioned (:outcome outcome)))
     (is (= 1 (count (:created-store-effects outcome)))))
 
-  (let [effects (db/in-tx [tx *ds*] (effect/by-owner tx "T" "B1"))
+  (let [effects (db/in-tx [tx *ds*] (effect/by-owner tx "T" "F1"))
         e (first effects)]
     (is (= 1 (count effects)))
     (is (= "CREATED" (:status e)) "the effect is an intent; no dispatcher has run")
     (is (= "store" (:effect-kind e)))
     (is (= "retry-safe" (:uncertainty-policy e)))
-    (is (= "enrichment.store:v1:T:B1" (:idempotency-key e))))
+    (is (= "file.writeReceive:v1:T:F1" (:idempotency-key e))))
 
   (testing "an outbox row accompanies the effect, inside the same transaction"
     (is (= 1 (:n (db/in-tx [tx *ds*]
                    (db/execute-one! tx ["SELECT COUNT(*) AS n FROM outbox WHERE status='PENDING'"]))))))
 
-  (testing "the external submit effect carries the query uncertainty policy (D8)"
-    (send! "B1" "EnrichmentStored")
-    (send! "B1" "BatchReadyForSubmission")
-    (let [e (first (filter #(= "mainframe.submitBatch" (:effect-name %))
-                           (db/in-tx [tx *ds*] (effect/by-owner tx "T" "B1"))))]
+  (testing "the external rail effect carries the query uncertainty policy (D8)"
+    ;; Build a payment/attempt and command an IP send; the rail effect is :query.
+    (add! "F1" "PB" "Batch")
+    (add! "PB" "PT" "Transaction")
+    (add! "PT" "PP" "Payment")
+    (add! "PP" "PA" "Attempt")
+    (set-state! "PP" "PAYMENT_ATTEMPTING_IP")
+    (send! "PA" "IpAttemptCommanded" {:amount 100})
+    (let [e (first (filter #(= "rail.ip.send" (:effect-name %))
+                           (db/in-tx [tx *ds*] (effect/by-owner tx "T" "PA"))))]
       (is (= "query" (:uncertainty-policy e)))
       (is (= "external" (:effect-kind e))))))
 
 (deftest a-timeout-is-scheduled-and-disarmed-on-leaving-the-state
+  ;; No transition in the shipped profile arms a timeout, so we pin a handler that
+  ;; wraps the file's receive step in one. Entering the awaiting state schedules
+  ;; the timeout; leaving it disarms whatever that state armed.
   (new-tree! 0)
-  (advance-batch-to-enrichment!)
-  (send! "B1" "TransactionEnriched" {:source-node-type "Transaction" :source-from-state "ENRICHING"
-                                     :source-to-state "ENRICHED" :source-node-id "none"})
-  (send! "B1" "BatchEnrichmentStoreRequested")
-  (send! "B1" "EnrichmentStored")
-  (send! "B1" "BatchReadyForSubmission")
-  (is (= 1 (:n (db/in-tx [tx *ds*]
-                 (db/execute-one! tx ["SELECT COUNT(*) AS n FROM timeout_schedule WHERE status='PENDING'"])))))
+  (let [pending-timeouts (fn [] (:n (db/in-tx [tx *ds*]
+                                      (db/execute-one!
+                                       tx ["SELECT COUNT(*) AS n FROM timeout_schedule WHERE status='PENDING'"]))))
+        timed (assoc runtime :handlers
+                     (assoc handlers 'file/received
+                            (fn [ctx ev]
+                              (-> (app/file-received ctx ev)
+                                  (plan/timeout-after 900000 "ReceiveFileWriteFailed")))))]
+    (db/in-tx [tx *ds*]
+      (kernel/submit-event! tx {:event-id "fr" :tree-id "T" :target-node-id "F1"
+                                :event-type "FileReceived" :payload {:name "f" :batches []}}))
+    (kernel/drain! *ds* timed)
+    (is (= "WRITING_RECEIVE_FILE" (state-of "F1")))
+    (is (= 1 (pending-timeouts)))
 
-  (send! "B1" "MainframeBatchAcknowledged" {:request-id "R"})
-  (is (= 0 (:n (db/in-tx [tx *ds*]
-                 (db/execute-one! tx ["SELECT COUNT(*) AS n FROM timeout_schedule WHERE status='PENDING'"]))))
-      "leaving SUBMISSION_PENDING disarms the timeout that state armed"))
+    (send! "F1" "ReceiveFileWritten")
+    (is (not= "WRITING_RECEIVE_FILE" (state-of "F1")))
+    (is (= 0 (pending-timeouts))
+        "leaving WRITING_RECEIVE_FILE disarms the timeout that state armed")))
 
 ;; --- determinism ---------------------------------------------------------------
 
 (deftest identifiers-are-derived-from-the-triggering-event
   (new-tree! 0)
-  (advance-batch-to-enrichment!)
-  (send! "B1" "TransactionEnriched" {:source-node-type "Transaction" :source-from-state "ENRICHING"
-                                     :source-to-state "ENRICHED" :source-node-id "none"})
   (db/in-tx [tx *ds*]
-    (kernel/submit-event! tx {:event-id "fixed-event-id" :tree-id "T" :target-node-id "B1"
-                              :event-type "BatchEnrichmentStoreRequested"}))
+    (kernel/submit-event! tx {:event-id "fixed-event-id" :tree-id "T" :target-node-id "F1"
+                              :event-type "FileReceived" :payload {:name "f" :batches []}}))
   (kernel/drain! *ds* runtime)
-  (let [e (first (db/in-tx [tx *ds*] (effect/by-owner tx "T" "B1")))]
-    (is (= (subs (voucha.codec/sha256 "fixed-event-id:1") 0 32)
+  (let [e (first (db/in-tx [tx *ds*] (effect/by-owner tx "T" "F1")))]
+    (is (= (subs (codec/sha256 "fixed-event-id:1") 0 32)
            (:effect-instance-id e))
         "effect ids are a pure function of the event, so replay mints the same ids")))
 
@@ -409,43 +403,42 @@
   ;; dead-letter table, no cascading failure into the tree.
   (new-tree! 0)
   (let [exploding (assoc runtime :handlers
-                         (assoc handlers 'file/start-parse
+                         (assoc handlers 'file/received
                                 (fn [_ _] (throw (RuntimeException. "handler exploded")))))]
     (db/in-tx [tx *ds*]
       (kernel/submit-event! tx {:event-id "poison" :tree-id "T" :target-node-id "F1"
-                                :event-type "FileParseRequested"}))
+                                :event-type "FileReceived" :payload {:batches []}}))
     (dotimes [_ 3] (kernel/drain! *ds* exploding))
 
     (let [ev (db/in-tx [tx *ds*] (event/fetch tx "poison"))]
       (is (= event/status-parked (:status ev)))
       (is (= 3 (:attempt-count ev)))
       (is (re-find #"handler exploded" (:last-error ev))))
-    (is (= "RECEIVED" (state-of "F1")) "the node never moved")
+    (is (= "FILE_NEW" (state-of "F1")) "the node never moved")
     (is (= 1 (count (db/in-tx [tx *ds*] (event/parked tx "T"))))))
 
   (testing "an operator resolves it with an explicit event carrying identity and reason"
     (db/in-tx [tx *ds*]
       (kernel/submit-event! tx {:event-id "manual" :tree-id "T" :target-node-id "F1"
-                                :event-type "FileParseRequested"
+                                :event-type "FileReceived" :payload {:batches []}
                                 :operator-id "ops@example.com"
-                                :operator-reason "restarted parser after fix"}))
+                                :operator-reason "restarted intake after fix"}))
     (kernel/drain! *ds* runtime)
-    (is (= "PARSING" (state-of "F1")))
+    (is (= "WRITING_RECEIVE_FILE" (state-of "F1")))
     (let [ev (db/in-tx [tx *ds*] (event/fetch tx "manual"))]
       (is (= "ops@example.com" (:operator-id ev)))
-      (is (= "restarted parser after fix" (:operator-reason ev))))))
+      (is (= "restarted intake after fix" (:operator-reason ev))))))
 
 ;; --- artifact pinning ------------------------------------------------------------
 
 (deftest execution-is-pinned-to-the-trees-artifact
   (let [aid (new-tree! 0)
         ;; A newer artifact exists, but this tree does not use it.
-        newer (db/in-tx [tx *ds*]
-                (artifact/insert! tx (compiler/compile-definition
-                                      (assoc-in fbt/definition [:profile :version] "v2"))))]
+        newer (install-definition! (assoc-in fbt/definition [:profile :version] "v3"))]
     (is (not= aid newer))
-    (send! "F1" "FileParseRequested")
-    (let [entry (first (db/in-tx [tx *ds*] (tlog/history tx "T" "F1")))]
+    (send! "F1" "FileReceived" {:name "f" :batches []})
+    (let [entry (first (filter #(= "file/received" (:handler-name %))
+                               (db/in-tx [tx *ds*] (tlog/history tx "T" "F1"))))]
       (is (= aid (:artifact-id entry))
           "the checkpoint records the pinned artifact, not the newest one"))))
 
@@ -461,67 +454,69 @@
           "draining an empty queue transitions nothing")))
 
   (testing "no runtime-owned state change without a node_transition_log entry"
-    (send! "F1" "FileParseRequested")
+    (send! "F1" "FileReceived" {:name "f" :batches []})
     (let [h (db/in-tx [tx *ds*] (tlog/history tx "T" "F1"))]
-      (is (= "PARSING" (:to-state (last h))))))
+      (is (= "WRITING_RECEIVE_FILE" (:to-state (last h))))))
 
   (testing "no node transition without local state validation"
-    (is (= :rejected (:outcome (first (send! "F1" "FileParseRequested"))))
-        "the same event a second time finds no transition from PARSING"))
+    (is (= :rejected (:outcome (first (send! "F1" "FileReceived" {:batches []}))))
+        "the same event a second time finds no transition from WRITING_RECEIVE_FILE"))
 
   (testing "no node transition without hierarchical context validation"
-    (advance-batch-to-enrichment!)
-    (enrich! "TX0")
-    (is (= :rejected (:outcome (first (send! "TX0" "TransactionReadyForPosting"))))))
+    (ready! "TX0")
+    (is (= :rejected (:outcome (first (send! "TX0" "TransactionPayCommanded"))))
+        "TX0 is screened, but its batch is not paying"))
 
   (testing "no effect without an owner node and an idempotency key"
-    (send! "B1" "BatchEnrichmentStoreRequested")
-    (let [e (first (db/in-tx [tx *ds*] (effect/by-owner tx "T" "B1")))]
-      (is (= "B1" (:owner-node-id e)))
+    (let [e (first (db/in-tx [tx *ds*] (effect/by-owner tx "T" "F1")))]
+      (is (= "F1" (:owner-node-id e)))
       (is (seq (:idempotency-key e)))
       (is (seq (:correlation-key e)))))
 
   (testing "no external I/O inside the kernel transaction: effects stay CREATED"
     (is (every? #(= "CREATED" (:status %))
-                (db/in-tx [tx *ds*] (effect/by-owner tx "T" "B1")))))
+                (db/in-tx [tx *ds*] (effect/by-owner tx "T" "F1")))))
 
   (testing "no effect emitted where the artifact does not permit it"
+    ;; A File may emit only its two store effects. A handler that calls a Batch
+    ;; effect is aborted, and nothing it planned lands.
     (let [bad (assoc runtime :handlers
-                     (assoc handlers 'file/parsed
-                            (fn [_ _] (-> (plan/plan) (plan/state "PARSED")
-                                          (plan/call "mainframe.submitBatch" {})))))]
+                     (assoc handlers 'file/start-batches
+                            (fn [_ _] (-> (plan/plan) (plan/state "PROCESSING_BATCHES")
+                                          (plan/call "provision.reserve" {})))))]
       (db/in-tx [tx *ds*]
         (kernel/submit-event! tx {:event-id "illegal-effect" :tree-id "T" :target-node-id "F1"
-                                  :event-type "FileParsed"}))
+                                  :event-type "ReceiveFileWritten"}))
       (kernel/drain! *ds* bad)
-      (is (= "PARSING" (state-of "F1")) "the transition was aborted")
-      (is (empty? (db/in-tx [tx *ds*] (effect/by-owner tx "T" "F1"))))))
+      (is (= "WRITING_RECEIVE_FILE" (state-of "F1")) "the transition was aborted")
+      (is (empty? (filter #(= "provision.reserve" (:effect-name %))
+                          (db/in-tx [tx *ds*] (effect/by-owner tx "T" "F1")))))))
 
   (testing "no transition to a state the artifact does not define"
     (let [bad (assoc runtime :handlers
-                     (assoc handlers 'file/parsed (fn [_ _] (-> (plan/plan) (plan/state "IMAGINARY")))))]
+                     (assoc handlers 'file/start-batches (fn [_ _] (-> (plan/plan) (plan/state "IMAGINARY")))))]
       (db/in-tx [tx *ds*]
         (kernel/submit-event! tx {:event-id "illegal-state" :tree-id "T" :target-node-id "F1"
-                                  :event-type "FileParsed"}))
+                                  :event-type "ReceiveFileWritten"}))
       (kernel/drain! *ds* bad)
-      (is (= "PARSING" (state-of "F1"))))))
+      (is (= "WRITING_RECEIVE_FILE" (state-of "F1"))))))
 
 (deftest a-failed-transition-rolls-back-entirely
   ;; Atomicity: the effect intent, the emitted event, the checkpoint and the node
   ;; state either all land or none do.
   (new-tree! 0)
   (let [bad (assoc runtime :handlers
-                   (assoc handlers 'file/start-parse
+                   (assoc handlers 'file/received
                           (fn [_ _] (-> (plan/plan)
-                                        (plan/state "PARSING")
-                                        (plan/emit "FileParsed")
-                                        (plan/call "mainframe.submitBatch" {})))))]
+                                        (plan/state "WRITING_RECEIVE_FILE")
+                                        (plan/emit "ReceiveFileWritten")
+                                        (plan/call "provision.reserve" {})))))]
     (db/in-tx [tx *ds*]
       (kernel/submit-event! tx {:event-id "atomic" :tree-id "T" :target-node-id "F1"
-                                :event-type "FileParseRequested"}))
+                                :event-type "FileReceived" :payload {:batches []}}))
     (kernel/drain! *ds* bad))
-  (is (= "RECEIVED" (state-of "F1")))
-  (is (empty? (filter #(= "file/start-parse" (:handler-name %))
+  (is (= "FILE_NEW" (state-of "F1")))
+  (is (empty? (filter #(= "file/received" (:handler-name %))
                       (db/in-tx [tx *ds*] (tlog/history tx "T" "F1"))))
       "no checkpoint survived the rollback")
   (is (empty? (db/in-tx [tx *ds*] (effect/by-owner tx "T" "F1"))))

@@ -23,13 +23,13 @@
   (let [aid (tdb/seed-artifact! conn)]
     (tree/insert! conn {:tree-id "T" :artifact-id aid :root-node-id "F1"
                         :profile-name "file-batch-transaction" :profile-version "v1"})
-    (node/insert! conn {:tree-id "T" :node-id "F1" :node-type "File" :local-state "RECEIVED"})
+    (node/insert! conn {:tree-id "T" :node-id "F1" :node-type "File" :local-state "FILE_NEW"})
     (node/insert! conn {:tree-id "T" :node-id "B1" :parent-node-id "F1"
-                        :node-type "Batch" :local-state "CREATED"})
+                        :node-type "Batch" :local-state "BATCH_NEW"})
     (node/insert! conn {:tree-id "T" :node-id "T1" :parent-node-id "B1"
-                        :node-type "Transaction" :local-state "CREATED"})
+                        :node-type "Transaction" :local-state "TX_NEW"})
     (node/insert! conn {:tree-id "T" :node-id "T2" :parent-node-id "B1"
-                        :node-type "Transaction" :local-state "VALIDATED"})
+                        :node-type "Transaction" :local-state "TX_VALIDATED"})
     aid))
 
 (deftest artifact-storage-is-idempotent
@@ -70,18 +70,18 @@
       (is (= ["B1" "F1"] (mapv :node-id (node/ancestors tx "T" "T1")))))
 
     (testing "child state counts aggregate by local state"
-      (is (= {"CREATED" 1 "VALIDATED" 1} (node/child-state-counts tx "T" "B1"))))))
+      (is (= {"TX_NEW" 1 "TX_VALIDATED" 1} (node/child-state-counts tx "T" "B1"))))))
 
 (deftest optimistic-lock-accepts-the-first-writer
   (db/in-tx [tx *ds*]
     (seed-tree! tx)
     (let [n (node/fetch tx "T" "B1")
-          new-data (patch/apply-patch (:local-data n) '[(assoc-in [:validated] true)])
-          v (node/update-state! tx (assoc n :local-state "VALIDATED" :local-data new-data))]
+          new-data (patch/apply-patch (:local-data n) '[(assoc-in [:provisioned] true)])
+          v (node/update-state! tx (assoc n :local-state "BATCH_PROVISIONING" :local-data new-data))]
       (is (= 1 v))
       (let [n' (node/fetch tx "T" "B1")]
-        (is (= "VALIDATED" (:local-state n')))
-        (is (= {:validated true} (:local-data n')))
+        (is (= "BATCH_PROVISIONING" (:local-state n')))
+        (is (= {:provisioned true} (:local-data n')))
         (is (= 1 (:lock-version n')))))))
 
 (deftest optimistic-lock-rejects-a-stale-writer
@@ -94,14 +94,14 @@
     (let [reader-a (node/fetch tx "T" "B1")
           reader-b (node/fetch tx "T" "B1")]
       (is (= (:lock-version reader-a) (:lock-version reader-b)))
-      (node/update-state! tx (assoc reader-a :local-state "VALIDATING"))
-      (let [ex (try (node/update-state! tx (assoc reader-b :local-state "REJECTED"))
+      (node/update-state! tx (assoc reader-a :local-state "BATCH_PROVISIONING"))
+      (let [ex (try (node/update-state! tx (assoc reader-b :local-state "BATCH_PERMANENT_FAILURE"))
                     nil
                     (catch clojure.lang.ExceptionInfo e e))]
         (is (some? ex) "second writer must be rejected")
         (is (= :voucha.repo.node/stale-node (:type (ex-data ex))))))
     (testing "the first writer's value survives"
-      (is (= "VALIDATING" (:local-state (node/fetch tx "T" "B1")))))))
+      (is (= "BATCH_PROVISIONING" (:local-state (node/fetch tx "T" "B1")))))))
 
 (deftest concurrent-writers-serialise-through-lock-version
   ;; The same guarantee across real connections, not just within one transaction.
@@ -122,33 +122,33 @@
 (deftest transition-log-checkpoint-round-trip
   (db/in-tx [tx *ds*]
     (seed-tree! tx)
-    (let [p '[(assoc-in [:mainframe-request-id] "REQ-1") (inc-in [:completed] 1)]
-          read-set {:parent-state "ENRICHED" :outstanding-effects 0}]
+    (let [p '[(assoc-in [:release-request-id] "REQ-1") (inc-in [:completed] 1)]
+          read-set {:parent-state "PROCESSING_BATCHES" :outstanding-effects 0}]
       (tlog/append! tx {:transition-id "tr-1" :tree-id "T" :node-id "B1"
                         :artifact-id "artifact-1" :triggering-event-id "ev-1"
-                        :from-state "ENRICHED" :to-state "SUBMISSION_PENDING"
-                        :handler-name "submit" :context-read-set read-set
+                        :from-state "BATCH_PAYING" :to-state "BATCH_RELEASE_AND_CREDIT"
+                        :handler-name "release-and-credit" :context-read-set read-set
                         :state-patch p
-                        :emitted-events [{:type "BatchSubmitted"}]
-                        :created-effects [{:effect "mainframe.submitBatch:v1"}]})
+                        :emitted-events [{:type "BatchSettled"}]
+                        :created-effects [{:effect "provision.releaseAndCredit:v1"}]})
       (let [[e :as h] (tlog/history tx "T" "B1")]
         (is (= 1 (count h)))
-        (is (= "SUBMISSION_PENDING" (:to-state e)))
+        (is (= "BATCH_RELEASE_AND_CREDIT" (:to-state e)))
         (is (= p (:state-patch e)) "patch survives as EDN, not JSON")
         (is (= read-set (:context-read-set e)))
         (is (= (voucha.codec/content-hash read-set) (:hierarchical-context-hash e))
             "context hash addresses the read-set (D4)")
-        (is (= [{:effect "mainframe.submitBatch:v1"}] (:created-effects e)))))))
+        (is (= [{:effect "provision.releaseAndCredit:v1"}] (:created-effects e)))))))
 
 (deftest transition-log-is-append-only-per-node
   (db/in-tx [tx *ds*]
     (seed-tree! tx)
-    (doseq [[i from to] [[1 "CREATED" "VALIDATING"] [2 "VALIDATING" "VALIDATED"]]]
+    (doseq [[i from to] [[1 "BATCH_NEW" "BATCH_PROVISIONING"] [2 "BATCH_PROVISIONING" "BATCH_PREPARING"]]]
       (tlog/append! tx {:transition-id (str "tr-" i) :tree-id "T" :node-id "B1"
                         :artifact-id "artifact-1" :triggering-event-id (str "ev-" i)
                         :from-state from :to-state to :handler-name "h"
                         :state-patch []}))
-    (is (= ["CREATED" "VALIDATING"] (mapv :from-state (tlog/history tx "T" "B1"))))
+    (is (= ["BATCH_NEW" "BATCH_PROVISIONING"] (mapv :from-state (tlog/history tx "T" "B1"))))
     (is (= 2 (count (tlog/tree-history tx "T"))))))
 
 (deftest runtime-records-are-generic-and-idempotent

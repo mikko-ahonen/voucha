@@ -63,7 +63,7 @@
   (-> fbt/definition
       (assoc :policies {"approver-only" {:version version :guard guard-name
                                          :params {:role "approver"}}})
-      (with-policy-on "File" "FileParseRequested" ["approver-only"])))
+      (with-policy-on "File" "FileReceived" ["approver-only"])))
 
 (defn- new-tree! [definition]
   (let [{:keys [artifact-id] :as compiled} (compiler/compile-definition definition)]
@@ -76,7 +76,8 @@
 (defn- submit! [rt {:keys [actor claims]}]
   (db/in-tx [tx *ds*]
     (kernel/submit-event! tx {:event-id (str actor ":parse") :tree-id "T"
-                              :target-node-id "F1" :event-type "FileParseRequested"
+                              :target-node-id "F1" :event-type "FileReceived"
+                              :payload {:name "f" :batches []}
                               :actor actor :claims claims}))
   (kernel/drain! *ds* rt))
 
@@ -97,7 +98,7 @@
   (let [rt {:handlers app/handlers :event {:max-attempts 3}}
         [outcome] (submit! rt approver)]
     (is (= :transitioned (:outcome outcome)))
-    (is (= "PARSING" (state-of "F1")) "the policy allowed the transition")
+    (is (= "WRITING_RECEIVE_FILE" (state-of "F1")) "the policy allowed the transition")
 
     (testing "the policy's evidence is in the transition's checkpointed read-set"
       (let [read-set (:context-read-set (last (file-history)))
@@ -113,7 +114,7 @@
   (let [rt {:handlers app/handlers :event {:max-attempts 3}}
         [outcome] (submit! rt clerk)]
     (is (= :rejected (:outcome outcome)))
-    (is (= "RECEIVED" (state-of "F1")) "the node did not move")
+    (is (= "FILE_NEW" (state-of "F1")) "the node did not move")
 
     (testing "the rejected event names the policy that blocked it"
       (let [ev (db/in-tx [tx *ds*] (event/fetch tx "bob:parse"))]
@@ -130,14 +131,14 @@
   (db/in-tx [tx *ds*]
     (testing "the same guard the kernel runs explains the block, per actor"
       (let [stuck (inspect/why-stuck tx "T" "F1" clerk)]
-        (is (not (contains? (set (:allowed-next-events stuck)) "FileParseRequested")))
+        (is (not (contains? (set (:allowed-next-events stuck)) "FileReceived")))
         (is (some #(re-find #"lacks role approver" %)
                   (mapcat :blocked-by (:blocked-transitions stuck)))))
       (let [ok (inspect/why-stuck tx "T" "F1" approver)]
-        (is (contains? (set (:allowed-next-events ok)) "FileParseRequested"))))
+        (is (contains? (set (:allowed-next-events ok)) "FileReceived"))))
     (testing "with no actor context, a guarded transition is flagged, not judged"
       (let [ts (inspect/transitions-from tx "T" "F1")
-            parse (first (filter #(= "FileParseRequested" (:event %)) ts))]
+            parse (first (filter #(= "FileReceived" (:event %)) ts))]
         (is (:requires-actor parse))))))
 
 ;; --- the version pin ----------------------------------------------------------
@@ -151,7 +152,7 @@
   (let [rt {:handlers app/handlers :event {:max-attempts 3}}
         [outcome] (submit! rt approver)]
     (is (= :rejected (:outcome outcome)))
-    (is (= "RECEIVED" (state-of "F1")))
+    (is (= "FILE_NEW" (state-of "F1")))
     (let [ev (db/in-tx [tx *ds*] (event/fetch tx "alice:parse"))]
       (is (re-find #"actor-in-role@v2, which is not registered" (:last-error ev))))))
 
@@ -160,7 +161,7 @@
   ;; frozen claims against the same pinned policy yield the same verdict, every
   ;; time, with no reference to the outside world.
   (let [{:keys [specs]} (compiler/compile-definition (guarded-definition "v1"))
-        t (first (filter #(= "FileParseRequested" (:on %)) (:transitions specs)))
+        t (first (filter #(= "FileReceived" (:on %)) (:transitions specs)))
         decide (fn [ctx] (policy/evaluate-policies specs t {:event ctx}))]
     (is (= (decide approver) (decide approver)))
     (is (:ok? (decide approver)))
@@ -174,19 +175,19 @@
   (policy/install-enforcer!)
   (let [rt {:handlers app/handlers :event {:max-attempts 3}}]
     (submit! rt approver)
-    (is (= "PARSING" (state-of "F1")))
-    ;; File PARSING --FileParsed--> PARSED declares no policy.
+    (is (= "WRITING_RECEIVE_FILE" (state-of "F1")))
+    ;; File WRITING_RECEIVE_FILE --ReceiveFileWritten--> PROCESSING_BATCHES declares no policy.
     (db/in-tx [tx *ds*]
-      (kernel/submit-event! tx {:event-id "anon:parsed" :tree-id "T" :target-node-id "F1"
-                                :event-type "FileParsed"}))
+      (kernel/submit-event! tx {:event-id "anon:written" :tree-id "T" :target-node-id "F1"
+                                :event-type "ReceiveFileWritten"}))
     (kernel/drain! *ds* rt)
-    (is (= "PARSED" (state-of "F1")) "an unguarded transition needs no actor")))
+    (is (= "PROCESSING_BATCHES" (state-of "F1")) "an unguarded transition needs no actor")))
 
 ;; --- the compiler pins and validates the declaration --------------------------
 
 (deftest the-compiler-requires-a-policy-to-be-declared-and-versioned
   (testing "a transition may not guard on an undeclared policy"
-    (let [bad (with-policy-on fbt/definition "File" "FileParseRequested" ["ghost"])]
+    (let [bad (with-policy-on fbt/definition "File" "FileReceived" ["ghost"])]
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not declared in top-level :policies"
                             (compiler/compile-definition bad)))))
   (testing "a declared policy must carry a version"

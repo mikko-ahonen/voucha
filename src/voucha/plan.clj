@@ -8,10 +8,9 @@
   the effects only after that transaction commits.
 
       (-> (plan)
-          (state \"SUBMISSION_PENDING\")
-          (call \"mainframe.submitBatch\" {:batch-id id})
-          (await \"MainframeBatchAcknowledged\")
-          (timeout-after 900000 \"MainframeBatchTimedOut\"))"
+          (state \"PAYMENT_RESERVING\")
+          (call \"liquidity.reserve\" {:amount amount})
+          (await \"LiquidityReserved\"))"
   (:require [voucha.patch :as patch]))
 
 (defn plan [] {:patch [] :emit [] :call [] :store [] :await [] :child [] :state nil :timeout nil})

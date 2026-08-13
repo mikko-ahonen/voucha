@@ -67,7 +67,9 @@
   (is (str/starts-with? (:jdbc-url *instance*) "jdbc:postgresql:")
       "the JDBC url is printed so txsm inspect can reach this instance")
   (is (pos? (:admin-port *instance*)))
-  (is (= #{"enrichment.store" "ledger.postInstruction" "mainframe.submitBatch" "screening.check"}
+  (is (= #{"provision.reserve" "provision.releaseAndCredit" "fcm.screen"
+           "liquidity.reserve" "liquidity.release" "rail.ip.send" "rail.sml.debit"
+           "file.writeReceive" "file.writeResult"}
          (set (:faked-effects *instance*)))
       "every effect without a real adapter got a fake, and dev mode says which")
   (is (= 200 (:status (GET "/health")))))
@@ -82,24 +84,32 @@
       (is (= (get-in *instance* [:artifact :artifact-id]) (:artifact-id body)))))
 
   (testing "an event is validated against the pinned artifact like any other"
-    (let [{:keys [status body]} (event! "F1" "FileParseRequested" {:filename "payments.csv"})]
+    (let [{:keys [status body]} (event! "F1" "FileReceived" {:name "payments.csv" :batches []})]
       (is (= 200 status))
       (is (= "transitioned" (:outcome body)))))
 
   (testing "GET /node reports what the kernel actually wrote"
+    ;; The dev store worker completes the receive-file write, so the file resumes
+    ;; from WRITING_RECEIVE_FILE to processing an (empty) set of batches, where it
+    ;; rests -- no batch ever bubbles a BatchSettled.
+    (let [settled (loop [n 0]
+                    (let [{:keys [body]} (GET "/node/dev-tree/F1")]
+                      (if (or (= "PROCESSING_BATCHES" (:local-state body)) (> n 50))
+                        (:local-state body)
+                        (do (Thread/sleep 100) (recur (inc n))))))]
+      (is (= "PROCESSING_BATCHES" settled)))
     (let [{:keys [body]} (GET "/node/dev-tree/F1")]
-      (is (= "PARSING" (:local-state body)))
-      (is (= "payments.csv" (get-in body [:local-data :filename])))))
+      (is (= [] (get-in body [:local-data :batches])))))
 
   (testing "an event with no transition is rejected, with a reason"
-    (let [{:keys [body]} (event! "F1" "BatchesCreated" {})]
+    (let [{:keys [body]} (event! "F1" "FileReceived" {})]
       (is (= "rejected" (:outcome body)))
-      (is (re-find #"no transition from PARSING" (:reason body)))))
+      (is (re-find #"no transition from PROCESSING_BATCHES" (:reason body)))))
 
   (testing "GET /why answers 'why is this node stuck?'"
     (let [{:keys [body]} (GET "/why/dev-tree/F1")]
-      (is (= "PARSING" (:local-state body)))
-      (is (= #{"FileParsed" "FileParseFailed"} (set (:allowed-next-events body))))))
+      (is (= "PROCESSING_BATCHES" (:local-state body)))
+      (is (= #{"BatchSettled"} (set (:allowed-next-events body))))))
 
   (testing "GET /tree walks the whole tree"
     (let [{:keys [body]} (GET "/tree/dev-tree")]
@@ -109,56 +119,57 @@
   (testing "GET on an unknown route is a 404, not a 500"
     (is (= 404 (:status (GET "/nonsense/dev-tree"))))))
 
+(defn- node-state [tree node-id]
+  (:local-state (:body (GET (str "/node/" tree "/" node-id)))))
+
+(defn- await-state [tree node-id target]
+  (loop [n 0]
+    (let [s (node-state tree node-id)]
+      (if (or (= target s) (> n 80))
+        s
+        (do (Thread/sleep 100) (recur (inc n)))))))
+
 (deftest simulation-controls-drive-an-effect-to-completion-over-http
   (POST "/tree" {:tree-id "sim-tree" :root-node-id "F2" :root-node-type "File"})
-  (let [ev (fn [node-id event-type payload]
-             (POST "/event" {:tree-id "sim-tree" :node-id node-id
-                             :event-type event-type :payload payload}))]
-    (ev "F2" "FileParseRequested" {:filename "f"})
-    (ev "F2" "FileParsed" {:record-count 1})
-    (ev "F2" "BatchesCreated" {:batch-ids ["SB1"]})
-    (ev "SB1" "BatchValidationRequested" {})
-    (ev "SB1" "BatchValidated" {:transaction-ids []})
-    (ev "SB1" "BatchEnrichmentRequested" {})
-    (ev "SB1" "TransactionEnriched" {})
-    (ev "SB1" "BatchEnrichmentStoreRequested" {})
+  ;; One IP transaction. The dev workers drive the whole pipeline autonomously --
+  ;; the store, provisioning, screening and liquidity fakes all complete -- until
+  ;; the IP rail, whose fake only dispatches and then waits for an out-of-band
+  ;; response the operator must inject.
+  (POST "/event" {:tree-id "sim-tree" :node-id "F2" :event-type "FileReceived"
+                  :payload {:name "f"
+                            :batches [{:batch-id "SB1"
+                                       :transactions [{:tx-id "ST1" :amount 100 :payment-type "IP"}]}]}})
 
-    (testing "the fake store adapter completes the store effect and the node resumes"
-      (let [settled (loop [n 0]
-                      (let [{:keys [body]} (GET "/node/sim-tree/SB1")]
-                        (if (or (= "ENRICHMENT_STORED" (:local-state body)) (> n 50))
-                          (:local-state body)
-                          (do (Thread/sleep 100) (recur (inc n))))))]
-        (is (= "ENRICHMENT_STORED" settled)
-            "the dispatcher worker ran the fake store adapter and its event drove the node")))
+  (testing "the fake store adapter completes the store effect and the node resumes"
+    (is (= "PROCESSING_BATCHES" (await-state "sim-tree" "F2" "PROCESSING_BATCHES"))
+        "the dispatcher worker ran the fake receive-file store and its event drove the node"))
 
-    (ev "SB1" "BatchReadyForSubmission" {})
+  (testing "the fake IP rail stops at its dispatch, as its declared lifecycle says"
+    (is (= "ATTEMPT_IP_WAITING" (await-state "sim-tree" "ST1-P-A0" "ATTEMPT_IP_WAITING"))
+        "a fake that only dispatches parks the attempt awaiting the rail's response")
+    (is (= "PAYMENT_ATTEMPTING_IP" (node-state "sim-tree" "ST1-P"))
+        "the payment did not race to success; it waits under the attempt"))
 
-    (testing "the fake mainframe stops at ACKNOWLEDGED, as its declared lifecycle says"
-      (let [request-id (loop [n 0]
-                         (let [{:keys [body]} (GET "/node/sim-tree/SB1")]
-                           (if (or (= "SUBMITTED" (:local-state body)) (> n 50))
-                             (get-in body [:local-data :mainframe-request-id])
-                             (do (Thread/sleep 100) (recur (inc n))))))]
-        (is (= "dev-mainframe.submitBatch" request-id)
-            "the acknowledgement carried a durable external identifier into node state")))
+  (testing "an operator injects the completion the fake never sends"
+    (let [{:keys [status body]}
+          (POST "/simulate/callback" {:tree-id "sim-tree"
+                                      :correlation-key "ST1-P-A0"
+                                      :effect-name "rail.ip.send"
+                                      :outcome "completed"
+                                      :payload {:rail-ref "MF-BATCH-9"}})]
+      (is (= 200 status))
+      (is (= "completed" (:applied body))))
+    (is (= "ATTEMPT_SUCCEEDED" (await-state "sim-tree" "ST1-P-A0" "ATTEMPT_SUCCEEDED")))
+    (let [{:keys [body]} (GET "/node/sim-tree/ST1-P-A0")]
+      (is (= "MF-BATCH-9" (get-in body [:local-data :rail-ref]))
+          "the injected external reference landed in node state")))
 
-    (testing "an operator injects the completion the fake never sends"
-      (let [{:keys [status body]}
-            (POST "/simulate/callback" {:external-request-id "dev-mainframe.submitBatch"
-                                        :outcome "completed"
-                                        :payload {:external-batch-id "MF-BATCH-9"}})]
-        (is (= 200 status))
-        (is (= "completed" (:applied body))))
-      (let [{:keys [body]} (GET "/node/sim-tree/SB1")]
-        (is (= "COMPLETED" (:local-state body)))
-        (is (= "MF-BATCH-9" (get-in body [:local-data :external-batch-id])))))
-
-    (testing "GET /chain projects the profile's chain view over the finished batch"
-      (let [{:keys [body]} (GET "/chain/sim-tree/BatchChain/SB1")]
-        (is (= ["Validate" "Enrich" "Store enrichment" "Submit" "Reconcile" "Complete"]
-               (mapv :name (:steps body))))
-        (is (every? #(= "complete" (:status %)) (:steps body)))))))
+  (testing "GET /chain projects the profile's chain view over the finished batch"
+    (is (= "BATCH_COMPLETED" (await-state "sim-tree" "SB1" "BATCH_COMPLETED")))
+    (let [{:keys [body]} (GET "/chain/sim-tree/BatchChain/SB1")]
+      (is (= ["Provision" "Prepare" "Pay" "Release & credit"]
+             (mapv :name (:steps body))))
+      (is (every? #(= "complete" (:status %)) (:steps body))))))
 
 (deftest simulated-timeouts-fire-both-kinds
   (let [{:keys [status body]} (POST "/simulate/timeouts" {})]

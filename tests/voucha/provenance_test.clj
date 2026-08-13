@@ -32,11 +32,11 @@
                                :root-node-type "File"}))
     aid))
 
-(defn- parse! []
+(defn- receive! []
   (let [rt {:handlers app/handlers :event {:max-attempts 3}}]
     (db/in-tx [tx *ds*]
       (kernel/submit-event! tx {:event-id "e1" :tree-id "T" :target-node-id "F1"
-                                :event-type "FileParseRequested"}))
+                                :event-type "FileReceived" :payload {:name "f" :batches []}}))
     (kernel/drain! *ds* rt)))
 
 (defn- state-of [node-id]
@@ -50,8 +50,8 @@
   ;; A dev transform rewrites the handler's input at a transition seam.
   (debug/transform! :transition/before-handler
                     (fn [data] (assoc-in data [:event :payload :injected] true)))
-  (parse!)
-  (is (= "PARSING" (state-of "F1")) "the transition still ran and committed")
+  (receive!)
+  (is (= "WRITING_RECEIVE_FILE" (state-of "F1")) "the transition still ran and committed")
 
   (testing "and the checkpoint carries the footprint of the debug transform"
     (let [prov (:debug-provenance (last-checkpoint))]
@@ -61,8 +61,8 @@
 
 (deftest a-clean-transition-carries-no-provenance
   (new-tree!)
-  (parse!)
-  (is (= "PARSING" (state-of "F1")))
+  (receive!)
+  (is (= "WRITING_RECEIVE_FILE" (state-of "F1")))
   (is (nil? (:debug-provenance (last-checkpoint)))
       "with no debug transform, the row is a plain, honest checkpoint"))
 
@@ -72,8 +72,8 @@
   (new-tree!)
   (debug/observe! :transition/before-handler)
   (debug/sleep! :transition/after-handler 1)
-  (parse!)
-  (is (= "PARSING" (state-of "F1")))
+  (receive!)
+  (is (= "WRITING_RECEIVE_FILE" (state-of "F1")))
   (is (nil? (:debug-provenance (last-checkpoint)))
       "no value was rewritten, so there is nothing to disclose"))
 
@@ -85,7 +85,7 @@
   (intercept/install! {:point :transition/before-handler
                        :tier :observe
                        :action (fn [data] (assoc-in data [:event :payload :prod] true))})
-  (parse!)
-  (is (= "PARSING" (state-of "F1")))
+  (receive!)
+  (is (= "WRITING_RECEIVE_FILE" (state-of "F1")))
   (is (nil? (:debug-provenance (last-checkpoint)))
       "only the dev Fault tier is disclosed as debug-injected"))
