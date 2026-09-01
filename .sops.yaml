@@ -1,0 +1,8 @@
+# Managed by `tl project-key`. Recipients: admin (recovery) + this
+# project's node key. Re-run `tl project-key rotate voucha`
+# rather than hand-editing.
+creation_rules:
+  - path_regex: \.sops\.json$
+    age: >-
+      age1q7fyu5fay869gz2mfsaczgdftz42gwr27xqafvg7hxkws9uwtuusc50vs6,
+      age1x73zumvn6679xyt8pl2wvr5zjq0c9msa3pcfm9gfprm4c2rjm3uspxe87h
