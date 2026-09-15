@@ -3,3 +3,6 @@ target/
 tmp/
 .clj-kondo/.cache/
 .lsp/.cache/
+.env.local
+.env.claude
+!.claude
