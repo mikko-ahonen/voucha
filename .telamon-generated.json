@@ -16,12 +16,13 @@
   "README.md": "14026c104fa5ed9f19a38e8518fddb5e86fbf925faf79fa7fc7ce1a5aa2cc7f9",
   "dev/screen-shell.sh": "03b60dd87e36f51c07bc802fbef277b62b27a15f292ad816bf7ddef7855d71b3",
   "dev/screenrc": "a27d2859e8949d9f9b27d0ff46d4952775bdf1386115e5e79784f7750223e521",
-  "docker-compose.yml": "445cc804fb4611fd87c182d239233a9cff9d56365e7521d0c9c59eea038b8b32",
+  "docker-compose.yml": "7b423ab29c8a06b16cc47f452111d1d1d29d11324543226622672378f29bb510",
   "docs/claude/concept.md": "b2ddb1700c857cbfe9f1fc631d7be58fbf3cb924db8251f01dc964feb995f7ce",
   "docs/claude/design.md": "55edb62c73c4a5574090af52f2894820a0a3d55f3eaaf0a21608d9391f3c0367",
   "docs/claude/e2e.md": "25a8f2e4571888354c56d3ecbae38c8486cc9ae8fb677990f6323a28d9224c66",
   "docs/claude/implementation.md": "70b98f99e474a4cc883143fa4826f63c71e0319e1dbbd057878ddc96ad840017",
   "docs/claude/prototype.md": "773a1fa22ed15f5e2c2c36e66a9cfea1d79180c05a153948b476cb2274e47e2c",
   "docs/claude/testing.md": "3fb2b4b40a1bc79d45e3800324d450b8232e9e804fa84030e996f0b6a6fc986c",
+  "immunis.toml": "cd64b4f008cb18c4fa66dd82b0bfc54b99669f74145903b6afadfc6386988ed2",
   "release.py": "9a384516af6a472e29c25c2f21ed0241c2beeab0eae7d86424dd949ffa1ccaaf"
 }
