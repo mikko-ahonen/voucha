@@ -1,6 +1,6 @@
 {
   ".claude/skills/_lib/gitea-cli": "f81238dcd046e71eaa79438d6a9f28c07e2d03bf1433c47e20ed3534ef957d0a",
-  ".claude/skills/brain/SKILL.md": "c51a4116316f409808d23d5a7183364c553be555eabdb0ec4c25d4fb139fbe8e",
+  ".claude/skills/brain/SKILL.md": "2bd16d8de5bc033044ffa44aa8d2a35d1babcb15e874025b24655c33993888bb",
   ".claude/skills/close-issue/SKILL.md": "4f2362ab545baf98dc16855b4787e09d9f8e7eb2dc0404ad9d2105556ee75685",
   ".claude/skills/close-issue/scripts/close-issue": "259590db2261da92d745e2eca2354f2d03c997da652bcd915df6cb12277a64e4",
   ".claude/skills/create-bug/SKILL.md": "b064b7b8019f6f146b323cd33c57bc6a850d992dd7345316784c41715ba49738",
