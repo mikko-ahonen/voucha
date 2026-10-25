@@ -2,93 +2,107 @@
 
 ## Introduction
 
-Modern business systems are complex and fragile. For most transactions within organization, several systems 
-need to interoperate. Sometimes systems the interoperation requires calls to services in another organization, possibly 
-over unreliable networks.
+Modern business systems are complex and fragile. Most transactions within an organization need several
+systems to interoperate, and increasingly the chain reaches services in another organization, over
+networks nobody in the chain controls.
 
-Historically, reliable systems were build on Transaction Processing (TP) monitors on mainframes. The largest benefit
-was that it enabled calling other services within a single transaction. Modern systems still lack this capability. 
+Historically, reliable systems were built on Transaction Processing (TP) monitors on mainframes. Their
+great benefit was that a unit of work spanning several services committed or rolled back as one. The
+machinery for that still exists -- XA and two-phase commit -- but the industry abandoned it: a
+distributed transaction couples every participant's availability to every other's, and it cannot
+enlist a third party you do not control. While the trade was made for good reasons, but what was lost in the
+trade was never replaced.
 
-In modern systems, we have **eventual consistency**. Eventual consistency is actually a misnomer:
-eventually consistent system-of-systems is actually never guaranteed to be in consistent state, unless by accident.
+What replaced it is **eventual consistency**: replicas converge once
+updates stop, but it has weak guarantees for typical situtions. Business rules such as "every debit has a 
+matching credit" hold at no particular moment, and every consumer of the data must be built around the
+gap. As there are typically many consumers, including frontends, the consistency problem is multiplied.
 
-The proposed solution for this is **SAGA**s, where compensating transactions are used to revert the earlier
-changes. Out of the traditional ACID properties (Atomicity, Consistency, Isolation, Durability), only durability 
-can be easily guaranteed.
+The proposed remedy is the **saga**: a sequence of local transactions, each with a compensating action
+that undoes it if a later step fails. Two facts undermine this. First, compensation often does not
+exist -- money already sent, a message already delivered, a letter already posted. Second, sagas give
+up isolation: between steps, every other reader sees the intermediate state and may act on it. Of the
+ACID properties, a saga keeps durability and little else.
 
-As a consequence, at the minimum, the complexity of maintaining consistency is pushed to the downstream user of 
-the data. As there are typically many users, ultimately you are building consistency across several downstream
-systems, including frontends.
+Transactional message queues can close some of the gap, but the popular ones optimize for throughput.
+Kafka transactions, for example, make a group of writes and the consumer's offset commit atomic within
+Kafka; but recipient's own processing cannot participate in the transaction. End-to-end transactions 
+stop at the broker.
 
-Using queues that have end-to-end transactions can solve some of the problems. Most popular queue solutions, such as
-Apache Kafka, are optimizing performance, and do not have end-to-end transactions. In Kafka, transactions
-only guarantee all-or-nothing receiving of group of messages, not their all-or-nothing delivery to the recipient.
+The result is that distributed failure modes which a TP monitor made impossible are reintroduced. They are
+rare, and most organizations absorb them with manual reconciliation.
 
-We have reintroduced many complex distributed error scenarios that were impossible with TP monitors. If we are not
-seeing issues, it is primarily because of luck. You cannot build reliable systems based on luck.
-
-Even TP Monitors have limitations for comtemporary requirements. Systems are more interconnected than before,
-and external systems may be on the critical path. For instance, European banks have new requirements for 
-making online payments, and some new compliance needs might need to use third-party services. Calling external 
-services creates new types of error scenarios.
-
-Another complication is that modern systems often need to interoperate with legacy systems based on batch 
-processing. There is a clear impedance mismatch between batch and online processing.
+TP monitors also had limitations that contemporary requirements expose. Systems are more
+interconnected than before, and external systems are on the critical path: European banks face new
+requirements for online payments, and compliance checks may depend on third-party services. A call
+into another organization has failure modes a mainframe never had to name. And modern systems must
+still interoperate with legacy systems built around batch processing, which fits online processing
+badly.
 
 ## A Modern Approach
 
-A modern approach to TP Monitors would allow creating functions with exactly-once execution semantics, while 
-communicating reliably with external systems.
+A modern successor to the TP monitor cannot bring the external call back inside the transaction. What
+it can do is make the *uncertainty* of that call a first-class, durable part of the system's state,
+and resolve it by a declared policy, instead of writing the handling for each service.
 
-* Masking temporary network failure modes
-* Automatic handling of failure modes according to predefined policies (e.g. retry-safe) when communicating with external systems
-* Support communications with external systems over queues, synchronous or asynchronous RPC calls (e.g. REST)
-* Processing should maintain ordering
-* Full ACID properties must be maintained when processing messages.
-* Specifically, transactions containing multiple messages should be committed only if it 
-  has been processed succesfully or failed permanently, otherwise it should be rolled back
-* Formal verification of communications with external systems should be built-in
-* It should expose sufficient observability for operations and testing, with a replay mechanism
-* It should be possible to deploy new versions of functions independently, and run multiple versions of the same
-  function
+The most important requirements for a modern equivalent:
 
-For typical business use cases, we can also ignore some requirements:
+* Business state changes exactly once, durably, in one local transaction, with a checkpoint that lets
+  processing resume after any failure.
+* An effect on an external system is recorded as an intent in that same transaction and executed
+  afterwards. Its outcome -- including "unknown" -- is recorded and drives the next state change.
+* The uncertain outcome is handled by a policy declared per effect: a retry-safe call is repeated
+  under an idempotency key, a query-able one is asked about, anything else waits for a human.
+  "Exactly once" is achieved for recorded state; for the external call the guarantee is
+  at-least-once or at-most-once, made safe by idempotency.
+* Ordering is preserved where it matters: per node, not globally.
 
-* Most systems do not need the performance requirements of hyperscalers
+Also needed, with lower weight:
+
+* Temporary network failures are masked automatically.
+* External systems are reached over queues, synchronous or asynchronous RPC (e.g. REST).
+* Reachability, liveness and the routing of every outcome can be verified before deployment
+  and this can be formally verified with external tools.
+* Observability sufficient for operations and testing, including deterministic replay from the log.
+* Versioned deployment: new versions of a state machine can be rolled out while old versions
+  are still available.
+
+One requirement can be dropped for typical business use: the performance of hyperscalers. Most systems
+and processes in a corporation process thousands of transactions a second at most, often far fewer.
+
+### How this differs from workflow engines
+
+Durable-execution and workflow engines also give durable state and
+retries. The differences are in what is declared rather than coded. Here the state machine is a
+compiled artifact that can be verified; the handling of an uncertain external outcome is a policy
+attached to the effect, not retry logic in the activity; and the model is hierarchical, with a
+parent's completion defined as an aggregate over its children. That last point is what resolves the
+batch-versus-online mismatch: a batch is simply a parent node whose children are the online
+transactions, and one model serves both.
 
 ## How To Build It
 
-TP Monitors probably had millions of lines of code, and they have been battle-tested over decades of serious 
-business use. Is it realistic to even consider what a modern version would look like, if we have even more
-requirements?
+Is it realistic to build a successor to systems battle-tested over decades? Three things make it
+plausible.
 
-However, in the modern times, we have several advantages that makes the effort plausible. The algorithms
-used to implement TP Monitors are well known. There is enough research and books available that tell you
-how to implement one.
+The algorithms are known. The research and the textbooks that describe how TP monitors and database
+engines work are available to anyone.
 
-There is also a reliable open source database, PostgreSQL, that can be built upon. PostgreSQL has SKIP LOCKED
-mechanism that have been used to implement queues.
+PostgreSQL supplies most of what a TP monitor had to build itself: the durable log, locking, recovery,
+and -- through `SELECT ... FOR UPDATE SKIP LOCKED` -- a transactional work queue. Message formats with
+bindings for every language take care of the rest. What remains is the state machine kernel, the
+effect dispatcher and the compiler, and that core turns out to be small, because the architecture is
+simple once the database does the hard part.
 
-Many message formats with open source bindings to almost any programming language are also available.
+Reliability, not throughput, is the optimization target. The industry has optimized throughput partly
+because the solutions are well known; most corporate workloads do not need them.
 
-Most of the implementation of TP monitors was related to implementing a high-performance queue, a database
-with transactional handling, protocols, client libraries and so on. An implementation nased on PostgreSQL
-can bypass all that complexity, and the algorithms can be borrowed from TP Monitors.
+Independent deployment is the microservice promise worth keeping, and the platform keeps it by
+versioning the deployed state machines rather than the services around them: a tree is pinned to the
+artifact it started under, and a new version applies only to new trees.
 
-How about the modern requirements? In modern times, performance is often optimized, instead of reliability.
-It is apparently done partly because optimizing performance is a problem where the solutions are well-known.
-However, most systems and processes running in modern corporations do not need the performance of hyperscalers.
+Finally, hierarchical state machines become complex enough that formal verification pays for itself.
+The compiler already rejects dead-end states and unrouted outcomes; open source model checkers can
+take the exported model further.
 
-The major benefit of microservices is that teams can deploy their work independently. Once microservice architecture
-is established in an organization, unless very strict versioning and upgrade rules are maintained, this stops 
-being a benefit. But the envisioned system should maintain versioned upgrades to the deployed functions.
-
-For communications with external systems, durable transactional state machines allow building the 
-envisioned platform so that communication failure modes can be automatically supported based on 
-the defined policy (e.g. retry-safe).
-
-The impedance mismatch between batch and online processing can be resolved by making the state machines 
-hierarchical.
-
-As the hierarchical state machines may become complex, formally verifying them becomes very useful.
-Many open source tools exist to formally define and verify state machines.
+## How Does It Work
