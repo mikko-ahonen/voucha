@@ -40,11 +40,13 @@
 ;; --- processes ----------------------------------------------------------------------
 
 (defn- spawn-worker
-  [{:keys [jdbc-url spec-file log-dir]} role id {:keys [point on-hit] :as kill}]
+  [{:keys [jdbc-url spec-file log-dir worker-flags]} role id {:keys [point on-hit] :as kill}]
   (let [java (str (System/getProperty "java.home") "/bin/java")
         cp (System/getProperty "java.class.path")
         args (cond-> [java "-cp" cp "clojure.main" "-m" "voucha.chaos-worker" jdbc-url role (str id) spec-file]
-               kill (into ["--kill-at" (str point) "--kill-on-hit" (str (or on-hit 1))]))
+               kill (into ["--kill-at" (str point) "--kill-on-hit" (str (or on-hit 1))])
+               true (into (get worker-flags role []))
+               true (into (get worker-flags [role id] [])))
         log (io/file log-dir (format "%s-%s-%d.log" role id (System/nanoTime)))
         proc (.start (doto (ProcessBuilder. ^java.util.List args)
                        (.redirectErrorStream true)
@@ -52,6 +54,22 @@
     {:role role :id id :process proc :log log :armed kill}))
 
 (defn- alive? [w] (.isAlive ^Process (:process w)))
+
+(def ^:private ready-timeout-ms 90000)
+
+(defn- await-ready!
+  "Block until every worker has printed READY (or died), so faults and kills land
+  on live workers rather than on JVMs still booting. Returns the ms it took."
+  [workers]
+  (let [t0 (System/currentTimeMillis)]
+    (loop []
+      (let [ready? (fn [w] (or (not (alive? w))
+                               (and (.exists ^java.io.File (:log w))
+                                    (.contains ^String (slurp (:log w)) "READY"))))]
+        (cond (every? ready? workers) (- (System/currentTimeMillis) t0)
+              (> (- (System/currentTimeMillis) t0) ready-timeout-ms)
+              (throw (ex-info "chaos workers did not become ready" {:workers (mapv #(select-keys % [:role :id]) workers)}))
+              :else (do (Thread/sleep 100) (recur)))))))
 
 (defn- kill-worker! [w]
   (let [^Process p (:process w)]
@@ -74,6 +92,32 @@
     (vec (for [i (range count)]
            {:step (* every (inc i)) :role (nth roles (.nextInt r (clojure.core/count roles)))}))))
 
+;; --- database faults (T3) ----------------------------------------------------------------
+;; Server-side, no proxy: workers name their connections `voucha-<role>-<id>`, so one
+;; role's backends can be terminated -- mid-statement, mid-transaction -- from here.
+;; Disk-full needs a real server and is out of scope for the embedded database.
+
+(defn terminate-backends!
+  "Kill every live backend of `role` (all roles when nil) except our own. Returns
+  how many were terminated."
+  [ds role]
+  (let [pattern (str "voucha-" (or role "%") "-%")]
+    (:n (db/in-tx [tx ds]
+          (db/execute-one! tx ["SELECT COUNT(pg_terminate_backend(pid)) AS n FROM pg_stat_activity
+                                 WHERE application_name LIKE ? AND pid <> pg_backend_pid()
+                                   AND state <> 'idle'" pattern])))))
+
+(defn- apply-faults!
+  "Run every fault due at `step`. A fault: {:fault :terminate-backends :role r
+  :every n :from-step a :until-step b}."
+  [ds step faults note!]
+  (doseq [{:keys [fault role every from-step until-step] :or {every 1 from-step 1 until-step Long/MAX_VALUE}} faults
+          :when (and (<= from-step step until-step) (zero? (mod (- step from-step) every)))]
+    (case fault
+      :terminate-backends
+      (let [n (terminate-backends! ds role)]
+        (note! {:step step :event :fault :fault fault :role role :count n})))))
+
 ;; --- the run ----------------------------------------------------------------------------
 
 (defn- check-invariants [ds config]
@@ -90,12 +134,15 @@
     :armed     {[role id] {:point kw :on-hit n}}   deterministic kills at a seam
     :kill-plan [{:step n :role r (:id i)}]          controller kills by step
     :respawn?  restart killed/dead workers (default true)
+    :worker-flags {role-or-[role id] [flag ...]}  extra chaos-worker flags (sleep-at,
+               lock-timeout-ms, pool-size, ...), also applied to respawns
+    :faults    [{:fault :terminate-backends :role r :every n :from-step a :until-step b}]
     :config    runtime config for the workers (lease, backoff, poll interval)
     :max-steps :step-ms :check-every :dir (for spec, logs and the result)
 
   Returns {:ok? :seed :settled? :steps :schedule :violations :verify ...}."
-  [ds workload {:keys [jdbc-url kill-plan respawn? config max-steps step-ms check-every dir]
-                :or {kill-plan [] respawn? true config {} max-steps 300
+  [ds workload {:keys [jdbc-url kill-plan faults respawn? config max-steps step-ms check-every dir]
+                :or {kill-plan [] faults [] respawn? true config {} max-steps 300
                      step-ms default-step-ms check-every default-check-every}
                 :as opts}]
   (let [dir (io/file (or dir (str (System/getProperty "java.io.tmpdir") "/voucha-chaos")))
@@ -107,7 +154,10 @@
         schedule (atom [])
         note! (fn [m] (swap! schedule conj m))]
     (workload/submit! ds workload)
-    (loop [workers (initial-workers opts) step 1 violations []]
+    (let [workers (initial-workers opts)
+          boot-ms (await-ready! workers)]
+      (note! {:step 0 :event :ready :count (count workers) :ms boot-ms})
+    (loop [workers workers step 1 violations [] deferred []]
       (Thread/sleep (long step-ms))
       (let [;; 1. workers that died on their own (an armed kill fired)
             workers (mapv (fn [w] (if (and (not (alive? w)) (not (:dead w)))
@@ -115,24 +165,31 @@
                                         (assoc w :dead step))
                                     w))
                           workers)
-            ;; 2. planned kills for this step
-            workers (reduce (fn [ws {:keys [role id]}]
-                              (let [victim (first (filter #(and (alive? %) (= role (:role %))
-                                                                (or (nil? id) (= id (:id %))))
-                                                          ws))]
-                                (if victim
-                                  (do (kill-worker! victim)
-                                      (note! {:step step :event :killed :role role :id (:id victim)})
-                                      (mapv #(if (= % victim) (assoc % :dead step) %) ws))
-                                  ws)))
-                            workers (get plan-by-step step))
+            ;; 2. planned kills for this step, plus any deferred from earlier steps. A
+            ;;    kill whose victim is not alive right now (still dead from an earlier
+            ;;    kill, not yet respawned) is carried forward, never dropped: the
+            ;;    recorded plan must be what actually happened.
+            [workers deferred]
+            (reduce (fn [[ws pending] {:keys [role id] :as kill}]
+                      (let [victim (first (filter #(and (alive? %) (= role (:role %))
+                                                        (or (nil? id) (= id (:id %))))
+                                                  ws))]
+                        (if victim
+                          (do (kill-worker! victim)
+                              (note! {:step step :event :killed :role role :id (:id victim)})
+                              [(mapv #(if (= % victim) (assoc % :dead step) %) ws) pending])
+                          [ws (conj pending kill)])))
+                    [workers []]
+                    (into deferred (get plan-by-step step)))
             ;; 3. respawns, a couple of steps after death
             workers (mapv (fn [w] (if (and (:dead w) respawn? (>= (- step (:dead w)) default-respawn-after-steps))
                                     (do (note! {:step step :event :respawned :role (:role w) :id (:id w)})
                                         (spawn-worker opts (:role w) (:id w) nil))
                                     w))
                           workers)
-            ;; 4. the oracle, periodically
+            ;; 4. database faults due this step
+            _ (apply-faults! ds step faults note!)
+            ;; 5. the oracle, periodically
             violations (if (zero? (mod step check-every))
                          (let [r (check-invariants ds config)]
                            (when-not (:ok? r) (note! {:step step :event :violations :count (count (:violations r))}))
@@ -143,17 +200,19 @@
         (if (or settled? (>= step max-steps))
           (do (doseq [w workers :when (alive? w)] (kill-worker! w))
               (let [verified (workload/verify ds workload :handlers app/handlers)]
-                {:ok? (and settled? (empty? violations) (:ok? verified))
+                {:ok? (and settled? (empty? violations) (empty? deferred) (:ok? verified))
                  :seed (:seed workload)
                  :settled? settled?
                  :steps step
                  :file-states states
                  :kill-plan kill-plan
+                 :kills-not-applied deferred
+                 :faults faults
                  :schedule @schedule
                  :violations violations
                  :verify verified
                  :logs (mapv (comp str :log) workers)}))
-          (recur workers (inc step) violations))))))
+          (recur workers (inc step) violations deferred)))))))
 
 ;; --- results -----------------------------------------------------------------------------
 
@@ -162,12 +221,14 @@
   [{:keys [ok? seed settled? steps schedule violations verify]}]
   (into [(format "chaos run seed=%s: %s after %d steps (%s)" seed (if ok? "OK" "FAILED") steps
                  (if settled? "settled" "did not settle"))
-         (format "  kills/respawns: %d, mid-run violations: %d, final mismatches: %d, final invariants: %s"
-                 (count (remove #(= :violations (:event %)) schedule)) (count violations)
+         (format "  kills/respawns: %d, faults: %d, mid-run violations: %d, final mismatches: %d, final invariants: %s"
+                 (count (remove #(contains? #{:violations :fault :ready} (:event %)) schedule))
+                 (count (filter #(= :fault (:event %)) schedule)) (count violations)
                  (count (:mismatches verify)) (if (:ok? (:invariants verify)) "clean" "VIOLATED"))]
-        (map (fn [{:keys [step event role id count]}]
-               (format "  step %3d  %s %s%s" step (name event) (or role "")
-                       (cond id (str " #" id) count (str " x" count) :else ""))))
+        (map (fn [{:keys [step event fault role id count ms]}]
+               (format "  step %3d  %s %s%s%s%s" step (name event) (if fault (str (name fault) " ") "") (or role "")
+                       (cond id (str " #" id) count (str " x" count) :else "")
+                       (if ms (format " in %d ms" ms) ""))))
         schedule))
 
 (defn write-result!

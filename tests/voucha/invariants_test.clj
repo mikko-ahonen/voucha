@@ -88,7 +88,7 @@
     (is (:ok? r) (pr-str (:violations r)))
     (is (= inv/invariant-ids (:checked r)) "all ten were checked, including replay")
     (is (empty? (:skipped r)))
-    (is (= ["invariants OK: I1 I2 I3 I4 I5 I6 I7 I8 I9 I10 hold"] (inv/report r)))))
+    (is (= ["invariants OK: I1 I2 I3 I4 I5 I6 I7 I8 I9 I10 I11 hold"] (inv/report r)))))
 
 (deftest without-handlers-replay-is-skipped-not-passed
   (paid-file!)
@@ -259,3 +259,30 @@
   (is (= #{:I10} (fired (check app/handlers))))
   (testing "the report names it"
     (is (re-find #"INVARIANT VIOLATIONS: 1" (first (inv/report (check app/handlers)))))))
+
+(deftest I11-detects-a-dead-tree
+  ;; A file waiting on its receive-file store effect is alive: the effect is live.
+  (let [r (rt)]
+    (db/in-tx [tx *ds*]
+      (let [a (compiler/compile-definition fbt/definition)]
+        (artifact/insert! tx a)
+        (kernel/create-tree! tx {:tree-id tree-id :artifact-id (:artifact-id a) :root-node-id "F1" :root-node-type "File"})
+        (kernel/submit-event! tx {:event-id "received" :tree-id tree-id :target-node-id "F1"
+                                  :event-type "FileReceived" :payload {:name "f" :batches []}})))
+    (kernel/drain! *ds* r)
+    (is (empty? (only inv/no-dead-trees :bound-ms 0)) "a live effect means the tree can still move"))
+  ;; The effect ends terminal without its completion ever reaching the node -- the
+  ;; shape the chaos harness found -- and nothing else is pending. Dead.
+  (sql! "UPDATE effect_instance SET status = 'FAILED' WHERE effect_name = 'file.writeReceive'")
+  (sql! "UPDATE state_node SET updated_at = now() - interval '1 hour' WHERE tree_id = ?" tree-id)
+  (testing "within the bound it is merely quiet"
+    (is (empty? (only inv/no-dead-trees :bound-ms (* 2 60 60 1000)))))
+  (let [vs (only inv/no-dead-trees)]
+    (is (= 1 (count vs)))
+    (is (re-find #"tree T is dead: root F1 is WRITING_RECEIVE_FILE, nothing pending or in flight" (:detail (first vs)))))
+  (is (= #{:I11} (fired (check))))
+  (testing "a parked event is a declared wait for an operator, not death"
+    (db/in-tx [tx *ds*]
+      (db/execute! tx ["INSERT INTO event_log (event_id, tree_id, target_node_id, event_type, status)
+                        VALUES ('parked', ?, 'F1', 'ReceiveFileWritten', 'PARKED')" tree-id]))
+    (is (empty? (only inv/no-dead-trees)))))

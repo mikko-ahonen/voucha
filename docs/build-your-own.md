@@ -60,6 +60,13 @@ Two claiming lessons that cost us real bugs:
   effects/events *created by* a transition are derived deterministically from the triggering
   event id. A crashed-and-retried processor then mints the same ids and collides harmlessly
   instead of duplicating work.
+- **Events addressed to one node must be claimed in receipt order.** `SKIP LOCKED` happily steps
+  over the row another worker is processing and hands the *next* event for the same node to a
+  second worker. We found this under contention: a rail's response was processed before the send
+  it answered, found no transition from the pre-send state, and was rejected -- consumed -- so
+  the node waited forever for an answer that had already been thrown away, with every invariant
+  intact. The claim must exclude an event while an older pending event targets the same node.
+  Untargeted aggregation events are order-independent by design and need no such rule.
 
 ## 3. Hierarchy: locks, constraints, counters
 

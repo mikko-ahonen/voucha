@@ -69,6 +69,12 @@ against any database at any moment — mid-chaos, after recovery, in CI.
   with pending events and no live worker lease.
 - **I10** Replay of every tree from its events reproduces its transition log exactly
   (states, patches, created ids, read-sets).
+- **I11** No dead tree: a tree whose root is not terminal has something that can still produce
+  an event -- a pending or parked event, a live effect, a scheduled timeout -- or it has changed
+  within the quiescence bound. (Added after T3 found a node waiting forever on a response that
+  had been consumed out of order, with I1-I10 all intact: the oracle needed liveness, and at
+  the tree level, because a node legitimately waits on its parent's command while siblings
+  move.)
 
 The checker returns violations as data; tests assert the list is empty, soak asserts it stays
 empty, production monitors (D13) raise it as events.
@@ -88,7 +94,7 @@ Without these, later tiers either cannot run or produce noise.
   adapter call; a live call reclaimed past it is still resolved safely for `retry-safe` and `query`,
   but a `manual` effect would be parked needlessly.
   Soak testing against a system with a known stranding bug measures the bug, not the system.
-- **`voucha.invariants`** (§3) as a library + `txsm check` CLI, with a test proving each
+- **`voucha.invariants`** (§3) — *done*, I11 added during T3 — as a library + `txsm check` CLI, with a test proving each
   invariant *fails* on a hand-corrupted database (a checker that cannot fail is not a checker).
 - **Workload generator** — *done* (`dev/voucha/workload.clj`): seeded trees from the reference
   profile (file/batch/transaction counts, rail mix, scripted decline / invalid-amount /
@@ -171,6 +177,15 @@ Faults the real deployment will see that no unit test produces. Injected by a pr
 
 Exit: every fault class, injected continuously for 10 minutes against the reference workload,
 ends with zero invariant violations and the workload complete.
+
+*Progress (2026-10-25):* faults are injected server-side without a proxy — workers connect as
+`voucha-<role>-<id>` so one role's backends can be `pg_terminate_backend`-ed, and worker flags
+hold a transaction at a seam, set session `lock_timeout`/`statement_timeout`, or starve the pool
+(`chaos_worker`, `chaos/terminate-backends!`, `:faults` schedule). `db_fault_test` covers
+terminations landing mid-commit, a lock-timeout storm, and pool exhaustion as short runs; the
+10-minute sustained runs belong to the nightly tier. Disk-full needs an external server. The
+first T3 run found a real kernel liveness bug — a response processed, and rejected, before the
+send it answered (D19) — and showed the oracle needed I11.
 
 ### T4 — Concurrency and contention
 
@@ -267,13 +282,15 @@ regardless of which tier produced it.
 
 In build order (each enables the next):
 
-1. `voucha.invariants` + `txsm check` + the corruption tests that prove it detects.
+1. ~~`voucha.invariants` + `txsm check` + the corruption tests that prove it detects.~~ Done.
 2. ~~The `DISPATCHING` lease and reclaim (correctness prerequisite).~~ Done.
 3. ~~Workload generator (seeded).~~ Done.
 4. ~~Chaos harness: multi-process orchestration, kill controller, invariant loop, seed and
    schedule recording.~~ Done (fault injection and DB preservation against an external server
    are next).
-5. Fault proxy integration (Toxiproxy) and server-side fault helpers.
+5. ~~Fault proxy integration (Toxiproxy) and server-side fault helpers.~~ Done server-side
+   (terminate-backends, session timeouts, pool starvation); no proxy needed for four of five
+   fault classes.
 6. Reference model for T1; property-test generators for plans, patches, definitions.
 7. Budget ledger and CI gating for T6.
 8. D14–D16 (tracked as design decisions; the formal layer lands last).

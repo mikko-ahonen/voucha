@@ -184,6 +184,23 @@ artifact, shrinking the unverified surface more per unit of work than any other 
 Expressiveness pressure (concept-review §4) is addressed by keeping code handlers available, not
 by growing the data form into a language.
 
+## D19. Events addressed to a node are processed in receipt order
+
+`claim-pending` never claims an event addressed to a node while an older event addressed to
+that node is still `RECEIVED` -- including one another worker is processing at that moment,
+whose row `SKIP LOCKED` would otherwise step over. Receipt order per target node is a guarantee,
+as it is for a queue. Bubbled (untargeted) aggregation events are order-independent by design
+(§31, D6) and are not ordered.
+
+Rationale: found by the chaos harness under contention (test plan T3, seed 505) and reproduced
+deterministically in `event_ordering_test`. A rail's response was processed before the send it
+answered, found no transition from the pre-send state, and was rejected -- consumed -- leaving
+the Attempt waiting forever with every invariant intact. The same shape exists for ack vs.
+completion and timeout vs. response. Ordering at the claim closes the whole class; the
+processing-side row-lock-and-recheck (§2 of the build guide) remains as the double-claim guard.
+A consequence worth knowing: a failing, retrying event blocks younger events for its node until
+it parks, which is the honest reading of "in order".
+
 ## D18. Inbound facts as a first-class primitive
 
 Generalize the Level-1 edge mechanism (claims frozen onto the event at `:event/before-submit`)

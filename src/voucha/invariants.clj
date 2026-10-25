@@ -268,17 +268,54 @@
                                  (pr-str (:actual d)) (pr-str (:expected d)))
                     :tree-id tree-id :node-id (:node-id d) :event-id (:triggering-event-id d)))))
 
+;; --- I11 liveness: no dead tree ------------------------------------------------------
+
+;; How long a tree may be quiescent -- nothing pending, nothing in flight -- while
+;; still unfinished, before the oracle calls it dead.
+(def default-quiescence-bound-ms (* 5 60 1000))
+
+(defn no-dead-trees
+  "I11: a tree whose root is not terminal must have *something* that can still
+  produce an event -- a pending event, a live effect (including one parked for an
+  operator), or a scheduled timeout. One that has none, and has not changed in
+  longer than the bound, is dead: no node in it will ever move again.
+
+  Found by the chaos harness: a response consumed before the send it answered
+  left an Attempt waiting forever with every other invariant intact. Checked at
+  the tree, not the node, because a node legitimately waits on its parent's
+  command while siblings are still moving."
+  [conn & {:keys [bound-ms] :or {bound-ms default-quiescence-bound-ms}}]
+  (mapv (fn [r] (violation :I11 (format "tree %s is dead: root %s is %s, nothing pending or in flight, quiet since %s"
+                                        (:tree_id r) (:root_node_id r) (:local_state r) (:quiet_since r))
+                           :tree-id (:tree_id r) :node-id (:root_node_id r)))
+        (db/execute! conn (into ["SELECT t.tree_id, t.root_node_id, root.local_state,
+                                         (SELECT MAX(n.updated_at) FROM state_node n WHERE n.tree_id = t.tree_id) AS quiet_since
+                                    FROM execution_tree t
+                                    JOIN state_node root ON root.tree_id = t.tree_id AND root.node_id = t.root_node_id
+                                   WHERE root.status <> ?
+                                     AND NOT EXISTS (SELECT 1 FROM event_log e
+                                                      WHERE e.tree_id = t.tree_id AND e.status IN (?,?))
+                                     AND NOT EXISTS (SELECT 1 FROM effect_instance x
+                                                      WHERE x.tree_id = t.tree_id AND x.status NOT IN (?,?,?,?))
+                                     AND NOT EXISTS (SELECT 1 FROM timeout_schedule s
+                                                      WHERE s.tree_id = t.tree_id AND s.status = 'PENDING')
+                                     AND (SELECT MAX(n.updated_at) FROM state_node n WHERE n.tree_id = t.tree_id) < ?"
+                                 node/status-terminal event/status-received event/status-parked]
+                                (concat (vec effect/terminal-statuses) [(cutoff bound-ms)])))))
+
 ;; --- all of it --------------------------------------------------------------------------
 
-(def invariant-ids [:I1 :I2 :I3 :I4 :I5 :I6 :I7 :I8 :I9 :I10])
+(def invariant-ids [:I1 :I2 :I3 :I4 :I5 :I6 :I7 :I8 :I9 :I10 :I11])
 
 (defn check-all
   "Run every invariant. Returns {:ok? bool :violations [..] :checked [..] :skipped [..]}.
 
-  Options: :handlers (enables I10), :dispatching-bound-ms (I5), :received-bound-ms (I9)."
-  [conn & {:keys [handlers dispatching-bound-ms received-bound-ms]
+  Options: :handlers (enables I10), :dispatching-bound-ms (I5), :received-bound-ms (I9),
+  :quiescence-bound-ms (I11)."
+  [conn & {:keys [handlers dispatching-bound-ms received-bound-ms quiescence-bound-ms]
            :or {dispatching-bound-ms default-dispatching-bound-ms
-                received-bound-ms default-received-bound-ms}}]
+                received-bound-ms default-received-bound-ms
+                quiescence-bound-ms default-quiescence-bound-ms}}]
   (let [violations (-> []
                        (into (declared-states conn))
                        (into (child-states-allowed conn))
@@ -289,10 +326,11 @@
                        (into (single-dispatch conn))
                        (into (unique-idempotency-keys conn))
                        (into (no-stale-events conn :bound-ms received-bound-ms))
-                       (into (if handlers (replay-fidelity conn handlers) [])))]
+                       (into (if handlers (replay-fidelity conn handlers) []))
+                       (into (no-dead-trees conn :bound-ms quiescence-bound-ms)))]
     {:ok? (empty? violations)
      :violations violations
-     :checked (if handlers invariant-ids (vec (butlast invariant-ids)))
+     :checked (if handlers invariant-ids (vec (remove #{:I10} invariant-ids)))
      :skipped (if handlers [] [:I10])}))
 
 (defn report

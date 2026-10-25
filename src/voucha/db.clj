@@ -12,11 +12,12 @@
 
 (defn pool
   "Build a pooled datasource. `spec` is {:jdbc-url .. :username .. :password ..}."
-  ^HikariDataSource [{:keys [jdbc-url username password max-pool-size]
+  ^HikariDataSource [{:keys [jdbc-url username password max-pool-size connection-timeout-ms]
                       :or {max-pool-size 10}}]
   (let [cfg (doto (HikariConfig.)
               (.setJdbcUrl jdbc-url)
               (.setMaximumPoolSize max-pool-size))]
+    (when connection-timeout-ms (.setConnectionTimeout cfg (long connection-timeout-ms)))
     (when username (.setUsername cfg username))
     (when password (.setPassword cfg password))
     (HikariDataSource. cfg)))

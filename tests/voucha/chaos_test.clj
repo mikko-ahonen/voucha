@@ -36,7 +36,7 @@
         r (run workload {:kernels 2 :dispatchers 2 :rails 1})]
     (is (:settled? r) (pr-str (:file-states r)))
     (is (empty? (:violations r)) "zero mid-run invariant violations")
-    (is (empty? (remove #(= :violations (:event %)) (:schedule r))) "nothing died, nothing was killed")
+    (is (empty? (remove #(contains? #{:violations :ready} (:event %)) (:schedule r))) "nothing died, nothing was killed")
     (is (empty? (get-in r [:verify :mismatches])) (pr-str (get-in r [:verify :mismatches])))
     (is (:ok? (get-in r [:verify :invariants])) (pr-str (get-in r [:verify :invariants :violations])))
     (is (:ok? r))))
@@ -59,8 +59,10 @@
     (is (:ok? r) (pr-str (dissoc r :logs :schedule)))))
 
 (deftest seeded-random-kills-with-respawn-still-complete-the-workload
-  (let [workload (w/generate 303 {:files 2 :batches [1 2] :transactions [1 3]})
-        plan (chaos/random-kill-plan 303 {:count 3 :every 12})
+  ;; Stepping starts once every worker is ready, so kills must come early and the
+  ;; workload must outlast them: a bigger file set, kills at steps 2, 4 and 6.
+  (let [workload (w/generate 303 {:files 3 :batches [2 3] :transactions [2 4]})
+        plan (chaos/random-kill-plan 303 {:count 3 :every 2})
         r (run workload {:kernels 2 :dispatchers 2 :rails 1 :kill-plan plan})]
     (is (= 3 (count (filter #(= :killed (:event %)) (:schedule r)))) "every planned kill happened")
     (is (= 3 (count (filter #(= :respawned (:event %)) (:schedule r)))) "and every victim was replaced")
@@ -68,4 +70,4 @@
     (is (empty? (:violations r)) (pr-str (:violations r)))
     (is (:ok? r) (pr-str (dissoc r :logs :schedule)))
     (testing "the result is reproducible from its seed: the plan is a pure function of it"
-      (is (= plan (chaos/random-kill-plan 303 {:count 3 :every 12}))))))
+      (is (= plan (chaos/random-kill-plan 303 {:count 3 :every 2}))))))

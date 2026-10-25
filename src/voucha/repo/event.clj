@@ -76,16 +76,29 @@
 (defn claim-pending
   "Claim up to `n` unprocessed events for this worker, skipping rows another
   worker already holds. DB-backed claiming is what lets runtime nodes scale
-  horizontally against one database (design 64)."
+  horizontally against one database (design 64).
+
+  Events addressed to one node are claimed in receipt order: an event is not
+  eligible while an older event for the same node is still pending -- including
+  one another worker is processing right now, whose row SKIP LOCKED would
+  otherwise simply step over. Without this, a response could be processed before
+  the send it answers, find no transition, and be rejected -- consumed -- leaving
+  the node waiting forever (event_ordering_test). Bubbled events carry no target
+  and are order-independent by design (design 31), so they are unaffected."
   [conn n]
   (mapv ->event
         (db/execute!
          conn
-         ["SELECT * FROM event_log
-            WHERE status = ?
-            ORDER BY received_at
+         ["SELECT * FROM event_log e
+            WHERE e.status = ?
+              AND NOT EXISTS (SELECT 1 FROM event_log o
+                               WHERE o.tree_id = e.tree_id
+                                 AND o.target_node_id = e.target_node_id
+                                 AND o.status = ?
+                                 AND (o.received_at, o.event_id) < (e.received_at, e.event_id))
+            ORDER BY e.received_at, e.event_id
             LIMIT ?
-            FOR UPDATE SKIP LOCKED" status-received n])))
+            FOR UPDATE SKIP LOCKED" status-received status-received n])))
 
 (defn mark!
   [conn event-id status]
