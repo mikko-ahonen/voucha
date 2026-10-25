@@ -104,3 +104,95 @@ Profiles are versioned Clojure libraries (git deps/jars) providing definition da
 profile's specs into the domain artifact, so artifacts are fully self-contained and content-addressed —
 a profile upgrade is a domain recompile producing a new `artifact_id`. The runtime never resolves profiles;
 `txsm profiles` lists profiles from compiled artifacts.
+
+---
+
+Decisions D13–D18 were taken 2026-10-25 from the review of the verification-oriented programming
+concept against this system ([concept-review.md](../concept-review.md)). They are additive on the
+verification side; none changes the kernel's transactional core, lock discipline, effect lifecycle,
+or determinism zones, which the review found aligned with the concept. All are post-MVP.
+
+## D13. Declared properties, checked by runtime monitors
+
+The artifact gains a `:properties` section: invariants over the store ("no live effect under a
+terminal node", "no non-terminal child under a terminal parent") and temporal properties over
+histories ("reserved liquidity is eventually released or flagged", "an effect in `DISPATCHING`
+longer than T is stuck"). The compiler validates them against the declared machine; a monitor
+process evaluates them as queries over `state_node`, `effect_instance` and `node_transition_log`,
+on a schedule and on demand. A violation is recorded as an event addressed at the offending node
+(and surfaced by `why-stuck`/metrics), never silently logged.
+
+Rationale: monitors are the one verification technique that observes what the database actually
+contains, so they catch the model/backend gap that static checks cannot (concept-review §1, §7).
+Today's consistency checks are ad hoc; declaring them with the profile versions them with it. The
+known `DISPATCHING` recovery gap becomes a declared liveness property that fires, not a note in a
+document. Properties are declarative only (same vocabulary stance as D2); arbitrary predicate
+monitors are deferred.
+
+## D14. Liveness checks in the compiler
+
+Beyond reachability from the initial state (§35), the compiler rejects a definition in which: a
+non-terminal state cannot reach any terminal state; an awaited event has no producer (no effect
+declares it as a dispatch/ack/completion/failure/timeout event and no transition emits it); or an
+effect's failure or timeout event is routed to no transition from any state that can hold that
+effect. Stuck-by-construction is a compile error.
+
+Rationale: two modelling mistakes made while building the payment-engine example were caught by
+the runtime (rejected events) rather than the compiler; both are detectable statically. This is the
+cheapest realization of the concept's "by construction" strategy, at the layer where it applies.
+
+## D15. Formal-model export from the artifact
+
+`txsm export-model` generates a protocol-level model (states, transitions, bubbling routes,
+aggregation constraints, effect outcome events) from a compiled artifact for an external model
+checker — P first, TLA+ as a second target — together with a template of safety properties derived
+from D13. The model is generated, never hand-maintained, and stamped with the `artifact_id` it was
+derived from.
+
+Rationale: the reference engine's hand-written P model found a real protocol bug but was kept in
+sync only by discipline. The artifact is already a canonical, content-addressed semantic
+representation; generating the model from it removes drift. Scope is explicitly the application
+and protocol layers — the storage-coupled runtime is verified by test, monitors and exposure
+(concept-review §1), and the export must not imply otherwise.
+
+## D16. In-memory simulation executor
+
+A second executor runs a compiled artifact plus its handlers without a database: an in-memory node
+tree, an event queue with a controllable scheduler, and scripted fake adapters. It explores event
+interleavings and injected effect outcomes (including unknowns) exhaustively or by random search,
+checking D13 properties and plan validity on every step. Handler purity (D9) is what makes this
+sound: the same handler code runs in simulation and in the kernel.
+
+Rationale: the interception facility makes one interleaving deterministic per test; a simulator
+explores many. This is model checking of the application model as authored, complementary to
+(not a replacement for) the database-backed runtime tests, which remain the only evidence about the
+runtime itself.
+
+## D17. Declarative handler tier
+
+Simple handlers may be authored as data rather than code: a plan template with payload/data
+bindings and a single branching construct (match on a bound value → alternative plans). The
+compiler checks each alternative lands in the declared target state, emits only declared events,
+and requests only permitted effects — moving those checks from runtime plan validation (§31, §65)
+to compile time. Code handlers remain for algorithmic logic and stay the pinned, versioned escape
+hatch (as D2's guard functions and the Level-2 policies already are).
+
+Rationale: most of the payment-engine example's 37 handlers patch a few fields, branch on one
+value, and emit an event or effect. Expressing those as data moves them inside the verified
+artifact, shrinking the unverified surface more per unit of work than any other item here.
+Expressiveness pressure (concept-review §4) is addressed by keeping code handlers available, not
+by growing the data form into a language.
+
+## D18. Inbound facts as a first-class primitive
+
+Generalize the Level-1 edge mechanism (claims frozen onto the event at `:event/before-submit`)
+into **facts**: external truth that enters the system is recorded on the event, before and
+independent of any deterministic decision that reads it, and is the only form in which the kernel
+sees the outside world's current state. Facts are I/O-zone products (ingress, callbacks, timers)
+with a declared source; the deterministic zone reads them from the event, never from the world.
+
+Rationale: effects give the model an explicit outbound boundary; it had no explicit inbound one,
+and the determinism split that fell out of authorization — I/O at the edge, pure decision inside,
+frozen input recorded — is general (concept-review §2). Making it a primitive lets the compiler
+check that no transition reads external state it was not handed, and lets replay reproduce
+decisions from recorded facts alone.

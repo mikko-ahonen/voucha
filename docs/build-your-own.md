@@ -94,6 +94,36 @@ type. Crucially: an aggregation event that does not *yet* satisfy the parent's c
 and the counters still advanced. If you treat it as a rejection, every batch of N children
 generates N−1 spurious errors.
 
+**Concurrent siblings.** Nothing above serializes a batch: claiming is per event, so many
+workers process children of one parent in parallel. The actual concurrency boundary is the
+parent row, and the lock mode decides which side of it a transition falls on. Read-only
+transitions take `FOR SHARE`, and share locks do not block each other — those children overlap
+freely. Transitions that change membership of a counted state take `FOR UPDATE` and queue,
+each holding the parent until its commit — so batch throughput is bounded by the parent-lock
+hold time of counter-writing hops. Three rules follow:
+
+- **Count milestones, not every hop.** Every counted state adds a serialization point to every
+  child transition entering or leaving it. Let counters watch only the states the parent
+  genuinely aggregates over (usually terminal ones), and the hot path stays share-locked and
+  parallel.
+- **Order-independence becomes a rule, not a preference.** Sibling events process in arbitrary
+  order, and the event that finally satisfies the parent's aggregate is whichever bubble
+  happens to arrive after the counters line up. The parent's transition must derive everything
+  from its own counters and state — never from the payload of "the last child's" event,
+  because under concurrency there is no meaningful last child.
+- **Contention shows up as lock timeouts, and that is fine.** Set a short lock timeout so a
+  child blocked on a busy parent fails fast, and pair it with leave-for-the-next-pass retry
+  (§6): a sibling's held lock is transient, and a tight-loop retry burns the whole attempt
+  budget against it.
+
+Note what concurrency does *not* add: deadlocks. Siblings never lock each other (a transition
+locks only ancestors), so more workers means more queueing on the parent, never a cycle —
+provided the ordering rules stay universal. When the last two children complete together, the
+parent lock plus the event-row recheck already guarantee the aggregate transition fires exactly
+once; the loser's bubble becomes an ignore. And if this is more machinery than the workload
+deserves, the honest alternative is to partition the queue so one worker owns each family —
+serial and simple, sufficient for small batches; the rules above are for when it isn't.
+
 ## 4. Effects: intents, dispatchers, and honest uncertainty
 
 Never perform I/O inside the kernel transaction. A transition that wants an external call or a
@@ -200,6 +230,11 @@ the harness alongside the engine:
   row lock — assert the *blocking* with a lock timeout, not just the end state); two workers
   claiming one event (exactly one checkpoint); late outcome against a cancelled effect
   (refused); child re-entering/leaving counted states (counters stay truthful).
+- If siblings run concurrently, two more: the last N children completing together (the parent's
+  aggregate transition fires exactly once, counters sum to N, the losing bubbles become
+  ignores); and two share-locking siblings *genuinely overlapping* — hold one open at a seam
+  and drive the other through — because otherwise your "parallel" path may silently be serial
+  and you will discover it as a throughput incident, not a test failure.
 
 ## 9. Build order
 
