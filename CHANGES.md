@@ -41,6 +41,11 @@
   sequences and seeded random plans are driven through both, and every node and outcome must
   agree; plus seeded fuzzing of the patch vocabulary round trip and a table of breaking compiler
   mutations each named by the compiler.
+- Performance budgets (`docs/testing/budgets.edn`) gated in the test suite, a benchmark harness
+  (`voucha.bench`) and a trend ledger (`clojure -X:test voucha.bench/record!`). Decoded artifacts
+  are cached by their content-addressed id -- the kernel no longer transfers and re-parses the
+  profile on every event -- and the receipt-order claim probe has a composite index for large
+  backlogs.
 - Stranded-effect reclaim: an effect left in DISPATCHING past the dispatcher lease (a dispatcher that
   died between the adapter call and recording the outcome) is resolved by its uncertainty policy --
   retried under its idempotency key, queried, or parked -- never re-dispatched blindly.

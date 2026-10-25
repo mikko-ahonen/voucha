@@ -1,0 +1,17 @@
+;; Performance budgets (test plan T6). `tests/voucha/budget_test.clj` gates the suite on
+;; these; `clojure -X:test voucha.bench/record!` appends precise numbers to the ledger.
+;;
+;; Measured in-process against an embedded PostgreSQL, *inside the test suite* -- a cold
+;; JVM, other tests before and after. Budgets are baselines under exactly those
+;; conditions, with a generous tolerance: the gate exists to catch gross regressions,
+;; not drift (drift is what the ledger's trend is for).
+;;
+;; Known: the backlog-drain figure is extremely sensitive to JIT warm-up -- ~15 events/s
+;; cold in-suite, ~50 in a JVM that had already drained a few hundred events. The
+;; in-suite number is the one gated here; understanding the cold cost is a T6 profiling
+;; item (see the plan). Baselines from 2026-10-25, after the artifact cache.
+{:throughput-events-per-s {:budget 35  :tolerance 0.5 :unit :events-per-s}
+ :fanout-events-per-s     {:budget 35  :tolerance 0.5 :unit :events-per-s}
+ :backlog-events-per-s    {:budget 14  :tolerance 0.5 :unit :events-per-s}
+ :invariant-check-ms      {:budget 40  :tolerance 0.5 :unit :ms}
+ :replay-check-ms         {:budget 160 :tolerance 0.5 :unit :ms}}

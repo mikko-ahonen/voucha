@@ -253,6 +253,24 @@ yesterday.
 Exit: budgets exist for every metric above, CI enforces them, and three releases have passed
 without an unexplained regression.
 
+*Progress (2026-10-25):* `dev/voucha/bench.clj` measures five robust metrics in-process —
+kernel throughput on a seeded file, hot-parent fan-out (200 children folding counters into one
+row), event-pipeline overhead draining a 1,500-event backlog, the invariant checker's cost, and
+replay's cost. Budgets are data in `docs/testing/budgets.edn`; `budget_test` gates the suite
+(and so CI) with a deliberately generous tolerance (run-to-run noise on one machine is about
+±30%); `clojure -X:test voucha.bench/record!` appends precise numbers to
+`docs/testing/results/bench-ledger.md` with the commit measured. The first run paid for the
+tier at once: backlog drain was 17 events/s — the kernel transferred and re-parsed the whole
+profile's EDN artifact on every event. Artifacts are content-addressed, so decoded artifacts
+are now cached by id with no round trip; every metric improved. The D19 receipt-order probe
+also gained a composite index for large backlogs. The same first runs taught a lesson about the
+gate itself: the backlog figure swings from ~15 events/s cold in-suite to ~50 in a JVM that had
+already drained a few hundred events, so budgets are baselined under the gate's own (cold,
+in-suite) conditions and the warm number is not what is enforced. Still ahead for T6 proper:
+profile the cold per-event cost (JIT vs. database round trips -- an isolated rejected event
+costs ~10 ms, a claim ~11 ms, yet the loop runs at ~70 ms/event cold), and the scale series
+(10⁵ nodes, depth cost, lock-hold profiles) as a nightly job on the chaos harness.
+
 ### T7 — Upgrades and operations
 
 - **Schema migration with in-flight trees**: a workload mid-flight, migrate (every migration in
@@ -304,7 +322,7 @@ In build order (each enables the next):
    (terminate-backends, session timeouts, pool starvation); no proxy needed for four of five
    fault classes.
 6. ~~Reference model for T1; property-test generators for plans, patches, definitions.~~ Done.
-7. Budget ledger and CI gating for T6.
+7. ~~Budget ledger and CI gating for T6.~~ Done (the nightly scale series remains).
 8. D14–D16 (tracked as design decisions; the formal layer lands last).
 
 ## 7. What is deliberately out of scope here
