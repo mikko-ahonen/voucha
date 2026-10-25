@@ -23,6 +23,14 @@
 - Callback correlation by `correlation_key` for integrations that return no request id.
 - Java SDK: `@Transition` annotations and a fluent plan builder over the same core.
 - Replay: audit, deterministic verification, and investigation ("why was this valid?").
+- Invariant oracle (`voucha.invariants`, `txsm check`): ten store-level invariants every database must
+  satisfy at any instant -- declared states, child-state allowances, counters vs. live children, no live
+  effect under a terminal node, no effect stranded in DISPATCHING, event/checkpoint agreement, single
+  dispatch for query/manual effects, unique idempotency keys, no stale events, replay fidelity -- each
+  with a test proving it detects a hand-corrupted database.
+- Stranded-effect reclaim: an effect left in DISPATCHING past the dispatcher lease (a dispatcher that
+  died between the adapter call and recording the outcome) is resolved by its uncertainty policy --
+  retried under its idempotency key, queried, or parked -- never re-dispatched blindly.
 - Inspection, chain views, Graphviz export, determinism linting, health metrics, and the `txsm` CLI.
 - Test harness with scripted fake effect and store adapters.
 - `txsm dev`: kernel, dispatchers, embedded PostgreSQL, fake adapters for every effect lacking a real

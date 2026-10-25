@@ -31,7 +31,7 @@ Every serious defect we found was in the runtime, not in a handler or a machine 
 lock-discipline deadlocks, a plan landing outside its declared target and invalidating the lock
 mode chosen before the handler ran, increment-only counters double-counting, a cancelled effect
 resurrected by a late adapter answer, two workers processing one event, and effects stranded in
-`DISPATCHING` when a dispatcher dies mid-call (still open).
+`DISPATCHING` when a dispatcher dies mid-call (since closed by a lease: `dispatcher/reclaim-stranded!`).
 
 In a months-old kernel this is expected, and it does not refute the thesis — databases and
 TP monitors had the same bugs once. What it does establish is the shape of the cost: restricting
@@ -138,7 +138,8 @@ that facility is not a nice-to-have but the means by which the runtime earns tru
 The proposal lists runtime monitors fourth of five strategies. The cheapest, highest-yield
 verification we have is cross-entity invariant queries over the actual store — terminal parents
 with live children, live effects under terminal nodes, effects dispatching longer than any call
-could take; the open `DISPATCHING` gap is precisely a liveness-monitor finding. Monitors are the
+could take; the `DISPATCHING` gap was precisely a liveness-monitor finding -- oracle invariant I5 is
+what now detects it, and the lease-based reclaim is what resolves it. Monitors are the
 one technique that catches the model/backend gap from §1, because they observe what the
 database contains rather than what the model says. Promote them to the first thing built after
 the runtime.

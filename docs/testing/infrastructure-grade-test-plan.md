@@ -42,7 +42,9 @@ checks. Known gaps against §1:
 - No performance budgets; one scale print-out (150 children) with no assertion.
 - No upgrade tests beyond artifact coexistence; no schema migration against in-flight trees.
 - Invariants are checked in individual tests, not continuously by an oracle.
-- An open correctness gap: a `DISPATCHING` effect whose dispatcher died is never re-claimed.
+- ~~An open correctness gap: a `DISPATCHING` effect whose dispatcher died is never re-claimed.~~
+  Closed under T0: `updated_at` is the dispatcher lease, and `reclaim-stranded!` resolves an aged
+  DISPATCHING effect by its uncertainty policy (`stranded_effect_test`).
 
 ## 3. The oracle: the invariant set
 
@@ -79,8 +81,12 @@ Each tier lists what it needs, what it tests, and its exit criterion. Cadences a
 
 Without these, later tiers either cannot run or produce noise.
 
-- **Fix the `DISPATCHING` gap**: a lease (claimed-at + worker id, with a heartbeat or a bound)
-  on dispatching effects, and a reclaim path that resolves by the effect's uncertainty policy.
+- **Fix the `DISPATCHING` gap** — *done*: `updated_at` is the lease (renewed on claim, so two
+  reclaimers cannot take one effect), `dispatcher/reclaim-stranded!` records the lost call as an
+  ERROR attempt and resolves by the effect's uncertainty policy, and `run-once!` reports
+  `:reclaimed`. The lease (`:dispatcher {:lease-ms ..}`, default 5 min) must exceed any legitimate
+  adapter call; a live call reclaimed past it is still resolved safely for `retry-safe` and `query`,
+  but a `manual` effect would be parked needlessly.
   Soak testing against a system with a known stranding bug measures the bug, not the system.
 - **`voucha.invariants`** (§3) as a library + `txsm check` CLI, with a test proving each
   invariant *fails* on a hand-corrupted database (a checker that cannot fail is not a checker).
@@ -249,7 +255,7 @@ regardless of which tier produced it.
 In build order (each enables the next):
 
 1. `voucha.invariants` + `txsm check` + the corruption tests that prove it detects.
-2. The `DISPATCHING` lease and reclaim (correctness prerequisite; ticketed).
+2. ~~The `DISPATCHING` lease and reclaim (correctness prerequisite).~~ Done.
 3. Workload generator (seeded).
 4. Chaos harness: multi-process orchestration, kill/fault controller, invariant loop, seed
    and schedule recording, database preservation on failure.

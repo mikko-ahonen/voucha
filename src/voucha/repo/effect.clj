@@ -173,6 +173,29 @@
             LIMIT ?
             FOR UPDATE SKIP LOCKED" status-dispatched now n])))
 
+(defn claim-stranded!
+  "Claim effects left in DISPATCHING past the lease: a dispatcher died between
+  the adapter call and recording its outcome, so nothing else will ever look at
+  them (design 27, decision D8).
+
+  `updated_at` is the lease. A claim renews it, so two reclaimers cannot take
+  the same effect, and a call still in progress is never mistaken for a dead one
+  within the lease. The status stays DISPATCHING: it is the honest state until
+  the uncertainty policy decides what the lost call means."
+  [conn cutoff n]
+  (mapv ->effect
+        (db/execute!
+         conn
+         ["UPDATE effect_instance SET updated_at = now()
+            WHERE effect_instance_id IN (
+              SELECT effect_instance_id FROM effect_instance
+               WHERE status = ? AND updated_at < ?
+               ORDER BY updated_at
+               LIMIT ?
+               FOR UPDATE SKIP LOCKED)
+            RETURNING *"
+          status-dispatching cutoff n])))
+
 (def ^:private not-terminal-clause
   "Every write that moves an effect must refuse a terminal one.
 

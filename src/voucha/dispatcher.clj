@@ -27,6 +27,12 @@
 (def ^:private default-backoff-ms 500)
 (def ^:private max-dispatch-attempts 5)
 
+;; How long an effect may sit in DISPATCHING before it is presumed to belong to a
+;; dead dispatcher. Must exceed any legitimate adapter call: an effect reclaimed
+;; while its call is still in progress is resolved by policy regardless -- safe
+;; for retry-safe and query, but a manual effect would be parked needlessly.
+(def ^:private default-lease-ms (* 5 60 1000))
+
 (defn- now [] (Instant/now))
 
 (defn- backoff-at
@@ -206,6 +212,36 @@
                                         :error-detail (:error result)}))
           (resolve-uncertain! ds runtime spec effect (:error result))))))
 
+(defn reclaim-stranded!
+  "Resolve effects a dead dispatcher left in DISPATCHING (test plan T0 §6.2).
+
+  DISPATCHING is the honest 'we may have sent it' state, and before this nothing
+  ever re-claimed it: not dispatch (CREATED/DISPATCH_FAILED), not reconciliation
+  (DISPATCHED), not completion timeouts (DISPATCHED/ACKNOWLEDGED). A dispatcher
+  that died mid-call stranded its effect until an operator noticed.
+
+  Reclaiming never re-dispatches blindly. The lost call is recorded as an ERROR
+  attempt, and the effect goes through exactly the policy resolution an adapter
+  throw gets (design 29, D8): retry-safe schedules a retry under the idempotency
+  key, query asks the external system, manual parks it for an operator."
+  ([ds runtime] (reclaim-stranded! ds runtime (get-in runtime [:dispatcher :batch-size] 50)))
+  ([ds runtime n]
+   (let [lease (get-in runtime [:dispatcher :lease-ms] default-lease-ms)
+         cutoff (Timestamp/from (.minusMillis (now) (long lease)))
+         stranded (db/in-tx [tx ds] (effect/claim-stranded! tx cutoff n))]
+     (doseq [e stranded]
+       (let [spec (db/in-tx [tx ds] (compiler/effect-spec (specs-for tx e) (:effect-name e)))
+             attempt-no (inc (:retry-count e))
+             error "dispatcher lost mid-call: outcome never recorded"]
+         (db/in-tx [tx ds]
+           (effect/record-attempt! tx {:attempt-id (codec/sha256 (str (:effect-instance-id e) ":" attempt-no))
+                                       :effect-instance-id (:effect-instance-id e)
+                                       :attempt-no attempt-no
+                                       :status "ERROR"
+                                       :error-detail error}))
+         (resolve-uncertain! ds runtime spec e error)))
+     (count stranded))))
+
 ;; --- the dispatcher loop --------------------------------------------------------
 
 (defn- reconcile-uncertain!
@@ -370,10 +406,12 @@
        (count timed-out)))))
 
 (defn run-once!
-  "One full turn of the outside world: dispatch ready effects, fire due
-  transition and effect timeouts, drain the outbox."
+  "One full turn of the outside world: reclaim effects a dead dispatcher left
+  mid-call, dispatch ready effects, fire due transition and effect timeouts,
+  drain the outbox."
   [ds runtime]
-  {:dispatched (dispatch-once! ds runtime)
+  {:reclaimed (reclaim-stranded! ds runtime)
+   :dispatched (dispatch-once! ds runtime)
    :timeouts (fire-due-timeouts! ds)
    :effect-timeouts (fire-effect-timeouts! ds)
    :outbox (drain-outbox! ds runtime)})

@@ -125,7 +125,8 @@ on a schedule and on demand. A violation is recorded as an event addressed at th
 Rationale: monitors are the one verification technique that observes what the database actually
 contains, so they catch the model/backend gap that static checks cannot (concept-review §1, §7).
 Today's consistency checks are ad hoc; declaring them with the profile versions them with it. The
-known `DISPATCHING` recovery gap becomes a declared liveness property that fires, not a note in a
+former `DISPATCHING` recovery gap (closed by the dispatcher lease, test plan T0) is the model: oracle
+invariant I5 detects it, and under D13 it becomes a declared liveness property that fires, not a note in a
 document. Properties are declarative only (same vocabulary stance as D2); arbitrary predicate
 monitors are deferred.
 

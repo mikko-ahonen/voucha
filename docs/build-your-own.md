@@ -167,10 +167,15 @@ Two integrity rules we only got right after finding the holes:
   an effect that may already have reached the external system is closed but flagged
   `requires-operator`, because the work may still exist out there.
 
-Known gap worth designing for up front: nothing in the basic lifecycle re-claims a
-`DISPATCHING` effect whose dispatcher died mid-call. The node makes no false progress (the
-guarantee that matters), but auto-recovery needs a lease/heartbeat on dispatching effects or an
-operator sweep.
+Design the lease up front: nothing in the basic lifecycle otherwise re-claims a `DISPATCHING`
+effect whose dispatcher died mid-call. The node makes no false progress (the guarantee that
+matters), but the work is lost until someone looks. The cheap, correct answer: treat the row's
+`updated_at` as a lease renewed on claim; a DISPATCHING row older than the lease belongs to a dead
+dispatcher. Reclaim it by recording the lost call and handing it to the *same* uncertainty-policy
+resolution an adapter throw gets -- never by re-dispatching. Size the lease above any legitimate
+call; a live call reclaimed past it is still safe under retry-safe and query, only a manual effect
+would be parked needlessly. And put the stranded condition in your invariant checker, so the gap can
+never silently reopen.
 
 ## 5. Timeouts are two different things
 

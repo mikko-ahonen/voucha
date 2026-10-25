@@ -281,6 +281,12 @@ takes DISPATCHED/ACKNOWLEDGED. So a dispatcher that dies mid-dispatch strands th
 acts. The node makes no false progress (the guarantee that matters), but auto-recovery of a stranded
 DISPATCHING effect is a real gap for Phase D's hard-kill drills.
 
+*Resolved (2026-10-25, test plan T0):* `effect/claim-stranded!` treats `updated_at` as a lease on
+DISPATCHING rows; `dispatcher/reclaim-stranded!` records the lost call as an ERROR attempt and hands the
+effect to the same uncertainty-policy resolution an adapter throw gets. Oracle invariant I5 detects a
+stranded effect; `stranded_effect_test` proves reclaim for all three policies and that a row within its
+lease is left alone.
+
 ### Phase C — Level-2 Decide tier (deterministic policy in the kernel) ✅
 
 - The `policy` contract (`voucha.policy`, core): a profile *declares* a policy by name, version and
