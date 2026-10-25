@@ -135,6 +135,18 @@ processes; and seeded random kills with respawn.
 
 Exit: 10⁵ generated sequences with zero divergences; CI runs 10³ per PR.
 
+*Progress (2026-10-25):* `dev/voucha/model.clj` is the reference model — same artifact, same
+handlers, same constraint evaluator and patch vocabulary; no database, no locks, no dispatcher.
+It mirrors target resolution and bubbling, ignore-vs-reject, plan validation, the order
+identifiers are minted (cascade order depends on it), counter folding, cancellation on
+terminality, retry-then-park, duplicate node ids, and the D19 receipt-order guard.
+`conformance_test` drives seeded random event sequences through both and compares every node
+and every outcome after each event; a second property installs a handler returning seeded
+random plans (right ones and each kind of wrong one) so plan validation is fuzzed on both sides.
+`patch_fuzz_test` round-trips 200 seeded patch programs and refuses everything outside the
+vocabulary; `compiler_mutation_test` is a 20-row table of breaking mutations, each named by the
+compiler. The exit volume (10⁵ sequences) is a nightly job; per-PR runs are smaller.
+
 ### T2 — Crash everywhere
 
 The kill drill, parametrized across all crash points instead of one.
@@ -291,7 +303,7 @@ In build order (each enables the next):
 5. ~~Fault proxy integration (Toxiproxy) and server-side fault helpers.~~ Done server-side
    (terminate-backends, session timeouts, pool starvation); no proxy needed for four of five
    fault classes.
-6. Reference model for T1; property-test generators for plans, patches, definitions.
+6. ~~Reference model for T1; property-test generators for plans, patches, definitions.~~ Done.
 7. Budget ledger and CI gating for T6.
 8. D14–D16 (tracked as design decisions; the formal layer lands last).
 

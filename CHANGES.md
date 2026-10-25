@@ -37,6 +37,10 @@
   longer be processed -- and rejected -- before the send it answers (D19).
 - Invariant I11 (no dead tree): a tree that is unfinished yet has nothing pending or in flight
   and has been quiet past a bound is reported, closing the liveness blind spot of I1-I10.
+- Kernel conformance against an in-memory reference model (`voucha.model`): seeded random event
+  sequences and seeded random plans are driven through both, and every node and outcome must
+  agree; plus seeded fuzzing of the patch vocabulary round trip and a table of breaking compiler
+  mutations each named by the compiler.
 - Stranded-effect reclaim: an effect left in DISPATCHING past the dispatcher lease (a dispatcher that
   died between the adapter call and recording the outcome) is resolved by its uncertainty policy --
   retried under its idempotency key, queried, or parked -- never re-dispatched blindly.
