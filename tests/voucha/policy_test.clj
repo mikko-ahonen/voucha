@@ -181,7 +181,8 @@
       (kernel/submit-event! tx {:event-id "anon:written" :tree-id "T" :target-node-id "F1"
                                 :event-type "ReceiveFileWritten"}))
     (kernel/drain! *ds* rt)
-    (is (= "PROCESSING_BATCHES" (state-of "F1")) "an unguarded transition needs no actor")))
+    (is (= "WRITING_RESULT_FILE" (state-of "F1"))
+        "an unguarded transition needs no actor (the empty file then moves itself on)")))
 
 ;; --- the compiler pins and validates the declaration --------------------------
 

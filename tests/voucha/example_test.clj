@@ -136,3 +136,29 @@
     (is (= "TX_COMPLETED" (state-of "B1-T1")) "the valid transaction paid")
     (is (= "TX_FAILED" (state-of "B1-T2")) "the zero-amount transaction failed validation")
     (is (= "BATCH_COMPLETED" (state-of "B1")) "a batch completes even with a failed transaction")))
+
+(deftest a-batch-whose-every-transaction-fails-still-completes
+  ;; Found by the simulator (D16): with nothing left to pay, no settle event would
+  ;; ever arrive, and the batch -- then the file -- waited forever with every
+  ;; invariant intact.
+  (new-tree!)
+  (let [r (rt)]
+    (receive-file! [{:batch-id "B1" :transactions [{:tx-id "B1-T1" :amount 0 :payment-type "SML"}
+                                                   {:tx-id "B1-T2" :amount 0 :payment-type "IP"}]}])
+    (is (= "FILE_COMPLETED" (drive! *ds* r)))
+    (is (= "TX_FAILED" (state-of "B1-T1")))
+    (is (= "TX_FAILED" (state-of "B1-T2")))
+    (is (= "BATCH_COMPLETED" (state-of "B1")) "released and credited with nothing paid")))
+
+(deftest an-empty-file-and-an-empty-batch-complete
+  (new-tree!)
+  (let [r (rt)]
+    (receive-file! [{:batch-id "B1" :transactions []}])
+    (is (= "FILE_COMPLETED" (drive! *ds* r)))
+    (is (= "BATCH_COMPLETED" (state-of "B1"))))
+  (tdb/clean-db
+   (fn []
+     (new-tree!)
+     (let [r (rt)]
+       (receive-file! [])
+       (is (= "FILE_COMPLETED" (drive! *ds* r)) "a file with no batches has nothing to wait for")))))

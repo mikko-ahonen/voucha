@@ -74,7 +74,18 @@
     :missing-initial-state]
    ["a node type that may contain an unknown type"
     #(update-in % [:node-types "File" :may-contain] conj "Ghost")
-    :unknown-node-type]])
+    :unknown-node-type]
+   ;; decision D14: stuck-by-construction
+   ["a non-terminal state with no path to a terminal"
+    #(-> % (update-in [:node-types "Attempt" :states] conj "ATTEMPT_LIMBO")
+           (update :transitions conj {:node-type "Attempt" :from "ATTEMPT_NEW" :on "AttemptFailed"
+                                      :to "ATTEMPT_LIMBO" :handler 'attempt/failed}))
+    :dead-end-state]
+   ["an effect outcome no reachable transition consumes"
+    #(update % :transitions (fn [ts] (vec (remove (fn [t] (and (= "Transaction" (:node-type t))
+                                                                (= "TransactionFcmFailed" (:on t))))
+                                                  ts))))
+    :unrouted-effect-outcome]])
 
 (deftest the-reference-definition-compiles
   (is (empty? (codes fbt/definition))))

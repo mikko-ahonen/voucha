@@ -12,6 +12,7 @@
     txsm send-event submit an event to a node
     txsm replay     reconstruct or verify past execution
     txsm check      run the invariant oracle over the whole database
+    txsm export-model  write a P model skeleton of a compiled definition
 
   Commands that read a tree read its *pinned* artifact, so `inspect` on an old
   tree explains it under the rules that actually governed it."
@@ -23,6 +24,7 @@
             [voucha.db :as db]
             [voucha.graph :as graph]
             [voucha.inspect :as inspect]
+            [voucha.export-p :as export-p]
             [voucha.invariants :as invariants]
             [voucha.kernel :as kernel]
             [voucha.replay :as replay]
@@ -195,6 +197,17 @@
     (doseq [line (invariants/report result)] (println line))
     (when-not (:ok? result) (System/exit 1))))
 
+(defn cmd-export-model
+  "txsm export-model <ns/definition-var> [<out-file>] -- a P model skeleton (D15)."
+  [[definition-sym out-file]]
+  (when-not definition-sym
+    (throw (ex-info "usage: txsm export-model <ns/definition-var> [<out-file>]" {:type ::usage})))
+  (let [artifact (compiler/compile-definition (load-definition definition-sym))
+        src (export-p/generate artifact)]
+    (if out-file
+      (do (spit out-file src) (println (format "wrote %s (artifact %s)" out-file (subs (:artifact-id artifact) 0 16))))
+      (println src))))
+
 (def commands
   {"init" cmd-init
    "dev" cmd-dev
@@ -208,7 +221,8 @@
    "send-event" cmd-send-event
    "replay" cmd-replay
    "verify" cmd-verify
-   "check" cmd-check})
+   "check" cmd-check
+   "export-model" cmd-export-model})
 
 (defn -main
   [& args]

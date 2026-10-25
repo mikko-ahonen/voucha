@@ -18,7 +18,8 @@
 
   What it leaves out: persistence, concurrency, dispatchers, timeouts, outbox,
   checkpoints. Those are the kernel's own, tested elsewhere."
-  (:require [voucha.compiler :as compiler]
+  (:require [voucha.codec]
+            [voucha.compiler :as compiler]
             [voucha.constraint :as constraint]
             [voucha.facts :as facts]
             [voucha.patch :as patch]
@@ -28,6 +29,7 @@
 (def status-active "ACTIVE")
 (def status-terminal "TERMINAL")
 (def effect-cancelled "CANCELLED")
+(def ^:private effect-terminal #{"CANCELLED" "COMPLETED" "FAILED"})
 
 (defn- initial-data [] {:child-count 0 :counters {}})
 
@@ -68,7 +70,7 @@
   (let [children (filter #(= node-id (:parent-node-id %)) (vals (:nodes m)))]
     (into #{node-id} (mapcat #(subtree-ids m (:node-id %)) children))))
 
-(defn- live-effect? [e] (not= effect-cancelled (:status e)))
+(defn live-effect? [e] (not (contains? effect-terminal (:status e))))
 
 (defn- outstanding-effects [m node-id]
   (let [subtree (subtree-ids m node-id)]
@@ -141,7 +143,7 @@
         n-effects (+ (count (:call p)) (count (:store p)))
         ;; ids, in the kernel's order: one per effect, the transition id, one outbox
         ;; row per effect, the timeout, then one per emitted event.
-        _ (dotimes [_ n-effects] (facts/next-id facts*))
+        effect-ids (vec (repeatedly n-effects #(facts/next-id facts*)))
         _ (facts/next-id facts*)
         _ (dotimes [_ n-effects] (facts/next-id facts*))
         _ (when (:timeout p) (facts/next-id facts*))
@@ -175,8 +177,10 @@
             (update m :effects #(mapv (fn [e] (if (= (:node-id node) (:owner-node-id e))
                                                 (assoc e :status effect-cancelled) e)) %))
             m)
-        m (update m :effects into (map (fn [{:keys [effect]}] {:owner-node-id (:node-id node) :effect-name effect :status "CREATED"})
-                                       (concat (:call p) (:store p))))
+        m (update m :effects into (map (fn [id {:keys [effect request]}]
+                                         {:id id :owner-node-id (:node-id node) :effect-name effect
+                                          :request request :status "CREATED"})
+                                       effect-ids (concat (:call p) (:store p))))
         m (update m :queue into emitted)
         m (if parent
             (let [deltas (vec (counter-deltas specs (:node-type parent) (:node-type node)
@@ -247,6 +251,34 @@
   (let [m (update m :seq inc)]
     (update m :queue conj (assoc ev :seq (:seq m) :attempts 0))))
 
+(defn eligible-events
+  "Queued events a kernel could claim now, oldest first: not failed in this pass,
+  and not behind an older queued event for the same target node (decision D19)."
+  [m failed]
+  (let [queue (:queue m)
+        older-for-same-target? (fn [ev]
+                                 (and (:target-node-id ev)
+                                      (some #(and (not= (:event-id %) (:event-id ev))
+                                                  (= (:target-node-id %) (:target-node-id ev))
+                                                  (neg? (compare [(:seq %) (:event-id %)] [(:seq ev) (:event-id ev)])))
+                                            queue)))]
+    (sort-by (juxt :seq :event-id)
+             (remove #(or (contains? failed (:event-id %)) (older-for-same-target? %)) queue))))
+
+(defn step-event
+  "Process one queued event: remove it, run it, re-queue it with its attempts
+  if it failed and has budget left (parked otherwise). Returns [model outcome]."
+  [m handlers max-attempts ev]
+  (let [m (-> m (update :queue #(vec (remove (fn [q] (= (:event-id q) (:event-id ev))) %)))
+                (update :seq inc))
+        [m outcome] (process-event m handlers ev)
+        failed? (= :failed (:outcome outcome))
+        attempts (inc (:attempts ev))
+        m (if (and failed? (< attempts max-attempts))
+            (update m :queue conj (assoc ev :attempts attempts))
+            m)]
+    [m (assoc outcome :event-id (:event-id ev))]))
+
 (defn drain
   "Mirror of kernel/drain!: process until nothing eligible remains. A failed
   event is skipped for the rest of this pass and retried next time, parked once
@@ -254,27 +286,43 @@
   same node wait behind it (decision D19). Returns [model outcomes]."
   [m handlers max-attempts]
   (loop [m m failed #{} outcomes []]
-    (let [queue (:queue m)
-          older-for-same-target? (fn [ev]
-                                   (and (:target-node-id ev)
-                                        (some #(and (not= (:event-id %) (:event-id ev))
-                                                    (= (:target-node-id %) (:target-node-id ev))
-                                                    (neg? (compare [(:seq %) (:event-id %)] [(:seq ev) (:event-id ev)])))
-                                              queue)))
-          eligible (remove #(or (contains? failed (:event-id %)) (older-for-same-target? %)) queue)
-          ev (first (sort-by (juxt :seq :event-id) eligible))]
-      (if (nil? ev)
-        [m outcomes]
-        (let [m (-> m (update :queue #(vec (remove (fn [q] (= (:event-id q) (:event-id ev))) %)))
-                      (update :seq inc))
-              [m outcome] (process-event m handlers ev)
-              failed? (= :failed (:outcome outcome))
-              attempts (inc (:attempts ev))
-              m (if (and failed? (< attempts max-attempts))
-                  (update m :queue conj (assoc ev :attempts attempts))
-                  m)]
-          (recur m (if failed? (conj failed (:event-id ev)) failed)
-                 (conj outcomes (assoc outcome :event-id (:event-id ev)))))))))
+    (if-let [ev (first (eligible-events m failed))]
+      (let [[m outcome] (step-event m handlers max-attempts ev)]
+        (recur m (if (= :failed (:outcome outcome)) (conj failed (:event-id ev)) failed)
+               (conj outcomes outcome)))
+      [m outcomes])))
+
+;; --- effect outcomes (what a dispatcher, rail or callback would do) ------------------
+
+(def ^:private outcome->status
+  {:dispatched ["DISPATCHED" :dispatch-event]
+   :acknowledged ["ACKNOWLEDGED" :ack-event]
+   :completed ["COMPLETED" :completion-event]
+   :failed ["FAILED" :failure-event]})
+
+(defn effect-spec [m effect] (compiler/effect-spec (:specs m) (:effect-name effect)))
+
+(defn deliver-outcome
+  "Mirror of the dispatcher's apply-outcome!: record the outcome on the effect
+  and queue the event it implies, addressed at the owner. A terminal effect
+  refuses it, as the kernel does."
+  [m effect-id outcome payload]
+  (let [e (first (filter #(= effect-id (:id %)) (:effects m)))
+        [status event-key] (outcome->status outcome)
+        event-type (get (effect-spec m e) event-key)]
+    (if (or (nil? e) (not (live-effect? e)))
+      m
+      (cond-> (update m :effects #(mapv (fn [x] (if (= effect-id (:id x)) (assoc x :status status) x)) %))
+        event-type
+        (-> (update :seq inc)
+            (as-> m* (update m* :queue conj
+                             {:event-id (subs (voucha.codec/sha256 (str effect-id ":" event-type)) 0 32)
+                              :tree-id (:tree-id m*)
+                              :target-node-id (:owner-node-id e)
+                              :event-type event-type
+                              :payload (merge payload {:effect-instance-id effect-id})
+                              :seq (:seq m*)
+                              :attempts 0})))))))
 
 (defn nodes
   "The comparable view: node-id -> type, parent, state, status, data."

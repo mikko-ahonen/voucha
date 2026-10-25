@@ -89,27 +89,27 @@
       (is (= "transitioned" (:outcome body)))))
 
   (testing "GET /node reports what the kernel actually wrote"
-    ;; The dev store worker completes the receive-file write, so the file resumes
-    ;; from WRITING_RECEIVE_FILE to processing an (empty) set of batches, where it
-    ;; rests -- no batch ever bubbles a BatchSettled.
+    ;; The dev store worker completes the receive-file write; a file with no
+    ;; batches has nothing to wait for, so it writes its (empty) result file and
+    ;; completes -- two store writes, driven end to end by the dev workers.
     (let [settled (loop [n 0]
                     (let [{:keys [body]} (GET "/node/dev-tree/F1")]
-                      (if (or (= "PROCESSING_BATCHES" (:local-state body)) (> n 50))
+                      (if (or (= "FILE_COMPLETED" (:local-state body)) (> n 50))
                         (:local-state body)
                         (do (Thread/sleep 100) (recur (inc n))))))]
-      (is (= "PROCESSING_BATCHES" settled)))
+      (is (= "FILE_COMPLETED" settled)))
     (let [{:keys [body]} (GET "/node/dev-tree/F1")]
       (is (= [] (get-in body [:local-data :batches])))))
 
   (testing "an event with no transition is rejected, with a reason"
     (let [{:keys [body]} (event! "F1" "FileReceived" {})]
       (is (= "rejected" (:outcome body)))
-      (is (re-find #"no transition from PROCESSING_BATCHES" (:reason body)))))
+      (is (re-find #"no transition from FILE_COMPLETED" (:reason body)))))
 
   (testing "GET /why answers 'why is this node stuck?'"
     (let [{:keys [body]} (GET "/why/dev-tree/F1")]
-      (is (= "PROCESSING_BATCHES" (:local-state body)))
-      (is (= #{"BatchSettled"} (set (:allowed-next-events body))))))
+      (is (= "FILE_COMPLETED" (:local-state body)))
+      (is (= #{} (set (:allowed-next-events body))) "terminal: nothing can advance it")))
 
   (testing "GET /tree walks the whole tree"
     (let [{:keys [body]} (GET "/tree/dev-tree")]

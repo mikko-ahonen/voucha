@@ -78,7 +78,8 @@
     (testing "a fresh runtime resumes from the checkpoint and finishes the work"
       (let [rt {:handlers app/handlers :event {:max-attempts 3}}]
         (kernel/drain! *ds* rt)
-        (is (= "PROCESSING_BATCHES" (state-of "F1")) "the in-flight event completed on restart")
+        (is (= "WRITING_RESULT_FILE" (state-of "F1"))
+            "the in-flight event completed on restart (and, with no batches, the file moved on to its result write)")
         (is (= "PROCESSED" (status-of "e2")))
         (is (= 1 (count (receive-checkpoints)))
             "and the already-committed receive-file was never re-executed")))))

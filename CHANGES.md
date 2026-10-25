@@ -46,6 +46,14 @@
   are cached by their content-addressed id -- the kernel no longer transfers and re-parses the
   profile on every event -- and the receipt-order claim probe has a composite index for large
   backlogs.
+- Compiler liveness checks (D14): a non-terminal state that can reach no terminal state, or an
+  effect outcome no reachable transition consumes, is a compile error.
+- Simulation executor (`voucha.simulate`, D16): explores interleavings of events and effect
+  outcomes over the reference model, exhaustively or by seeded random walk, checking invariants,
+  liveness at quiescence and expected states. Its first run found and led to the fix of a profile
+  liveness bug: a batch (or file) entering an aggregation phase with nothing left to wait for now
+  moves itself on (`BatchNoPendingWork`, `FileNoPendingWork`).
+- `txsm export-model` (D15, skeleton): a P model of the artifact's state machines and events.
 - Stranded-effect reclaim: an effect left in DISPATCHING past the dispatcher lease (a dispatcher that
   died between the adapter call and recording the outcome) is resolved by its uncertainty policy --
   retried under its idempotency key, queried, or parked -- never re-dispatched blindly.

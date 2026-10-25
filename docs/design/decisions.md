@@ -130,7 +130,14 @@ invariant I5 detects it, and under D13 it becomes a declared liveness property t
 document. Properties are declarative only (same vocabulary stance as D2); arbitrary predicate
 monitors are deferred.
 
-## D14. Liveness checks in the compiler
+## D14. Liveness checks in the compiler — *implemented 2026-10-25*
+
+Implemented as `validate-liveness`: `:dead-end-state` (a non-terminal state from which no
+terminal state is reachable) and `:unrouted-effect-outcome` (an outcome an effect can report —
+dispatch, ack, completion, failure, timeout — that no transition from the creating transition's
+target state, or a state reachable from it, consumes). `compiler_mutation_test` proves both fire.
+The "awaited event has a producer" check was deliberately not made an error: a transition may
+legitimately await an event the outside world submits. Original decision text follows.
 
 Beyond reachability from the initial state (§35), the compiler rejects a definition in which: a
 non-terminal state cannot reach any terminal state; an awaited event has no producer (no effect
@@ -142,7 +149,15 @@ Rationale: two modelling mistakes made while building the payment-engine example
 the runtime (rejected events) rather than the compiler; both are detectable statically. This is the
 cheapest realization of the concept's "by construction" strategy, at the layer where it applies.
 
-## D15. Formal-model export from the artifact
+## D15. Formal-model export from the artifact — *skeleton 2026-10-25*
+
+`txsm export-model` (`voucha.export-p`) generates, correct by construction from the artifact: one
+P machine per node type with its states and `on/goto` transitions (unhandled events `ignore`d, as
+the kernel rejects them), every event, and a safety-monitor skeleton, stamped with the artifact
+id. Not yet generated — and required before the model says anything about the protocol — are
+child creation, upward routing, aggregation constraints, and the environment answering effects.
+Checking needs the P toolchain, which the test suite does not assume; `export_p_test` checks the
+export structurally. Original decision text follows.
 
 `txsm export-model` generates a protocol-level model (states, transitions, bubbling routes,
 aggregation constraints, effect outcome events) from a compiled artifact for an external model
@@ -156,7 +171,16 @@ representation; generating the model from it removes drift. Scope is explicitly 
 and protocol layers — the storage-coupled runtime is verified by test, monitors and exposure
 (concept-review §1), and the export must not imply otherwise.
 
-## D16. In-memory simulation executor
+## D16. In-memory simulation executor — *implemented 2026-10-25*
+
+`voucha.simulate` over `voucha.model` (which conformance keeps equal to the kernel): exhaustive
+exploration of interleavings of eligible events and effect outcomes to a bound with world
+de-duplication, or seeded random walks; checks the in-memory invariants (I2, I3, I4) on every
+world and, at quiescence, liveness (the root must be terminal) and the workload's expected states.
+Its first adversarial run found a real profile liveness bug the compiler cannot see: a batch
+entering its paying phase with every transaction already failed waited forever for a settle event
+that could not come (every invariant intact). Fixed with explicit no-pending-work transitions.
+Original decision text follows.
 
 A second executor runs a compiled artifact plus its handlers without a database: an in-memory node
 tree, an event queue with a controllable scheduler, and scripted fake adapters. It explores event

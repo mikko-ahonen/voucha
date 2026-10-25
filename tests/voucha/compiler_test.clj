@@ -183,7 +183,10 @@
                                    :completion-event "Done"}})
       (assoc-in [:node-types "Parent" :may-emit-effects] ["svc.call"])
       (assoc-in [:transitions 0 :effects] ["svc.call"])
-      (assoc-in [:transitions 0 :await] ["Acked"])))
+      (assoc-in [:transitions 0 :await] ["Acked"])
+      ;; D14: every outcome the effect can report must be consumable from RUNNING.
+      (update :transitions into [{:node-type "Parent" :from "RUNNING" :on "Acked" :to "RUNNING" :handler 'p/acked}
+                                 {:node-type "Parent" :from "RUNNING" :on "Done" :to "DONE" :handler 'p/done}])))
 
 (deftest effect-definition-compiles
   (is (empty? (compiler/validate with-effect))))

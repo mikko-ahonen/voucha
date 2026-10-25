@@ -364,6 +364,66 @@
                errors (sort orphans))))
    errors (:node-types d)))
 
+;; --- liveness (decision D14) -------------------------------------------------
+
+(defn- reachable-from
+  "Forward closure of states from `from` over one node type's transitions,
+  including `from` itself."
+  [transitions nt from]
+  (let [edges (group-by :from (filter #(= nt (:node-type %)) transitions))]
+    (loop [seen #{from} queue [from]]
+      (if-let [s (first queue)]
+        (let [nxt (remove seen (map :to (get edges s)))]
+          (recur (into seen nxt) (into (rest queue) nxt)))
+        seen))))
+
+(def ^:private effect-outcome-keys
+  [:dispatch-event :ack-event :completion-event :failure-event :timeout-event])
+
+(defn- validate-liveness
+  "Stuck-by-construction is a compile error (decision D14).
+
+  A non-terminal state from which no terminal state is reachable strands every
+  node that enters it. And every outcome an effect can report -- dispatched,
+  acknowledged, completed, failed, timed out -- must be consumable by a
+  transition from the state the creating transition lands in, or from a state
+  reachable from it; otherwise that outcome arrives, finds no transition, is
+  rejected, and the node waits forever for an answer that was thrown away."
+  [d errors]
+  (let [ts (:transitions d)
+        errors (reduce
+                (fn [errors [nt {:keys [states terminal-states]}]]
+                  (let [terminal (set terminal-states)]
+                    (reduce (fn [errors s]
+                              (if (or (contains? terminal s)
+                                      (some terminal (reachable-from ts nt s)))
+                                errors
+                                (err errors :dead-end-state
+                                     (format "State %s.%s can reach no terminal state; a node entering it is stuck by construction."
+                                             nt s)
+                                     [(format "add a path from %s to one of %s" s (str/join "/" terminal-states))
+                                      (format "or make %s terminal" s)])))
+                            errors states)))
+                errors (:node-types d))]
+    (reduce
+     (fn [errors {:keys [node-type from on to effects]}]
+       (let [reach (reachable-from ts node-type to)
+             handled (into #{} (comp (filter #(and (= node-type (:node-type %)) (contains? reach (:from %))))
+                                     (map :on))
+                           ts)
+             where (format "transition %s.%s -on %s->" node-type from on)]
+         (reduce (fn [errors e]
+                   (reduce (fn [errors [k ev]]
+                             (if (or (nil? ev) (contains? handled ev))
+                               errors
+                               (err errors :unrouted-effect-outcome
+                                    (format "%s creates effect %s, whose %s %s no transition from %s (or a state reachable from it) consumes; that outcome would strand the node."
+                                            where e (name k) ev to)
+                                    [(format "add a transition on %s from %s or a state reachable from it" ev to)])))
+                           errors (select-keys (get-in d [:effects e]) effect-outcome-keys)))
+                 errors effects)))
+     errors ts)))
+
 ;; --- effects -----------------------------------------------------------------
 
 (defn- validate-effects
@@ -531,6 +591,7 @@
        (validate-transitions d)
        (validate-transition-determinism d)
        (validate-reachability d)
+       (validate-liveness d)
        (validate-routing d)
        (validate-chain-views d)))
 

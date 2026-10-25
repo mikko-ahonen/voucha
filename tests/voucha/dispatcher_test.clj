@@ -137,8 +137,8 @@
         "the node has not moved yet: the completion event exists but is unprocessed")
 
     (kernel/drain! *ds* rt)
-    (is (= "PROCESSING_BATCHES" (state-of "F1"))
-        "the completion event drives the transition, like any other event")))
+    (is (= "WRITING_RESULT_FILE" (state-of "F1"))
+        "the completion event drives the transition, like any other event; with no batches to wait for the file goes straight on to its result write")))
 
 (deftest a-store-write-is-recorded-and-idempotent
   (let [store (fake/store-adapter)
@@ -244,7 +244,7 @@
     (dispatcher/run-once! *ds* rt)
     (is (= "COMPLETED" (:status (the-effect "F1" "file.writeReceive"))))
     (kernel/drain! *ds* rt)
-    (is (= "PROCESSING_BATCHES" (state-of "F1")))))
+    (is (= "WRITING_RESULT_FILE" (state-of "F1")))))
 
 (deftest a-retry-safe-effect-eventually-fails-terminally
   (let [store (fake/store-adapter [{:throw "still broken"}])

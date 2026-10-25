@@ -48,10 +48,10 @@
 (def events
   #{;; --- File ----------------------------------------------------------------
     "FileReceived" "ReceiveFileWritten" "ReceiveFileWriteFailed"
-    "BatchSettled" "ResultFileWritten" "ResultFileWriteFailed"
+    "BatchSettled" "FileNoPendingWork" "ResultFileWritten" "ResultFileWriteFailed"
     ;; --- Batch ---------------------------------------------------------------
     "BatchStartCommanded" "BatchProvisioned" "BatchProvisionDeclined"
-    "TransactionReady" "TransactionPaid" "TransactionFailedSettled"
+    "TransactionReady" "TransactionPaid" "TransactionFailedSettled" "BatchNoPendingWork"
     "BatchReleaseCredited" "BatchReleaseCreditFailed" "BatchReleaseRetry" "BatchReleaseGaveUp"
     ;; --- Transaction ---------------------------------------------------------
     "TransactionStartCommanded" "TransactionValidated" "TransactionValidationFailed"
@@ -238,6 +238,11 @@
     :handler 'file/write-result
     :effects ["file.writeResult"] :await ["ResultFileWritten"]
     :requires [{:constraint :counters-cover-children :counters [:batches-completed :batches-failed]}]}
+   ;; A file with no batches has nothing to wait for: the aggregate above would be
+   ;; vacuously satisfied by an event that never comes (found by the simulator, D16).
+   {:node-type "File" :from "PROCESSING_BATCHES" :on "FileNoPendingWork" :to "WRITING_RESULT_FILE"
+    :handler 'file/write-result
+    :effects ["file.writeResult"] :await ["ResultFileWritten"]}
    {:node-type "File" :from "WRITING_RESULT_FILE" :on "ResultFileWritten" :to "FILE_COMPLETED"
     :handler 'file/complete}
    {:node-type "File" :from "WRITING_RESULT_FILE" :on "ResultFileWriteFailed" :to "FILE_PERMANENT_FAILURE"
@@ -270,6 +275,15 @@
     :handler 'batch/release-and-credit
     :effects ["provision.releaseAndCredit"] :await ["BatchReleaseCredited"]
     :requires [{:constraint :counters-cover-children :counters [:tx-paid :tx-failed]}]}
+   ;; Nothing left to pay -- an empty batch, or every transaction already settled
+   ;; before the paying phase -- so no bubble will ever arrive: the batch moves
+   ;; itself (found by the simulator, D16: a dead tree with every invariant intact).
+   {:node-type "Batch" :from "BATCH_PREPARING" :on "BatchNoPendingWork" :to "BATCH_RELEASE_AND_CREDIT"
+    :handler 'batch/release-and-credit
+    :effects ["provision.releaseAndCredit"] :await ["BatchReleaseCredited"]}
+   {:node-type "Batch" :from "BATCH_PAYING" :on "BatchNoPendingWork" :to "BATCH_RELEASE_AND_CREDIT"
+    :handler 'batch/release-and-credit
+    :effects ["provision.releaseAndCredit"] :await ["BatchReleaseCredited"]}
    {:node-type "Batch" :from "BATCH_RELEASE_AND_CREDIT" :on "BatchReleaseCredited" :to "BATCH_COMPLETED"
     :handler 'batch/completed
     :emit ["BatchSettled"]}

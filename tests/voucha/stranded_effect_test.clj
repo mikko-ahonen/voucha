@@ -118,7 +118,7 @@
       (kernel/drain! *ds* rt)
       (is (= "COMPLETED" (:status (the-effect "F1" "file.writeReceive"))))
       (is (= 2 (count (fake/writes store))) "sent twice, as retry-safe permits")
-      (is (= "PROCESSING_BATCHES" (state-of "F1")))
+      (is (= "WRITING_RESULT_FILE" (state-of "F1")))
       (is (:ok? (db/in-tx [tx *ds*] (inv/check-all tx :dispatching-bound-ms lease-ms)))))))
 
 ;; --- query: ask, never resend ----------------------------------------------------------

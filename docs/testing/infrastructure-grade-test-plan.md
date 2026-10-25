@@ -300,6 +300,13 @@ Exit: model checking and simulation both clean; any bug they find gets a reprodu
 test added to T1–T4 — the layers must corroborate each other, since each sees what the others
 cannot.
 
+*Progress (2026-10-25):* D14 and D16 implemented, D15 as a generated skeleton (see
+`decisions.md`). The simulator's first adversarial run (every effect may fail, any order) found a
+profile liveness bug invisible to the compiler and to I1–I10 — a batch entering its paying phase
+with nothing left to pay waited forever — and a kernel-level regression test now reproduces it,
+exactly the corroboration this tier's exit demands. Model checking with the P toolchain remains
+external to the suite.
+
 ## 5. Replay as the universal oracle
 
 I10 is run in *every* tier, not only T1: after any run, every completed tree is replayed from its
@@ -323,7 +330,7 @@ In build order (each enables the next):
    fault classes.
 6. ~~Reference model for T1; property-test generators for plans, patches, definitions.~~ Done.
 7. ~~Budget ledger and CI gating for T6.~~ Done (the nightly scale series remains).
-8. D14–D16 (tracked as design decisions; the formal layer lands last).
+8. ~~D14–D16 (tracked as design decisions; the formal layer lands last).~~ D14, D16 done; D15 skeleton.
 
 ## 7. What is deliberately out of scope here
 

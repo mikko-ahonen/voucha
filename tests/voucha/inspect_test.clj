@@ -79,7 +79,8 @@
                      {:id "B1" :type "Batch" :state "BATCH_NEW" :parent "F1"}])
       (h/when-event "B1" "BatchStartCommanded")
       (h/dispatch-effects!)
-      (h/expect-state "B1" "BATCH_PREPARING")))
+      ;; No transactions: nothing to wait for, so the batch goes straight to release.
+      (h/expect-state "B1" "BATCH_RELEASE_AND_CREDIT")))
 
 (deftest harness-failures-are-legible
   (is (thrown-with-msg?
@@ -186,8 +187,8 @@
       (h/when-event "B1" "BatchStartCommanded" {:transactions []})
       (h/dispatch-effects!))
   (let [r (db/in-tx [tx *ds*] (replay/audit tx "test-tree" "B1"))]
-    (is (= "BATCH_PREPARING" (:final-state r)))
-    (is (= ["BATCH_NEW" "BATCH_PROVISIONING"] (mapv :from-state (:transitions r))))
+    (is (= "BATCH_RELEASE_AND_CREDIT" (:final-state r)))
+    (is (= ["BATCH_NEW" "BATCH_PROVISIONING" "BATCH_PREPARING"] (mapv :from-state (:transitions r))))
     (is (= {:transactions [] :children []} (:final-data r))
         "folding the recorded patches reproduces the node's data")))
 
