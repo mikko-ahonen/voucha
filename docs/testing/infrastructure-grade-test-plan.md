@@ -90,8 +90,14 @@ Without these, later tiers either cannot run or produce noise.
   Soak testing against a system with a known stranding bug measures the bug, not the system.
 - **`voucha.invariants`** (§3) as a library + `txsm check` CLI, with a test proving each
   invariant *fails* on a hand-corrupted database (a checker that cannot fail is not a checker).
-- **Workload generator**: random trees from the reference profile — batch and child counts,
-  rail mix, scripted validity/decline/failure ratios, payload sizes — seeded and reproducible.
+- **Workload generator** — *done* (`dev/voucha/workload.clj`): seeded trees from the reference
+  profile (file/batch/transaction counts, rail mix, scripted decline / invalid-amount /
+  transient-FCM / rail-fails-once / rail-permanent ratios), scripted adapters that follow the
+  script, a `drive!` loop delivering IP callbacks per script, and an **expected-state oracle**:
+  the terminal state of every node the workload implies, plus the node ids a declined batch must
+  never create. `verify` checks expected states and the invariants together; `run!` does it all.
+  Designing it surfaced a real profile defect (retried effects reused their failed intent —
+  fixed by letting idempotency keys name request fields, `retry_paths_test`).
 - **Chaos harness**: runs N kernel workers, M dispatchers and a scheduler as *subprocesses*
   against one PostgreSQL (the kill drill's mechanism, generalized), with a controller that can
   kill any process, inject any fault (§T3), drive the workload, and run the invariant checker.
@@ -256,7 +262,7 @@ In build order (each enables the next):
 
 1. `voucha.invariants` + `txsm check` + the corruption tests that prove it detects.
 2. ~~The `DISPATCHING` lease and reclaim (correctness prerequisite).~~ Done.
-3. Workload generator (seeded).
+3. ~~Workload generator (seeded).~~ Done.
 4. Chaos harness: multi-process orchestration, kill/fault controller, invariant loop, seed
    and schedule recording, database preservation on failure.
 5. Fault proxy integration (Toxiproxy) and server-side fault helpers.
