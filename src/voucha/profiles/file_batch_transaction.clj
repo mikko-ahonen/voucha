@@ -82,10 +82,12 @@
     :failure-event "BatchProvisionDeclined"}
 
    ;; Post-payment: release the batch reservation and credit the beneficiary.
-   ;; Idempotent, so a transient failure is safe to retry (design 25).
+   ;; Idempotent, so a transient failure is safe to retry (design 25). The retry
+   ;; is a new cycle, so `:attempt` is part of the key: the same node re-issuing
+   ;; the effect must get a new intent, not the old failed one.
    "provision.releaseAndCredit"
    {:version "v1" :kind :external
-    :idempotency-key [:tree-id :node-id] :correlation-key :node-id
+    :idempotency-key [:tree-id :node-id :attempt] :correlation-key :node-id
     :uncertainty-policy :retry-safe
     :completion-event "BatchReleaseCredited"
     :failure-event "BatchReleaseCreditFailed"}
@@ -93,15 +95,17 @@
    ;; --- Financial-crime screening (FCM), per transaction -------------------
    "fcm.screen"
    {:version "v1" :kind :external
-    :idempotency-key [:tree-id :node-id] :correlation-key :node-id
+    :idempotency-key [:tree-id :node-id :attempt] :correlation-key :node-id
     :uncertainty-policy :retry-safe
     :completion-event "TransactionFcmCleared"
     :failure-event "TransactionFcmFailed"}
 
    ;; --- Liquidity reservation / release (per payment) ----------------------
+   ;; Reserve and release are re-issued per retry cycle of the payment, so each
+   ;; cycle's pair is keyed by `:attempt`.
    "liquidity.reserve"
    {:version "v1" :kind :external
-    :idempotency-key [:tree-id :node-id] :correlation-key :node-id
+    :idempotency-key [:tree-id :node-id :attempt] :correlation-key :node-id
     :uncertainty-policy :retry-safe
     :completion-event "LiquidityReserved"
     :failure-event "LiquidityReserveFailed"}
@@ -110,7 +114,7 @@
    ;; was reserved -- the release-if-reserved path relies on that idempotence.
    "liquidity.release"
    {:version "v1" :kind :external
-    :idempotency-key [:tree-id :node-id] :correlation-key :node-id
+    :idempotency-key [:tree-id :node-id :attempt] :correlation-key :node-id
     :uncertainty-policy :retry-safe
     :completion-event "LiquidityReleased"
     :failure-event "LiquidityReleaseFailed"}

@@ -115,11 +115,12 @@
       (command-each (:children (data ctx)) "TransactionPayCommanded")))
 
 (defn batch-release-and-credit
-  "Every transaction is settled: release the reservation and credit."
-  [_ctx _ev]
+  "Every transaction is settled: release the reservation and credit. Re-entered
+  on retry, where `:release-retries` has already advanced the cycle."
+  [ctx _ev]
   (-> (plan/plan)
       (plan/state "BATCH_RELEASE_AND_CREDIT")
-      (plan/call "provision.releaseAndCredit" {})
+      (plan/call "provision.releaseAndCredit" {:attempt (retries ctx :release-retries)})
       (plan/await* "BatchReleaseCredited")))
 
 (defn batch-completed
@@ -173,7 +174,8 @@
   "Screen the transaction for financial crime. Synchronous external check."
   [ctx _ev]
   (-> (plan/plan) (plan/state "TX_FCM")
-      (plan/call "fcm.screen" {:tx-id (node-id ctx) :amount (:amount (data ctx))})
+      (plan/call "fcm.screen" {:tx-id (node-id ctx) :amount (:amount (data ctx))
+                               :attempt (retries ctx :fcm-retries)})
       (plan/await* "TransactionFcmCleared")))
 
 (defn tx-fcm-cleared
@@ -219,7 +221,8 @@
   data is already local."
   [ctx ev]
   (cond-> (-> (plan/plan) (plan/state "PAYMENT_RESERVING")
-              (plan/call "liquidity.reserve" {:amount (or (:amount (data ctx)) (payload ev :amount))})
+              (plan/call "liquidity.reserve" {:amount (or (:amount (data ctx)) (payload ev :amount))
+                                              :attempt (retries ctx :attempts)})
               (plan/await* "LiquidityReserved"))
     (payload ev :payment-type)
     (plan/patch (list 'assoc-in [:payment-type] (payload ev :payment-type))
@@ -249,14 +252,17 @@
         (plan/emit-to aid "SmlAttemptCommanded" {:amount (:amount (data ctx))}))))
 
 (defn payment-release
-  [_ctx _ev]
+  "Release this cycle's reservation: the same `:attempt` the reserve carried."
+  [ctx _ev]
   (-> (plan/plan) (plan/state "PAYMENT_RELEASING")
-      (plan/call "liquidity.release" {}) (plan/await* "LiquidityReleased")))
+      (plan/call "liquidity.release" {:attempt (retries ctx :attempts)})
+      (plan/await* "LiquidityReleased")))
 
 (defn payment-release-if-reserved
-  [_ctx _ev]
+  [ctx _ev]
   (-> (plan/plan) (plan/state "PAYMENT_RELEASING_IF_RESERVED")
-      (plan/call "liquidity.release" {}) (plan/await* "LiquidityReleased")))
+      (plan/call "liquidity.release" {:attempt (retries ctx :attempts)})
+      (plan/await* "LiquidityReleased")))
 
 (defn payment-completed [_ctx _ev]
   (-> (plan/plan) (plan/state "PAYMENT_COMPLETED") (plan/emit "PaymentSettled")))

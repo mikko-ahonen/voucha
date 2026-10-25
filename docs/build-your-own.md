@@ -147,8 +147,12 @@ result, which is not a failure. Every effect declares how unknowns resolve:
   Resolve by querying, never by resending: a blind resend of a payment double-debits.
 - `manual` — neither; park it flagged for an operator.
 
-Every effect carries an **idempotency key** (derived from tree + node + effect name + version)
-and a **correlation key**. The correlation key is how an answer arriving hours later on a
+Every effect carries an **idempotency key** (derived from tree + node + effect name + version,
+plus any request fields the effect names) and a **correlation key**. The request fields matter
+for retries: a node that legitimately re-issues an effect after a transient failure needs a *new*
+intent, so the key carries the cycle number -- while a replayed transition, which repeats the same
+request, still collides with the intent it already created. We found this out when a retry
+silently re-created the already-failed row and the node waited forever. The correlation key is how an answer arriving hours later on a
 different channel (queue consumer, webhook) finds its effect when no request id exists.
 Store writes get the same treatment: log each write under a unique
 (effect, target, record-key) so repeating it is a no-op — that is what makes store effects

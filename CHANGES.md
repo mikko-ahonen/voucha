@@ -28,6 +28,10 @@
   effect under a terminal node, no effect stranded in DISPATCHING, event/checkpoint agreement, single
   dispatch for query/manual effects, unique idempotency keys, no stale events, replay fidelity -- each
   with a test proving it detects a hand-corrupted database.
+- Idempotency keys may name request fields (`:idempotency-key [:tree-id :node-id :attempt]`), so a
+  node re-issuing an effect in a retry cycle creates a distinct intent instead of silently reusing
+  the failed one; the reference profile's retried effects (FCM screening, liquidity reserve/release,
+  release-and-credit) carry the cycle number.
 - Stranded-effect reclaim: an effect left in DISPATCHING past the dispatcher lease (a dispatcher that
   died between the adapter call and recording the outcome) is resolved by its uncertainty policy --
   retried under its idempotency key, queried, or parked -- never re-dispatched blindly.

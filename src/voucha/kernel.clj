@@ -148,8 +148,13 @@
   [specs {:keys [tree-id node-id artifact-id]} facts* {:keys [effect request]} kind]
   (let [spec (compiler/effect-spec specs effect)
         ctx {:tree-id tree-id :node-id node-id}
+        ;; A key component names a context field or a request field. Request
+        ;; fields let a node that legitimately re-issues an effect -- a retry
+        ;; cycle -- mint a distinct intent (e.g. `:attempt`), while a *replayed*
+        ;; transition, which carries the same request, still collides with the
+        ;; intent it already created (design 25).
         idem (->> (:idempotency-key spec)
-                  (map #(get ctx % (name %)))
+                  (map #(get (merge request ctx) % (name %)))
                   (str/join ":"))]
     (cond-> {:effect-instance-id (facts/next-id facts*)
              :tree-id tree-id
