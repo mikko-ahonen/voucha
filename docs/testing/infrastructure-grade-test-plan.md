@@ -98,13 +98,20 @@ Without these, later tiers either cannot run or produce noise.
   never create. `verify` checks expected states and the invariants together; `run!` does it all.
   Designing it surfaced a real profile defect (retried effects reused their failed intent —
   fixed by letting idempotency keys name request fields, `retry_paths_test`).
-- **Chaos harness**: runs N kernel workers, M dispatchers and a scheduler as *subprocesses*
-  against one PostgreSQL (the kill drill's mechanism, generalized), with a controller that can
-  kill any process, inject any fault (§T3), drive the workload, and run the invariant checker.
-  Deterministic from a seed where the OS allows; the seed is recorded with every result.
+- **Chaos harness** — *done* (`dev/voucha/chaos.clj`, `dev/voucha/chaos_worker.clj`): kernel,
+  dispatcher and *rail* (the simulated outside world answering IP callbacks) workers run as
+  separate JVM processes against one PostgreSQL. The controller submits the seeded workload,
+  kills workers either deterministically (a worker armed with `--kill-at <seam>`, i.e. a
+  Fault-tier `Runtime.halt`) or by seeded random plan (`destroyForcibly`), respawns them, runs
+  the invariant oracle every few steps, and ends with `workload/verify`. Every kill, death and
+  respawn is recorded with its step; a result is the seed plus that schedule. Fault injection
+  (§T3) is the next deliverable. Note: the seed fixes the workload and the kill plan, not the OS
+  interleaving.
 
-Exit: a seeded chaos run of the reference workload completes with zero invariant violations and
-zero kills — the baseline every later tier perturbs.
+Exit — *met* (`chaos_test`): seed 101, 2 kernels + 2 dispatchers + 1 rail, no kills, settled
+with zero invariant violations and every expected state reached. Also proven: a dispatcher
+process halted at `:effect/after-call` and replaced, with the stranded effect reclaimed across
+processes; and seeded random kills with respawn.
 
 ### T1 — Kernel conformance (model-based)
 
@@ -263,8 +270,9 @@ In build order (each enables the next):
 1. `voucha.invariants` + `txsm check` + the corruption tests that prove it detects.
 2. ~~The `DISPATCHING` lease and reclaim (correctness prerequisite).~~ Done.
 3. ~~Workload generator (seeded).~~ Done.
-4. Chaos harness: multi-process orchestration, kill/fault controller, invariant loop, seed
-   and schedule recording, database preservation on failure.
+4. ~~Chaos harness: multi-process orchestration, kill controller, invariant loop, seed and
+   schedule recording.~~ Done (fault injection and DB preservation against an external server
+   are next).
 5. Fault proxy integration (Toxiproxy) and server-side fault helpers.
 6. Reference model for T1; property-test generators for plans, patches, definitions.
 7. Budget ledger and CI gating for T6.

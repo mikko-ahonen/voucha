@@ -13,6 +13,7 @@
   The expected states are an oracle in their own right -- a hand-derivable model
   of what the profile must do -- and `verify` checks them alongside the invariant
   oracle. Lives under dev/ with the rest of the test infrastructure."
+  (:refer-clojure :exclude [run!])
   (:require [voucha.adapter :as adapter]
             [voucha.compiler :as compiler]
             [voucha.db :as db]
@@ -204,13 +205,15 @@
                                                    {:rail-ref (str "IP-" owner_node_id)})}))
     (count pending)))
 
-(defn- file-states [ds {:keys [files]}]
+(defn file-states
+  "Current state of every file's root node: {tree-id state}."
+  [ds {:keys [files]}]
   (into {} (for [{:keys [tree-id root-node-id]} files]
              [tree-id (:local_state (db/in-tx [tx ds]
                                       (db/execute-one! tx ["SELECT local_state FROM state_node WHERE tree_id = ? AND node_id = ?"
                                                            tree-id root-node-id])))])))
 
-(def ^:private file-terminal #{"FILE_COMPLETED" "FILE_PERMANENT_FAILURE"})
+(def file-terminal #{"FILE_COMPLETED" "FILE_PERMANENT_FAILURE"})
 
 (defn drive!
   "Run the world forward -- process events, run dispatchers, deliver IP callbacks --
