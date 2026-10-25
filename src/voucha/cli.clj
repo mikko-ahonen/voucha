@@ -11,6 +11,7 @@
     txsm graph      Graphviz export of a compiled artifact
     txsm send-event submit an event to a node
     txsm replay     reconstruct or verify past execution
+    txsm check      run the invariant oracle over the whole database
 
   Commands that read a tree read its *pinned* artifact, so `inspect` on an old
   tree explains it under the rules that actually governed it."
@@ -22,6 +23,7 @@
             [voucha.db :as db]
             [voucha.graph :as graph]
             [voucha.inspect :as inspect]
+            [voucha.invariants :as invariants]
             [voucha.kernel :as kernel]
             [voucha.replay :as replay]
             [voucha.repo.artifact :as artifact]
@@ -184,6 +186,15 @@
           (doseq [d (:divergences result)] (pp/pprint d))
           (System/exit 1)))))
 
+(defn cmd-check
+  "txsm check [<ns/app-var>] -- every invariant over every tree; with an app var,
+  replay fidelity (I10) too. Exit 1 on any violation."
+  [[app-sym]]
+  (let [handlers (when app-sym (:handlers (load-var app-sym)))
+        result (with-db #(invariants/check-all % :handlers handlers))]
+    (doseq [line (invariants/report result)] (println line))
+    (when-not (:ok? result) (System/exit 1))))
+
 (def commands
   {"init" cmd-init
    "dev" cmd-dev
@@ -196,7 +207,8 @@
    "graph" cmd-graph
    "send-event" cmd-send-event
    "replay" cmd-replay
-   "verify" cmd-verify})
+   "verify" cmd-verify
+   "check" cmd-check})
 
 (defn -main
   [& args]
