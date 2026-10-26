@@ -13,7 +13,7 @@ industry. A distributed transaction couples every participant's availability to 
 enlist a third party you do not control.
 
 What replaced it is **eventual consistency**: replicas converge once updates stop, but it has weak 
-guarantees for a typical sitution. Business rules such as "every debit has a matching credit" hold 
+guarantees for a typical situation. Business rules such as "every debit has a matching credit" hold 
 at no particular moment, and every consumer of the data must be built around the
 gap. As there are typically many consumers, including frontends, the consistency problem is multiplied.
 
@@ -43,7 +43,7 @@ reconcile with online processing.
 
 A modern successor to the TP monitor cannot bring the external call back inside the transaction. What
 it can do is make the *uncertainty* of that call a first-class, durable part of the system's state,
-and resolve it by a declared policy, instead of writing the handling for each service.
+and resolve it by a declared policy, instead of hand-writing the handling in each service.
 
 The important requirements for a modern equivalent:
 
@@ -71,10 +71,11 @@ Typical business use can drop one requirement: the performance and scalability o
 as Google and Facebook. Most systems and processes in a corporation process thousands of transactions 
 a second at most, often far fewer.
 
-Durable execution and workflow engines also give durable state and retries. Their support for
-typical integration use cases is limited. Reliable implementation of retry logic is difficult, and 
-this is a typical source of distributed failure modes. Durable exeecution and workflow engines also 
-have poor support for cases combining batches with online transactions.
+Durable execution and workflow engines give durable state, but retries, idempotency and status queries against
+the external system need to be implemented in the activity code, possibly using a separate integration platform.
+While integration platforms have those features, they do not have durable workflows, so the state of the 
+business process and the state of the outbound call live in different systems and drift apart. Neither category 
+handles the case where a batch and its online transactions must complete as one.
 
 ## Vision
 
@@ -106,35 +107,38 @@ the state machine.
 
 ## How Should It Work
 
-The platform manages a **hierarchical state machine tree**. For batch processing, let's use a typical 
-file-based batch processing example where file contains batches, and a batch contains operations.
-The consistency unit must be the file, not the individual operations.
+The platform manages **hierarchical state machines**. A top-level state machine contains child state machines, 
+which may have children of their own. The top-level machine is the unit of consistency. Business rules are stated 
+over it, not over the individual children.
+
+In batch processing, for instance, batch files typically contain batches, and batches contain operations.
+The consistency unit is the file, not the individual operations.
 
 The state machines are **declared, not coded**. The definition must include both the states
 and events each state supports. The terminal states must be identified. To implement uncertainty
 policies, every transition must declare the effects that the transition may create and then await.
 
-The platform includes a compiler that turns the definition into an **durable hierarchical state machine**: 
+The platform includes a compiler that turns the definition into a **compiled definition**: 
 content-addressed, immutable, and verified for unreachable states, dead ends, effects without a consumer, 
-and unsatisfiable aggregation rules. The hierarchical state machine supports the processing of
-the original event using the same state machine for the duration of it's whole lifecycle, which helps to
-avoid data migrations.
+and unsatisfiable aggregation rules. A running hierarchy is processed under the compiled definition it started with 
+for its whole life, so in-flight work never needs migration.
 
-Processing is driven by **events**, each addressed to a state in the state machine hierarchy. The 
+Processing is driven by **events**, each addressed to a state machine in the hierarchy. The 
 platform takes one event at a time and does the following inside a single database transaction:
 
 1. Claim the event from the queue, in arrival order per target state machine, skipping anything another
    worker holds.
-2. Lock the target state machine and its ancestors, shallowest first, so that concurrent workers on the same
-   state machine never deadlock.
-3. Check the artifact: is there a transition from the current state on this event, and are
+2. Lock the target state machine and its ancestors, shallowest first. Concurrent workers on the same
+   hierarchy never deadlock.
+3. Check the compiled definition: is there a transition from the current state on this event, and are
    the transition's conditions on the parent and on the children met? If not, the event is rejected
    and the rejection is recorded.
 4. Run the transition handler. Transition handlers are pure functions that can access the event, 
-   the artifact, and local data in the database. The handler returns a **plan**: the new state, changes to the local data,
-   children to create, events to send to other state machines, effects to request, and the events being awaited. 
-   Handlers are not allowed to perform any I/O to ...
-5. The plan is validated against the artifact -- a handler cannot move to an undeclared state or request
+   the compiled definition, and local data in the database. The handler returns a **plan**: the new state, 
+   changes to the local data, children to create, events to send to other state machines, effects to request, and 
+   the events being awaited. Handlers are not allowed to perform any I/O. Everything they want done is in the plan, 
+   and the platform does it, making handlers replayable.
+5. The plan is validated against the compiled definition -- a handler cannot move to an undeclared state or request
    an effect that may not be emitted from that state -- and applies it: record the state and data, create the
    child state machines, enqueue the outgoing events, insert each effect as an **intent** with the request it
    needs, and append a checkpoint to the transition log.
@@ -162,17 +166,16 @@ parent's count for the child's new state is adjusted inside the enclosing transa
 guarded by an aggregate rule -- for example "every child is successful or failed", expressed as counters covering the
 child count -- and the rule is evaluated against those counters, instead of scanning children. A child
 that enters a state its parent is waiting on sends the parent an event. If the rule is 
-satisfied, the event is processed, otherwise it is rejected. Batch completion becomes an ordinary transition, 
-triggered by the completion of the processing of the last child.
+satisfied, the event is processed, otherwise it is rejected. Completion of a parent becomes an ordinary transition, 
+triggered by the last child to finish.
 
-Every event, rejection, transition, effect outcome and data changes is **logged** in order. 
-State machine's history can be reconstructed from the log, and compared with the
+Every event, rejection, transition, effect outcome and data change is **logged** in order. 
+A state machine's history can be reconstructed from the log, and compared with the
 current data, which can be used to run consistency checks on the store. Pure
 handlers make **replay** of events possible. The recorded handler can be executed on the recorded 
 input and the plan can be compared with the committed plan. Deployment that would change the past can be
 prevented.
 
-Versioning is based on the artifacts. A new definition compiles to a new artifact. Processing that started
-under old state machines is run to completion using that old state machine. New processing uses the 
-new state machine. The platform supports running two versions of the full state machine side by side,
-without migration of in-flight work.
+Versioning is based on compiled definitions. A changed definition compiles to a new one, and new processing starts
+under it. Processing that started under the old definition runs to completion under the old definition. Two versions run side
+by side, without migration of in-flight work.
