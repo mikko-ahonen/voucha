@@ -13,7 +13,7 @@ industry. A distributed transaction couples every participant's availability to 
 enlist a third party you do not control.
 
 What replaced it is **eventual consistency**: replicas converge once updates stop, but it has weak 
-guarantees for typical situtions. Business rules such as "every debit has a matching credit" hold 
+guarantees for a typical sitution. Business rules such as "every debit has a matching credit" hold 
 at no particular moment, and every consumer of the data must be built around the
 gap. As there are typically many consumers, including frontends, the consistency problem is multiplied.
 
@@ -25,7 +25,7 @@ ACID properties, a saga can only guarantee durability.
 
 Transactional message queues can close some of the gap, but the popular ones optimize for throughput.
 Kafka transactions, for example, make a group of writes and the consumer's offset commit atomic within
-Kafka. Recipient's processing cannot participate in the transaction. End-to-end transactions 
+Kafka. The recipient's processing cannot participate in the transaction. End-to-end transactions 
 stop at the broker.
 
 The distributed failure modes which a TP monitor made impossible are not generally solved. They are
@@ -35,7 +35,7 @@ the operational personnel.
 TP monitors also had limitations that contemporary requirements expose. Systems are more
 interconnected than before, and external systems may be on the critical path. For example, European banks 
 face new requirements for online payments, and compliance checks may depend on third-party services. A call
-into another organization has new failure modes that were not present in mainframe system. Modern systems may
+into another organization has new failure modes that were not present in mainframe systems. Modern systems may
 also need to interoperate with legacy systems built around batch processing, which is difficult to 
 reconcile with online processing.
 
@@ -62,8 +62,7 @@ Also needed:
 
 * Temporary network failures are automatically masked.
 * External systems are reached over queues, or over RPC calls (e.g. REST).
-* Reachability, liveness and the routing of every outcome can be formally verified before deployment
-  with external tools.
+* Reachability, liveness and the routing of every outcome can be formally verified before deployment.
 * Observability sufficient for operations and testing, including deterministic replay from the log.
 * Versioned deployment: new versions of the operations can be rolled out while old versions
   are still available.
@@ -74,7 +73,7 @@ a second at most, often far fewer.
 
 Durable execution and workflow engines also give durable state and retries. Their support for
 typical integration use cases is limited. Reliable implementation of retry logic is difficult, and 
-this is a typical source of distributed failure modes. Durable-exeecution and workflow engines also 
+this is a typical source of distributed failure modes. Durable exeecution and workflow engines also 
 have poor support for cases combining batches with online transactions.
 
 ## Vision
@@ -107,26 +106,27 @@ the state machine.
 
 ## How Should It Work
 
-The platform manages a **hierarhical state machine tree**. For batch processing, let's use a typical 
+The platform manages a **hierarchical state machine tree**. For batch processing, let's use a typical 
 file-based batch processing example where file contains batches, and a batch contains operations.
-The consistency unit must be file, not the individual operations.
+The consistency unit must be the file, not the individual operations.
 
-The state machines are **declared, not coded**. The definition must include both the states, 
+The state machines are **declared, not coded**. The definition must include both the states
 and events each state supports. The terminal states must be identified. To implement uncertainty
 policies, every transition must declare the effects that the transition may create and then await.
 
-The platform includes a compiler that turns the definition into an **artifact**: content-addressed, 
-immutable, and verified for unreachable states, dead ends, effects without a consumer, and unsatisfiable
-aggregation rules. The hierarhical state machine prevents migrations by supporting the processing original
-event using the original artifact during the whole lifecycle.
+The platform includes a compiler that turns the definition into an **durable hierarchical state machine**: 
+content-addressed, immutable, and verified for unreachable states, dead ends, effects without a consumer, 
+and unsatisfiable aggregation rules. The hierarchical state machine supports the processing of
+the original event using the same state machine for the duration of it's whole lifecycle, which helps to
+avoid data migrations.
 
 Processing is driven by **events**, each addressed to a state in the state machine hierarchy. The 
 platform takes one event at a time and does the following inside a single database transaction:
 
 1. Claim the event from the queue, in arrival order per target state machine, skipping anything another
    worker holds.
-2. Lock the target instance and its ancestors, shallowest first, so that concurrent workers on the same
-   instance never deadlock.
+2. Lock the target state machine and its ancestors, shallowest first, so that concurrent workers on the same
+   state machine never deadlock.
 3. Check the artifact: is there a transition from the current state on this event, and are
    the transition's conditions on the parent and on the children met? If not, the event is rejected
    and the rejection is recorded.
@@ -136,7 +136,7 @@ platform takes one event at a time and does the following inside a single databa
    Handlers are not allowed to perform any I/O to ...
 5. The plan is validated against the artifact -- a handler cannot move to an undeclared state or request
    an effect that may not be emitted from that state -- and applies it: record the state and data, create the
-   child state instances, enqueue the outgoing events, insert each effect as an **intent** with the request it
+   child state machines, enqueue the outgoing events, insert each effect as an **intent** with the request it
    needs, and append a checkpoint to the transition log.
 6. Commit.
 
@@ -144,7 +144,7 @@ The processing is all-or-nothing. If the worker crashes during processing, the e
 the local data is not changed. The next available worker restarts processing. The handler always sees 
 a consistent snapshot.
 
-Changes to outside world are **effects**, for example an operation sent over a queue, a call made to a 
+Changes to the outside world are **effects**, for example an operation sent over a queue, a call made to a 
 mainframe system, or a written file. The handler only records the intent of the effect. A separate
 **dispatcher** claims committed intents and calls the adapter. The intent is fully self-contained, 
 the current data is not sent, as it may have changed. The result -- dispatched, acknowledged, completed, 
@@ -157,7 +157,7 @@ deduplicated by the receiver. A *query* effect is asked about, and the answer be
 effect waits for an operator. Dispatcher crashes are handled by expiring leases,
 using the same policy. Handlers do not have to deal with the implementation complexity.
 
-Parent event have access to their children's **counters**. When a child transitions, the 
+Parent state machines have access to their children's **counters**. When a child transitions, the 
 parent's count for the child's new state is adjusted inside the enclosing transaction. A parent's transition may be
 guarded by an aggregate rule -- for example "every child is successful or failed", expressed as counters covering the
 child count -- and the rule is evaluated against those counters, instead of scanning children. A child
@@ -165,9 +165,9 @@ that enters a state its parent is waiting on sends the parent an event. If the r
 satisfied, the event is processed, otherwise it is rejected. Batch completion becomes an ordinary transition, 
 triggered by the completion of the processing of the last child.
 
-Every event, rejection, transition, effect outcome and data changes are **logged** in order. 
-State machine instances history can be reconstructed from the log, and compared with the
-current row, which can be used to run consistency checks on the store. Pure
+Every event, rejection, transition, effect outcome and data changes is **logged** in order. 
+State machine's history can be reconstructed from the log, and compared with the
+current data, which can be used to run consistency checks on the store. Pure
 handlers make **replay** of events possible. The recorded handler can be executed on the recorded 
 input and the plan can be compared with the committed plan. Deployment that would change the past can be
 prevented.
