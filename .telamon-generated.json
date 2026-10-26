@@ -1,8 +1,9 @@
 {
-  ".claude/skills/_lib/gitea-cli": "f81238dcd046e71eaa79438d6a9f28c07e2d03bf1433c47e20ed3534ef957d0a",
   ".claude/skills/brain/SKILL.md": "2bd16d8de5bc033044ffa44aa8d2a35d1babcb15e874025b24655c33993888bb",
   ".claude/skills/close-issue/SKILL.md": "4f2362ab545baf98dc16855b4787e09d9f8e7eb2dc0404ad9d2105556ee75685",
   ".claude/skills/close-issue/scripts/close-issue": "259590db2261da92d745e2eca2354f2d03c997da652bcd915df6cb12277a64e4",
+  ".claude/skills/comment-issue/SKILL.md": "296a784c2a91165469255375d41444f59f4134e18f09e219c5e47911e5bf8d4d",
+  ".claude/skills/comment-issue/scripts/comment-issue": "ce12313881635bab7e5a7aa6bfc35a0ede0fca2f4d6f92d7e9f7f09ae9c29fcf",
   ".claude/skills/create-bug/SKILL.md": "b064b7b8019f6f146b323cd33c57bc6a850d992dd7345316784c41715ba49738",
   ".claude/skills/create-bug/scripts/create-bug": "e6a982c69d88fbf75088561801d4f5aec905dc39a44d6bedd3332e0239cf1bd4",
   ".claude/skills/create-enhancement/SKILL.md": "114e4dbeac0bd5f58a78786f0083a9443c7c46566654b957d5342f23a834259c",
@@ -12,11 +13,12 @@
   ".claude/skills/list-issues/SKILL.md": "08338ff62bc85c93dcfabde14d1b99fcf15ae1a0ddda1fb9247f0fa672b3e26b",
   ".claude/skills/list-issues/scripts/list-issues": "83e8106d50ea6ac222f742813e0f1810d591b67ce440983928ee845df9217df2",
   "CLAUDE.md": "ff85538dbd5e9678f61750ec52db10437fe89d4872110efdf1e531eac56a1f5b",
-  "Dockerfile": "58a5f96c76ccfa4df50cdaed12f3cd5cee4d34dccf49447a7dc32a5e036e9659",
+  "Dockerfile": "be7c90214641397a4660f0c509bcaae9c4d748c2accc5655ce875ecf6e0a0555",
   "README.md": "14026c104fa5ed9f19a38e8518fddb5e86fbf925faf79fa7fc7ce1a5aa2cc7f9",
   "dev/screen-shell.sh": "03b60dd87e36f51c07bc802fbef277b62b27a15f292ad816bf7ddef7855d71b3",
   "dev/screenrc": "a27d2859e8949d9f9b27d0ff46d4952775bdf1386115e5e79784f7750223e521",
-  "docker-compose.yml": "7b423ab29c8a06b16cc47f452111d1d1d29d11324543226622672378f29bb510",
+  "dev/ssh_config": "d9b984e060450b02ee371c899450d8ec3323fde51ddafb46c7f016f5de9f5081",
+  "docker-compose.yml": "dcd9400fbd1f5d6948916dda7e8602cfc53203be5f0daca002a20e15ef677850",
   "docs/claude/concept.md": "b2ddb1700c857cbfe9f1fc631d7be58fbf3cb924db8251f01dc964feb995f7ce",
   "docs/claude/design.md": "55edb62c73c4a5574090af52f2894820a0a3d55f3eaaf0a21608d9391f3c0367",
   "docs/claude/e2e.md": "25a8f2e4571888354c56d3ecbae38c8486cc9ae8fb677990f6323a28d9224c66",
@@ -24,5 +26,5 @@
   "docs/claude/prototype.md": "773a1fa22ed15f5e2c2c36e66a9cfea1d79180c05a153948b476cb2274e47e2c",
   "docs/claude/testing.md": "3fb2b4b40a1bc79d45e3800324d450b8232e9e804fa84030e996f0b6a6fc986c",
   "immunis.toml": "cd64b4f008cb18c4fa66dd82b0bfc54b99669f74145903b6afadfc6386988ed2",
-  "release.py": "9a384516af6a472e29c25c2f21ed0241c2beeab0eae7d86424dd949ffa1ccaaf"
+  "release.py": "7150d5433a8c5ace60ec43766d776dd8606e5e0af28b17500566fd5807eb5cb5"
 }

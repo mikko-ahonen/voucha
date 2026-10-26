@@ -8,23 +8,20 @@ import subprocess
 import sys
 
 
-FLY_APP = "voucha"
-FLY_REGION = "ams"
-
-
-
-def run(cmd, check=True):
-    print(f"$ {cmd}")
-    return subprocess.run(cmd, shell=True, check=check)
-
-
 def deploy(prod=False):
-    env = "production" if prod else "staging"
-    app = FLY_APP if prod else f"{FLY_APP}-staging"
+    """voucha is not deployed from here.
 
-    print(f"Deploying voucha to {env} ({app})...")
+    This file used to run `fly deploy --app voucha` for every project,
+    because only the FLY_APP constant was gated on projects.yaml `fly:` and the
+    command was not. voucha has no `fly:` block and no Fly app of that name
+    exists, so running it failed in a way that looked like a broken deploy
+    rather than a wrong tool.
+    """
+    sys.exit(
+        "release.py does not deploy voucha: it has no `deploy:` in\n"
+        "telamon projects.yaml, so nothing ships it automatically.\n"
+    )
 
-    run(f"fly deploy --app {app} --region {FLY_REGION}")
 
 
 def main():

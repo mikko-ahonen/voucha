@@ -1,0 +1,21 @@
+# Telamon-generated ssh config for the voucha dev container
+# (dev/ssh_config, mounted as /home/dev/.ssh/config in scoped-git mode).
+# The service-user key is the default identity for the tulisalama Gitea —
+# plain git@git.tulisalama.com URLs and the git+ssh tool installs alike —
+# so nothing falls through to an operator key (there is none in the
+# container). Keys are mounted read-only from the node by docker-compose.yml.
+Host git.tulisalama.com git.tulisalama.com-voucha
+    HostName git.tulisalama.com
+    Port 2222
+    User git
+    IdentityFile /home/dev/.ssh/voucha_tulisalama
+    IdentitiesOnly yes
+    StrictHostKeyChecking accept-new
+
+# The GitHub backup copy (git_mirror: github) — a deploy key scoped to that
+# one repository, never an account key.
+Host github.com
+    User git
+    IdentityFile /home/dev/.ssh/voucha_github
+    IdentitiesOnly yes
+    StrictHostKeyChecking accept-new

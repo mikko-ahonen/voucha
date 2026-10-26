@@ -15,7 +15,7 @@ services:
       # from the tulisalama Gitea. Scoped key when provisioned, operator
       # id_ed25519 as the pre-migration fallback. Passphraseless.
       ssh:
-        - default=${HOME}/.ssh/id_ed25519
+        - default=${HOME}/.ssh/voucha_tulisalama
 
 
     volumes:
@@ -27,9 +27,15 @@ services:
       # on any node, which a raw host path could not.
       - /srv/shares/transcribe:/data/transcribe
       - ../../.workspaces/voucha:/workspaces
-      - ~/.ssh/id_ed25519:/home/dev/.ssh/id_ed25519:ro
       - ~/.ssh/known_hosts:/home/dev/.ssh/known_hosts:ro
-      - ~/.ssh/config:/home/dev/.ssh/config:ro
+      # Scoped-key mode: only this project's service-user key, with the
+      # generated project ssh config (dev/ssh_config) as ~/.ssh/config — the
+      # service key is the default identity for git.tulisalama.com and the
+      # deploy key (git_mirror: github) for github.com. No operator key, no
+      # personal ssh config.
+      - ~/.ssh/voucha_tulisalama:/home/dev/.ssh/voucha_tulisalama:ro
+      - ./dev/ssh_config:/home/dev/.ssh/config:ro
+      - ~/.ssh/voucha_github:/home/dev/.ssh/voucha_github:ro
     environment:
       - CLAUDE_CONFIG_DIR=/workspaces/claude
       - CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1
