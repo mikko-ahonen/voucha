@@ -3,41 +3,41 @@
 ## Introduction
 
 Modern business systems are complex and fragile. Most transactions within an organization need several
-systems to interoperate, and increasingly the chain reaches services in another organization, over
-networks nobody in the chain controls.
+systems to interoperate, and the chain often reaches services in another organization, over
+unreliable networks.
 
 Historically, reliable systems were built on Transaction Processing (TP) monitors on mainframes. Their
 great benefit was that a unit of work spanning several services committed or rolled back as one. The
-machinery for that still exists -- XA and two-phase commit -- but the industry abandoned it: a
-distributed transaction couples every participant's availability to every other's, and it cannot
-enlist a third party you do not control. While the trade was made for good reasons, but what was lost in the
-trade was never replaced.
+machinery for that still exists -- XA and two-phase commit -- but it has been mostly abandoned by the
+industry. A distributed transaction couples every participant's availability to every other's, and it cannot
+enlist a third party you do not control.
 
-What replaced it is **eventual consistency**: replicas converge once
-updates stop, but it has weak guarantees for typical situtions. Business rules such as "every debit has a 
-matching credit" hold at no particular moment, and every consumer of the data must be built around the
+What replaced it is **eventual consistency**: replicas converge once updates stop, but it has weak 
+guarantees for typical situtions. Business rules such as "every debit has a matching credit" hold 
+at no particular moment, and every consumer of the data must be built around the
 gap. As there are typically many consumers, including frontends, the consistency problem is multiplied.
 
 The proposed remedy is the **saga**: a sequence of local transactions, each with a compensating action
-that undoes it if a later step fails. Two facts undermine this. First, compensation often does not
-exist -- money already sent, a message already delivered, a letter already posted. Second, sagas give
+that undoes it if a later step fails. Two facts undermine this. Firstly, compensation often does not
+exist -- money already sent, a message already delivered, a letter already posted. Secondly, sagas give
 up isolation: between steps, every other reader sees the intermediate state and may act on it. Of the
-ACID properties, a saga keeps durability and little else.
+ACID properties, a saga can only guarantee durability.
 
 Transactional message queues can close some of the gap, but the popular ones optimize for throughput.
 Kafka transactions, for example, make a group of writes and the consumer's offset commit atomic within
-Kafka; but recipient's own processing cannot participate in the transaction. End-to-end transactions 
+Kafka. Recipient's processing cannot participate in the transaction. End-to-end transactions 
 stop at the broker.
 
-The result is that distributed failure modes which a TP monitor made impossible are reintroduced. They are
-rare, and most organizations absorb them with manual reconciliation.
+The distributed failure modes which a TP monitor made impossible are not generally solved. They are
+rare, and most organizations absorb them with manual reconciliation and error investigation by
+the operational personnel.
 
 TP monitors also had limitations that contemporary requirements expose. Systems are more
-interconnected than before, and external systems are on the critical path: European banks face new
-requirements for online payments, and compliance checks may depend on third-party services. A call
-into another organization has failure modes a mainframe never had to name. And modern systems must
-still interoperate with legacy systems built around batch processing, which fits online processing
-badly.
+interconnected than before, and external systems may be on the critical path. For example, European banks 
+face new requirements for online payments, and compliance checks may depend on third-party services. A call
+into another organization has new failure modes that were not present in mainframe system. Modern systems may
+also need to interoperate with legacy systems built around batch processing, which is difficult to 
+reconcile with online processing.
 
 ## A Modern Approach
 
@@ -45,42 +45,39 @@ A modern successor to the TP monitor cannot bring the external call back inside 
 it can do is make the *uncertainty* of that call a first-class, durable part of the system's state,
 and resolve it by a declared policy, instead of writing the handling for each service.
 
-The most important requirements for a modern equivalent:
+The important requirements for a modern equivalent:
 
 * Business state changes exactly once, durably, in one local transaction, with a checkpoint that lets
   processing resume after any failure.
 * An effect on an external system is recorded as an intent in that same transaction and executed
-  afterwards. Its outcome -- including "unknown" -- is recorded and drives the next state change.
-* The uncertain outcome is handled by a policy declared per effect: a retry-safe call is repeated
-  under an idempotency key, a query-able one is asked about, anything else waits for a human.
+  afterwards. The outcome -- including "unknown" -- is recorded and drives the next state change.
+* The uncertain outcome is handled depending on the integrated system. If the system supports
+  retries, the call is repeated maintaining a consistent key. If the system supports querying the 
+  state, the query is carried out. In some cases, the situation needs to be handled by a human operator.
   "Exactly once" is achieved for recorded state; for the external call the guarantee is
-  at-least-once or at-most-once, made safe by idempotency.
-* Ordering is preserved where it matters: per node, not globally.
+  at-least-once or at-most-once, made safe by idempotency and state queries.
+* Ordering is preserved where it matters: per state machine, but not globally.
 
-Also needed, with lower weight:
+Also needed:
 
-* Temporary network failures are masked automatically.
-* External systems are reached over queues, synchronous or asynchronous RPC (e.g. REST).
-* Reachability, liveness and the routing of every outcome can be verified before deployment
-  and this can be formally verified with external tools.
+* Temporary network failures are automatically masked.
+* External systems are reached over queues, or over RPC calls (e.g. REST).
+* Reachability, liveness and the routing of every outcome can be formally verified before deployment
+  with external tools.
 * Observability sufficient for operations and testing, including deterministic replay from the log.
-* Versioned deployment: new versions of a state machine can be rolled out while old versions
+* Versioned deployment: new versions of the operations can be rolled out while old versions
   are still available.
 
-One requirement can be dropped for typical business use: the performance of hyperscalers. Most systems
-and processes in a corporation process thousands of transactions a second at most, often far fewer.
+Typical business use can drop one requirement: the performance and scalability of hyperscalers, such 
+as Google and Facebook. Most systems and processes in a corporation process thousands of transactions 
+a second at most, often far fewer.
 
-### How this differs from workflow engines
+Durable execution and workflow engines also give durable state and retries. Their support for
+typical integration use cases is limited. Reliable implementation of retry logic is difficult, and 
+this is a typical source of distributed failure modes. Durable-exeecution and workflow engines also 
+have poor support for cases combining batches with online transactions.
 
-Durable-execution and workflow engines also give durable state and
-retries. The differences are in what is declared rather than coded. Here the state machine is a
-compiled artifact that can be verified; the handling of an uncertain external outcome is a policy
-attached to the effect, not retry logic in the activity; and the model is hierarchical, with a
-parent's completion defined as an aggregate over its children. That last point is what resolves the
-batch-versus-online mismatch: a batch is simply a parent node whose children are the online
-transactions, and one model serves both.
-
-## How To Build It
+## Vision
 
 Is it realistic to build a successor to systems battle-tested over decades? Three things make it
 plausible.
@@ -88,21 +85,94 @@ plausible.
 The algorithms are known. The research and the textbooks that describe how TP monitors and database
 engines work are available to anyone.
 
+The uncertain outcomes can be solved with a persistent state machine that has built-in support for
+various handling policies. If the state machine supports hierarchical states, the use cases combining
+batches and online transactions can be supported.
+
 PostgreSQL supplies most of what a TP monitor had to build itself: the durable log, locking, recovery,
 and -- through `SELECT ... FOR UPDATE SKIP LOCKED` -- a transactional work queue. Message formats with
-bindings for every language take care of the rest. What remains is the state machine kernel, the
-effect dispatcher and the compiler, and that core turns out to be small, because the architecture is
-simple once the database does the hard part.
+bindings for every language exist.
 
-Reliability, not throughput, is the optimization target. The industry has optimized throughput partly
-because the solutions are well known; most corporate workloads do not need them.
+What remains is small: the state machine runtime, effect execution and verification tooling, because 
+the architecture can be built on top of a database and queues.
 
-Independent deployment is the microservice promise worth keeping, and the platform keeps it by
-versioning the deployed state machines rather than the services around them: a tree is pinned to the
-artifact it started under, and a new version applies only to new trees.
+We should optimize for reliability instead of throughput. The industry has optimized throughput partly
+because the solutions are well known, but most corporate workloads do not need them.
 
-Finally, hierarchical state machines become complex enough that formal verification pays for itself.
-The compiler already rejects dead-end states and unrouted outcomes; open source model checkers can
-take the exported model further.
+Microservice architectures offered independent deployments, and this can be truly delivered by versioning the 
+deployed state machine hierarchy as a whole, instead of services around them.
 
-## How Does It Work
+As hierarchical state machines are often complex, the platform should also support formal verification of 
+the state machine.
+
+## How Should It Work
+
+The platform manages a **hierarhical state machine tree**. For batch processing, let's use a typical 
+file-based batch processing example where file contains batches, and a batch contains operations.
+The consistency unit must be file, not the individual operations.
+
+The state machines are **declared, not coded**. The definition must include both the states, 
+and events each state supports. The terminal states must be identified. To implement uncertainty
+policies, every transition must declare the effects that the transition may create and then await.
+
+The platform includes a compiler that turns the definition into an **artifact**: content-addressed, 
+immutable, and verified for unreachable states, dead ends, effects without a consumer, and unsatisfiable
+aggregation rules. The hierarhical state machine prevents migrations by supporting the processing original
+event using the original artifact during the whole lifecycle.
+
+Processing is driven by **events**, each addressed to a state in the state machine hierarchy. The 
+platform takes one event at a time and does the following inside a single database transaction:
+
+1. Claim the event from the queue, in arrival order per target state machine, skipping anything another
+   worker holds.
+2. Lock the target instance and its ancestors, shallowest first, so that concurrent workers on the same
+   instance never deadlock.
+3. Check the artifact: is there a transition from the current state on this event, and are
+   the transition's conditions on the parent and on the children met? If not, the event is rejected
+   and the rejection is recorded.
+4. Run the transition handler. Transition handlers are pure functions that can access the event, 
+   the artifact, and local data in the database. The handler returns a **plan**: the new state, changes to the local data,
+   children to create, events to send to other state machines, effects to request, and the events being awaited. 
+   Handlers are not allowed to perform any I/O to ...
+5. The plan is validated against the artifact -- a handler cannot move to an undeclared state or request
+   an effect that may not be emitted from that state -- and applies it: record the state and data, create the
+   child state instances, enqueue the outgoing events, insert each effect as an **intent** with the request it
+   needs, and append a checkpoint to the transition log.
+6. Commit.
+
+The processing is all-or-nothing. If the worker crashes during processing, the event is left unclaimed and
+the local data is not changed. The next available worker restarts processing. The handler always sees 
+a consistent snapshot.
+
+Changes to outside world are **effects**, for example an operation sent over a queue, a call made to a 
+mainframe system, or a written file. The handler only records the intent of the effect. A separate
+**dispatcher** claims committed intents and calls the adapter. The intent is fully self-contained, 
+the current data is not sent, as it may have changed. The result -- dispatched, acknowledged, completed, 
+failed, timed out -- becomes an event itself, processed by the state machine that processed the original
+event, using the same single-transaction rule.
+
+If the adapter crashes and the call result is not known, it is resolved by the effect's declared 
+**uncertainty policy**. A *retry-safe* effect is sent again under the same idempotency key, so it can be
+deduplicated by the receiver. A *query* effect is asked about, and the answer becomes the outcome. A *manual*
+effect waits for an operator. Dispatcher crashes are handled by expiring leases,
+using the same policy. Handlers do not have to deal with the implementation complexity.
+
+Parent event have access to their children's **counters**. When a child transitions, the 
+parent's count for the child's new state is adjusted inside the enclosing transaction. A parent's transition may be
+guarded by an aggregate rule -- for example "every child is successful or failed", expressed as counters covering the
+child count -- and the rule is evaluated against those counters, instead of scanning children. A child
+that enters a state its parent is waiting on sends the parent an event. If the rule is 
+satisfied, the event is processed, otherwise it is rejected. Batch completion becomes an ordinary transition, 
+triggered by the completion of the processing of the last child.
+
+Every event, rejection, transition, effect outcome and data changes are **logged** in order. 
+State machine instances history can be reconstructed from the log, and compared with the
+current row, which can be used to run consistency checks on the store. Pure
+handlers make **replay** of events possible. The recorded handler can be executed on the recorded 
+input and the plan can be compared with the committed plan. Deployment that would change the past can be
+prevented.
+
+Versioning is based on the artifacts. A new definition compiles to a new artifact. Processing that started
+under old state machines is run to completion using that old state machine. New processing uses the 
+new state machine. The platform supports running two versions of the full state machine side by side,
+without migration of in-flight work.
