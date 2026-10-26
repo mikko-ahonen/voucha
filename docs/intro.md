@@ -56,7 +56,7 @@ The important requirements for a modern equivalent:
   state, the query is carried out. In some cases, the situation needs to be handled by a human operator.
   "Exactly once" is achieved for recorded state; for the external call the guarantee is
   at-least-once or at-most-once, made safe by idempotency and state queries.
-* Ordering is preserved where it matters: per state machine, but not globally.
+* Ordering is preserved where it matters: per unit of work, but not globally.
 
 Also needed:
 
@@ -64,7 +64,7 @@ Also needed:
 * External systems are reached over queues, or over RPC calls (e.g. REST).
 * Reachability, liveness and the routing of every outcome can be formally verified before deployment.
 * Observability sufficient for operations and testing, including deterministic replay from the log.
-* Versioned deployment: new versions of the operations can be rolled out while old versions
+* Versioned deployment: new versions of the processing logic can be rolled out while old versions
   are still available.
 
 Typical business use can drop one requirement: the performance and scalability of hyperscalers, such 
@@ -100,7 +100,7 @@ We should optimize for reliability instead of throughput. The industry has optim
 because the solutions are well known, but most corporate workloads do not need them.
 
 Microservice architectures offered independent deployments, and this can be truly delivered by versioning the 
-deployed state machine hierarchy as a whole, instead of services around them.
+deployed state machine hierarchy as a whole, instead of services around it.
 
 As hierarchical state machines are often complex, the platform should also support formal verification of 
 the state machine.
@@ -127,7 +127,7 @@ Processing is driven by **events**, each addressed to a state machine in the hie
 platform takes one event at a time and does the following inside a single database transaction:
 
 1. Claim the event from the queue, in arrival order per target state machine, skipping anything another
-   worker holds.
+   worker process holds.
 2. Lock the target state machine and its ancestors, shallowest first. Concurrent workers on the same
    hierarchy never deadlock.
 3. Check the compiled definition: is there a transition from the current state on this event, and are
@@ -148,14 +148,16 @@ The processing is all-or-nothing. If the worker crashes during processing, the e
 the local data is not changed. The next available worker restarts processing. The handler always sees 
 a consistent snapshot.
 
-Changes to the outside world are **effects**, for example an operation sent over a queue, a call made to a 
-mainframe system, or a written file. The handler only records the intent of the effect. A separate
-**dispatcher** claims committed intents and calls the adapter. The intent is fully self-contained, 
-the current data is not sent, as it may have changed. The result -- dispatched, acknowledged, completed, 
-failed, timed out -- becomes an event itself, processed by the state machine that processed the original
-event, using the same single-transaction rule.
+Changes to the outside world are **effects**, for example an operation sent
+over a queue, a call made to a mainframe system, or a written file. The handler
+only records the intent of the effect. A separate **dispatcher** claims
+committed intents and calls the adapter, the code that talks to the external
+system.  The intent is fully self-contained, the current data is not sent, as
+it may have changed. The result -- dispatched, acknowledged, completed, failed,
+timed out -- becomes an event itself, processed by the state machine that
+created the intent, using the same single-transaction rule.
 
-If the adapter crashes and the call result is not known, it is resolved by the effect's declared 
+If the call fails in any way that leaves the result unknown, it is resolved by the effect's declared 
 **uncertainty policy**. A *retry-safe* effect is sent again under the same idempotency key, so it can be
 deduplicated by the receiver. A *query* effect is asked about, and the answer becomes the outcome. A *manual*
 effect waits for an operator. Dispatcher crashes are handled by expiring leases,
