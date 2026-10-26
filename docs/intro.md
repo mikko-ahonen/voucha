@@ -9,27 +9,27 @@ unreliable networks.
 Historically, reliable systems were built on Transaction Processing (TP) monitors on mainframes. Their
 great benefit was that a unit of work spanning several services committed or rolled back as one. The
 machinery for that still exists -- XA and two-phase commit -- but it has been mostly abandoned by the
-industry. A distributed transaction couples every participant's availability to every other's, and it cannot
+industry. A distributed transaction couples the availabilities of all participants, and it cannot
 enlist a third party you do not control.
 
-What replaced it is **eventual consistency**: replicas converge once updates stop, but it has weak 
-guarantees for a typical situation. Business rules such as "every debit has a matching credit" hold 
-at no particular moment, and every consumer of the data must be built around the
+It was replaced by **eventual consistency**: replicas converge once updates stop, but it has weak 
+guarantees for a typical situation. There is no particular moment when a business rules such as 
+"every debit has a matching credit" holds, and every consumer of the data must be built around the
 gap. As there are typically many consumers, including frontends, the consistency problem is multiplied.
 
 The proposed remedy is the **saga**: a sequence of local transactions, each with a compensating action
-that undoes it if a later step fails. Two facts undermine this. Firstly, compensation often does not
+that undoes it if a later step fails. This is undermined by two facts. Firstly, compensation often does not
 exist -- money already sent, a message already delivered, a letter already posted. Secondly, sagas give
 up isolation: between steps, every other reader sees the intermediate state and may act on it. Of the
 ACID properties, a saga can only guarantee durability.
 
-Transactional message queues can close some of the gap, but the popular ones optimize for throughput.
+Transactional message queues can close some of the gap, but the popular queues optimize for throughput.
 Kafka transactions, for example, make a group of writes and the consumer's offset commit atomic within
 Kafka. The recipient's processing cannot participate in the transaction. End-to-end transactions 
 stop at the broker.
 
-The distributed failure modes which a TP monitor made impossible are not generally solved. They are
-rare, and most organizations absorb them with manual reconciliation and error investigation by
+There are no general solutions for the distributed failure modes which the TP monitors made impossible. They are
+rare, and most organizations absorb them with manual reconciliation and error investigation by 
 the operational personnel.
 
 TP monitors also had limitations that contemporary requirements expose. Systems are more
@@ -41,9 +41,9 @@ reconcile with online processing.
 
 ## A Modern Approach
 
-A modern successor to the TP monitor cannot bring the external call back inside the transaction. What
-it can do is make the *uncertainty* of that call a first-class, durable part of the system's state,
-and resolve it by a declared policy, instead of hand-writing the handling in each service.
+A modern successor to the TP monitor cannot bring the external call back inside the transaction. But
+*uncertainty* of that call can be made a first-class, durable part of the system's state,
+that can be resolved by a declared policy, instead of hand-writing the handling in each service.
 
 The important requirements for a modern equivalent:
 
@@ -69,7 +69,7 @@ Also needed:
 
 Typical business use can drop one requirement: the performance and scalability of hyperscalers, such 
 as Google and Facebook. Most systems and processes in a corporation process thousands of transactions 
-a second at most, often far fewer.
+a second at most, often far less.
 
 Durable execution and workflow engines give durable state, but retries, idempotency and status queries against
 the external system need to be implemented in the activity code, possibly using a separate integration platform.
@@ -99,7 +99,7 @@ the architecture can be built on top of a database and queues.
 We should optimize for reliability instead of throughput. The industry has optimized throughput partly
 because the solutions are well known, but most corporate workloads do not need them.
 
-Microservice architectures offered independent deployments, and this can be truly delivered by versioning the 
+Microservice architectures offered independent deployments, and this can be delivered by versioning the 
 deployed state machine hierarchy as a whole, instead of services around it.
 
 As hierarchical state machines are often complex, the platform should also support formal verification of 
