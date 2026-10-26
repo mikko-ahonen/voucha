@@ -152,7 +152,7 @@ Changes to the outside world are **effects**, for example an operation sent
 over a queue, a call made to a mainframe system, or a written file. The handler
 only records the intent of the effect. A separate **dispatcher** claims
 committed intents and calls the adapter, the code that talks to the external
-system.  The intent is fully self-contained, the current data is not sent, as
+system. The intent is fully self-contained, the current data is not sent, as
 it may have changed. The result -- dispatched, acknowledged, completed, failed,
 timed out -- becomes an event itself, processed by the state machine that
 created the intent, using the same single-transaction rule.
