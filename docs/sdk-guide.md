@@ -366,40 +366,78 @@ the checkpoint, so it replays like any other rule.
 
 ## Java
 
-The Java SDK is an authoring surface over the same core. An annotated method becomes the same
-transition spec, and `Plan.build()` returns the same plan data, so the kernel cannot tell which
-language wrote a handler.
+The Java SDK is an authoring surface over the same core. A `ProcessProfile` declares the node
+types, events, effects and routes; `@Transition`-annotated methods declare the transitions and
+carry their handlers; `Plan.build()` returns the same plan data the Clojure API produces. The
+kernel cannot tell which language wrote a process. The order example,
+`java-src/example/OrderProfile.java` and `OrderHandlers.java`, is a complete process in Java.
+
+The definition:
 
 ```java
-@Transition(nodeType = "Transaction", from = "TX_VALIDATED", on = "TransactionScreeningStart",
-            to = "TX_SCREENING",
-            effects = {"screening.check"}, await = {"TransactionScreeningCleared"})
-public IPersistentMap screen(NodeContext ctx, Event event) {
-    Map<String, Object> request = new HashMap<>();
-    request.put("tx-id", ctx.nodeId());
-    request.put("amount", ctx.data("amount"));
+public final class OrderProfile implements ProcessProfile {
+    public void define(ProfileBuilder p) {
+        p.profile("order", "v1")
+         .events("OrderPlaced", "OrderValid", "ItemSettled", "PaymentCharged", ...)
+         .effect(EffectSpec.external("payment.charge")
+                     .query("payment.status")          // never charge twice: ask instead
+                     .onCompletion("PaymentCharged")
+                     .onFailure("PaymentDeclined"))
+         .nodeType("Order")
+             .mayContain("Item")
+             .states("ORDER_NEW", "ORDER_RESERVING", ..., "ORDER_COMPLETED", "ORDER_CANCELLED")
+             .initialState("ORDER_NEW")
+             .terminalStates("ORDER_COMPLETED", "ORDER_CANCELLED", ...)
+             .failureState("ORDER_CANCELLED")
+             .mayEmitEffects("payment.charge", ...)
+             .counter("items-reserved", "Item", "ITEM_RESERVED")
+         .nodeType("Item")
+             ...
+         .routeUpward("ItemSettled", "Item", "Order");
+    }
+}
+```
+
+`EffectSpec.external(name)` and `EffectSpec.store(name, adapter)` default to version `v1`, an
+idempotency key of tree and node, and the retry-safe policy; `query(statusQuery)` and
+`manual()` change the policy, `idempotencyKey(...)` the key, and `onDispatch`, `onAck`,
+`onCompletion`, `onFailure` and `completionTimeout` the outcome events.
+
+A transition:
+
+```java
+@Transition(nodeType = "Order", from = "ORDER_RESERVING", on = "ItemSettled", to = "ORDER_DECIDING",
+            emit = {"OrderAllReserved", "OrderShort"},
+            countersCoverChildren = {"items-reserved", "items-unavailable"})
+public IPersistentMap decide(NodeContext ctx, Event event) {
+    boolean allReserved = ctx.counter("items-unavailable") == 0;
     return ctx.plan()
-        .state("TX_SCREENING")
-        .call(EffectIntent.of("screening.check", request))
-        .await("TransactionScreeningCleared")
-        .timeoutAfter(Duration.ofMinutes(15), "TransactionScreeningTimedOut")
+        .state("ORDER_DECIDING")
+        .emitTo(ctx.nodeId(), allReserved ? "OrderAllReserved" : "OrderShort")
         .build();
 }
 ```
 
+The annotation carries the handler, `effects`, `await`, `emit`, and the two common hierarchy
+rules: `parentState` (and `parentStateForbidden`) and `countersCoverChildren`. Other rules can
+be added to the assembled definition in Clojure.
+
 `NodeContext` gives `nodeId()`, `nodeType()`, `localState()`, `data(key)`, `counter(name)`,
 `childCount()` and `parentState()`. `Plan` has `state`, `set`, `setIn`, `remove`, `increment`,
-`append`, `emit`, `call`, `store`, `child`, `await` and `timeoutAfter`. The annotation carries
-the handler, effects, awaits and emits; hierarchy rules stay in the definition, which the
-annotated transitions are laid over.
+`append`, `emit`, `emitTo`, `call`, `store`, `child`, `await` and `timeoutAfter`.
 
-Compile with `clojure -T:build javac`, then scan the class and merge the result into your
-definition and handlers:
+Compile with `clojure -T:build javac`, then assemble the definition and handlers:
 
 ```clojure
-(let [{:keys [transitions handlers]} (jsdk/scan example.BatchTransitions)]
-  ...)
+(require '[voucha.sdk.java :as jsdk])
+
+(def assembled (jsdk/definition {:profile (example.OrderProfile.)
+                                 :handler-classes [example.OrderHandlers]
+                                 :chain-views {...}}))   ; optional, in Clojure
+
+(def app {:definition (:definition assembled) :handlers (:handlers assembled)})
 ```
 
-`java-src/example/BatchTransitions.java` and `tests/voucha/java_sdk_test.clj` show the whole
-round trip.
+`src/voucha/example/order.clj` is exactly that glue, and `tests/voucha/order_example_test.clj`
+drives the result through the kernel. Chain views are declared in Clojure data; everything else
+about the process can be in Java.

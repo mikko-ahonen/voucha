@@ -46,6 +46,13 @@
   are cached by their content-addressed id -- the kernel no longer transfers and re-parses the
   profile on every event -- and the receipt-order claim probe has a composite index for large
   backlogs.
+- A second example, an order and its line items, written in Java (`example.OrderProfile`,
+  `example.OrderHandlers`) and assembled by `voucha.example.order`. State diagrams of both
+  examples are rendered to `docs/diagrams/` by `bin/render-diagrams`.
+- Java SDK: `Plan.emitTo` for targeted events; `@Transition` carries `parentState`,
+  `parentStateForbidden` and `countersCoverChildren` rules; `ProfileBuilder` declares events,
+  effects (`EffectSpec`) and upward routes, so a whole process can be written in Java. Nested
+  Java maps and lists from the builder are converted all the way down.
 - The command line is `voucha` (was `txsm`), with a `bin/voucha` launcher; library logging is
   kept to warnings in command output, and a missing database is reported in one line.
 - `voucha init` overrides a real transition of the example (`file/received`) and, when run from a

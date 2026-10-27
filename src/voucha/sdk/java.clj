@@ -34,7 +34,14 @@
            :handler (handler-symbol klass m)}
     (seq (.effects ann)) (assoc :effects (vec (.effects ann)))
     (seq (.await ann)) (assoc :await (vec (.await ann)))
-    (seq (.emit ann)) (assoc :emit (vec (.emit ann)))))
+    (seq (.emit ann)) (assoc :emit (vec (.emit ann)))
+    (seq (.parentState ann)) (update :requires (fnil conj [])
+                                     {:constraint :parent-state :allowed (vec (.parentState ann))})
+    (seq (.parentStateForbidden ann)) (update :requires (fnil conj [])
+                                              {:constraint :parent-state :forbidden (vec (.parentStateForbidden ann))})
+    (seq (.countersCoverChildren ann)) (update :requires (fnil conj [])
+                                               {:constraint :counters-cover-children
+                                                :counters (mapv keyword (.countersCoverChildren ann))})))
 
 (defn- annotated-methods
   [^Class klass]
@@ -68,11 +75,25 @@
           classes))
 
 (defn- keywordize-keys
+  "Java maps and lists in, Clojure maps and vectors with keyword keys out, all
+  the way down."
   [x]
   (cond
-    (map? x) (into {} (map (fn [[k v]] [(if (string? k) (keyword k) k) (keywordize-keys v)])) x)
-    (sequential? x) (mapv keywordize-keys x)
+    (instance? java.util.Map x) (into {} (map (fn [[k v]] [(if (string? k) (keyword k) k) (keywordize-keys v)])) x)
+    (instance? java.util.List x) (mapv keywordize-keys x)
     :else x))
+
+(defn- effect-spec->clj
+  "An EffectSpec's map uses strings throughout; the definition wants keywords
+  for keys, for the kind and policy, and for the key fields."
+  [spec]
+  (let [m (keywordize-keys spec)]
+    (cond-> (-> m
+                (update :kind keyword)
+                (update :uncertainty-policy keyword)
+                (update :idempotency-key #(mapv keyword %))
+                (update :correlation-key keyword))
+      (:completion-timeout-ms m) (update :completion-timeout-ms long))))
 
 (defn profile-definition
   "Run a Java ProcessProfile and return its definition fragment as Clojure data.
@@ -88,7 +109,13 @@
                               [nt (-> (keywordize-keys (into {} spec))
                                       (update :counters
                                               #(when % (into {} (map (fn [[k v]] [(keyword k) v])) %))))]))
-                       (.nodeTypes b))}))
+                       (.nodeTypes b))
+     :events (set (.events b))
+     :effects (into {} (map (fn [[n spec]] [n (effect-spec->clj (into {} spec))])) (.effects b))
+     :routing (mapv (fn [r] (-> (keywordize-keys (into {} r))
+                                (update :scope keyword)
+                                (update :on-unsatisfied keyword)))
+                    (.routes b))}))
 
 (defn definition
   "Assemble a full definition from a Java profile plus Java handler classes."
@@ -96,10 +123,10 @@
   (let [{:keys [transitions handlers]} (scan-all handler-classes)
         base (if profile (profile-definition profile) {})]
     {:definition (-> base
-                     (assoc :events (set events)
-                            :effects (or effects {})
+                     (assoc :events (into (set (:events base)) events)
+                            :effects (merge (:effects base) effects)
                             :transitions transitions
-                            :routing (vec routing)
+                            :routing (into (vec (:routing base)) routing)
                             :chain-views (or chain-views {}))
                      (update :node-types #(merge-with merge % node-types)))
      :handlers handlers}))

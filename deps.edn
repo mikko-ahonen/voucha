@@ -15,7 +15,7 @@
  ;; the only namespace that touches it, which is why it lives under dev/ rather
  ;; than src/: a production runtime never loads it.
  {:dev
-  {:extra-paths ["dev"]
+  {:extra-paths ["dev" "target/classes"]
    :extra-deps {io.zonky.test/embedded-postgres {:mvn/version "2.0.7"}
                 io.zonky.test.postgres/embedded-postgres-binaries-linux-amd64
                 {:mvn/version "16.2.0"}}}

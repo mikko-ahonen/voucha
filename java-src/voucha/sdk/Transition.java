@@ -33,4 +33,17 @@ public @interface Transition {
 
     /** Events this transition emits. */
     String[] emit() default {};
+
+    /** The parent must be in one of these states (a :parent-state rule). */
+    String[] parentState() default {};
+
+    /** The parent must not be in any of these states. */
+    String[] parentStateForbidden() default {};
+
+    /**
+     * An aggregation rule: the named counters on this node must together cover
+     * every child (a :counters-cover-children rule). The transition is usually
+     * reached by an event bubbled up from a child.
+     */
+    String[] countersCoverChildren() default {};
 }

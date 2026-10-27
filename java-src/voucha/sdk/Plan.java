@@ -43,6 +43,7 @@ public final class Plan {
     private static final Keyword TIMEOUT = Keyword.intern("timeout");
     private static final Keyword EVENT_TYPE = Keyword.intern("event-type");
     private static final Keyword PAYLOAD = Keyword.intern("payload");
+    private static final Keyword TARGET_NODE_ID = Keyword.intern("target-node-id");
     private static final Keyword EFFECT = Keyword.intern("effect");
     private static final Keyword REQUEST = Keyword.intern("request");
     private static final Keyword NODE_ID = Keyword.intern("node-id");
@@ -106,6 +107,20 @@ public final class Plan {
 
     public Plan emit(String eventType, IPersistentMap payload) {
         emit.add(PersistentHashMap.create(EVENT_TYPE, eventType, PAYLOAD, payload));
+        return this;
+    }
+
+    /**
+     * Create an internal event addressed at a specific node: a child this plan
+     * creates, or this node itself. An untargeted {@link #emit} bubbles upward to
+     * the parent instead.
+     */
+    public Plan emitTo(String nodeId, String eventType) {
+        return emitTo(nodeId, eventType, PersistentHashMap.EMPTY);
+    }
+
+    public Plan emitTo(String nodeId, String eventType, IPersistentMap payload) {
+        emit.add(PersistentHashMap.create(EVENT_TYPE, eventType, PAYLOAD, payload, TARGET_NODE_ID, nodeId));
         return this;
     }
 

@@ -1,0 +1,21 @@
+#!/usr/bin/env sh
+# Render the examples' state diagrams to docs/diagrams/*.svg from their compiled
+# definitions, using a JVM-hosted Graphviz (no `dot` binary needed). Rerun after
+# changing a definition; the SVGs are committed so the docs render on GitHub.
+cd "$(dirname "$0")/.." && exec clojure \
+  -J-Dorg.slf4j.simpleLogger.defaultLogLevel=warn \
+  -Sdeps '{:deps {guru.nidi/graphviz-java {:mvn/version "0.18.1"}
+                  com.eclipsesource.j2v8/j2v8_linux_x86_64 {:mvn/version "4.6.0"}}}' \
+  -M:dev -e '
+(require (quote voucha.compiler) (quote voucha.graph) (quote voucha.example.order) (quote voucha.profiles.file-batch-transaction))
+(import (guru.nidi.graphviz.engine Graphviz Format GraphvizV8Engine GraphvizEngine))
+(Graphviz/useEngine (GraphvizV8Engine.) (into-array GraphvizEngine []))
+(defn render! [name definition]
+  (let [specs (:specs (voucha.compiler/compile-definition definition))]
+    (let [path (str "docs/diagrams/" name ".svg")]
+      (spit path (.. (Graphviz/fromString (voucha.graph/to-dot specs)) (render Format/SVG) (toString)))
+      (println "wrote" path))))
+(render! "order" voucha.example.order/definition)
+(render! "sepa" voucha.profiles.file-batch-transaction/definition)
+(shutdown-agents)
+' "$@"

@@ -18,6 +18,9 @@ public final class ProfileBuilder {
     private String name;
     private String version;
     private final Map<String, Map<String, Object>> nodeTypes = new LinkedHashMap<>();
+    private final List<String> events = new ArrayList<>();
+    private final Map<String, Map<String, Object>> effects = new LinkedHashMap<>();
+    private final List<Map<String, Object>> routes = new ArrayList<>();
     private String current;
 
     public ProfileBuilder profile(String name, String version) {
@@ -77,7 +80,37 @@ public final class ProfileBuilder {
         return this;
     }
 
+    /** Declare event types. Every event a transition consumes, emits or awaits must be declared. */
+    public ProfileBuilder events(String... eventTypes) {
+        events.addAll(Arrays.asList(eventTypes));
+        return this;
+    }
+
+    /** Declare an effect. See {@link EffectSpec}. */
+    public ProfileBuilder effect(EffectSpec spec) {
+        effects.put(spec.name(), spec.toMap());
+        return this;
+    }
+
+    /**
+     * Route an event a child emits without a target up to its parent. A parent
+     * whose rule is not yet met ignores the event rather than rejecting it.
+     */
+    public ProfileBuilder routeUpward(String event, String fromType, String toType) {
+        Map<String, Object> r = new LinkedHashMap<>();
+        r.put("event", event);
+        r.put("from-node-type", fromType);
+        r.put("to-node-type", toType);
+        r.put("scope", "upward");
+        r.put("on-unsatisfied", "ignore");
+        routes.add(r);
+        return this;
+    }
+
     public String name() { return name; }
     public String version() { return version; }
     public Map<String, Map<String, Object>> nodeTypes() { return nodeTypes; }
+    public List<String> events() { return events; }
+    public Map<String, Map<String, Object>> effects() { return effects; }
+    public List<Map<String, Object>> routes() { return routes; }
 }

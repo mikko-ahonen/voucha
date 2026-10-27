@@ -2,6 +2,8 @@
 
 # voucha - Transactional State Runtime
 
+For Java and Clojure, on PostgreSQL.
+
 Building reliable business processes that span several systems or services is difficult.
 Retry mechanisms and error handling are often hand-written, in each service, and they are hard
 to get right and thus error-prone. Operations and testing are often an afterthought, and
@@ -21,8 +23,8 @@ of the mainframe era, modernized. More details in the [introduction](docs/intro.
 
 You declare a process as nested state machines, whatever the nesting is in your domain: an
 order and its line items, a claim and its assessments, a payment file and its batches and
-transactions. You write a small pure function per transition. voucha runs it: one event, one
-database transaction, one checkpoint. Calls to the outside world are recorded as intents inside
+transactions. You write a small pure function per transition, in Java or Clojure. voucha runs
+it: one event, one database transaction, one checkpoint. Calls to the outside world are recorded as intents inside
 that transaction and executed after it commits, and when a call's outcome is unknown, the policy
 you declared on the effect decides what happens next. Nothing in your code locks, retries,
 recovers, or audits.
@@ -70,8 +72,9 @@ PostgreSQL provides the log, the queue and the locking.
 - **Testing built in.** A harness for process tests, scripted fakes for external systems, a
   simulator that explores interleavings without a database, and an invariant oracle over the
   store.
-- **Clojure and Java.** A plan API in Clojure and annotations in Java produce the same artifact;
-  the kernel cannot tell which wrote a handler.
+- **Java and Clojure.** Annotated methods in Java and a plan API in Clojure produce the same
+  artifact; the kernel cannot tell which wrote a handler. A process can be written entirely in
+  either.
 - **PostgreSQL only.** One database is the log, the queue and the lock manager; workers are
   disposable and scale horizontally.
 
@@ -117,15 +120,22 @@ Further reading: [lessons for hand-rolling a smaller state machine](docs/hand-ro
 ## The examples
 
 `voucha.example.order` is the one to read first: an order and its line items, two levels, four
-effects. Each line reserves its stock; when every line has settled, the order either charges the
-customer and ships, or releases what was reserved and is cancelled. The definition and the
-handlers fit in one file.
+effects, written in Java (`java-src/example/OrderProfile.java` and `OrderHandlers.java`). Each
+line reserves its stock; when every line has settled, the order either charges the customer and
+ships, or releases what was reserved and is cancelled.
 
-`voucha.profiles.file-batch-transaction` and `voucha.example.batch` are the full-size one: a SEPA
-credit-transfer file as a debtor bank processes it, four levels deep, with control-sum validation
-per batch, sanctions screening per transaction, and per payment attempt a debtor-account debit, a
-send over SCT Inst or SCT, and a reversal if the rail rejects. Every term in it is public ISO
-20022 and EPC vocabulary. It is the fixture for most of the test suite.
+<p align="center"><img src="docs/diagrams/order.svg" alt="The order example's state machines" width="900"></p>
+
+`voucha.profiles.file-batch-transaction` and `voucha.example.batch` are the full-size one, in
+Clojure: a SEPA credit-transfer file as a debtor bank processes it, four levels deep, with
+control-sum validation per batch, sanctions screening per transaction, and per payment attempt a
+debtor-account debit, a send over SCT Inst or SCT, and a reversal if the rail rejects. Every term
+in it is public ISO 20022 and EPC vocabulary. It is the fixture for most of the test suite.
+
+<p align="center"><img src="docs/diagrams/sepa.svg" alt="The SEPA example's state machines" width="900"></p>
+
+Both diagrams are generated from the compiled definitions by `bin/render-diagrams`; `voucha
+graph` prints the same Graphviz source for any definition.
 
 ## Status
 

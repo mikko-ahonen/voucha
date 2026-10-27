@@ -199,8 +199,9 @@ bin/voucha send-event t1 F1 FileApproved --operator alice --reason "four-eyes ch
 
 ## Where to go next
 
-- `src/voucha/example/order.clj` is a complete small process, an order and its line items, with
-  the definition and the handlers in one file. Run it with `bin/voucha dev voucha.example.order/app`.
+- `java-src/example/OrderProfile.java` and `OrderHandlers.java` are a complete small process in
+  Java, an order and its line items. Run it with `bin/voucha dev voucha.example.order/app`; its
+  state diagram is `docs/diagrams/order.svg`.
 
 - [Concepts](concepts.md) explains the model you have just used: trees, events, plans, effects,
   counters and artifacts.

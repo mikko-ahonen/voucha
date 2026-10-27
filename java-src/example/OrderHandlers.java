@@ -1,0 +1,212 @@
+package example;
+
+import clojure.lang.ILookup;
+import clojure.lang.IPersistentMap;
+import clojure.lang.Keyword;
+import voucha.sdk.EffectIntent;
+import voucha.sdk.Event;
+import voucha.sdk.NodeContext;
+import voucha.sdk.Transition;
+
+import java.util.HashMap;
+import java.util.Map;
+
+/**
+ * The order example's handlers. Each is a pure function of the node context and
+ * the event, returning a plan. None performs I/O: a {@code call} is an intent
+ * the dispatcher executes after the transaction commits.
+ */
+public final class OrderHandlers {
+
+    private static Object field(Object line, String key) {
+        return ((ILookup) line).valAt(Keyword.intern(key));
+    }
+
+    private static long number(Object v) {
+        return v instanceof Number ? ((Number) v).longValue() : 0L;
+    }
+
+    // --- Order -------------------------------------------------------------------
+
+    /** Remember the lines and the customer; an order with no lines is rejected. */
+    @Transition(nodeType = "Order", from = "ORDER_NEW", on = "OrderPlaced", to = "ORDER_VALIDATING",
+                emit = {"OrderValid", "OrderRejected"})
+    public IPersistentMap placed(NodeContext ctx, Event event) {
+        Object items = event.payload("items");
+        boolean empty = !(items instanceof Iterable) || !((Iterable<?>) items).iterator().hasNext();
+        return ctx.plan()
+            .state("ORDER_VALIDATING")
+            .set("customer", event.payload("customer"))
+            .set("items", items)
+            .emitTo(ctx.nodeId(), empty ? "OrderRejected" : "OrderValid")
+            .build();
+    }
+
+    @Transition(nodeType = "Order", from = "ORDER_VALIDATING", on = "OrderRejected", to = "ORDER_REJECTED")
+    public IPersistentMap rejected(NodeContext ctx, Event event) {
+        return ctx.plan()
+            .state("ORDER_REJECTED")
+            .set("reason", "an order needs at least one line")
+            .build();
+    }
+
+    /**
+     * One Item child per line, each commanded to reserve. The children are
+     * created and commanded in this same plan; the kernel creates them before the
+     * command is delivered.
+     */
+    @Transition(nodeType = "Order", from = "ORDER_VALIDATING", on = "OrderValid", to = "ORDER_RESERVING")
+    public IPersistentMap reserve(NodeContext ctx, Event event) {
+        var plan = ctx.plan().state("ORDER_RESERVING");
+        for (Object line : (Iterable<?>) ctx.data("items")) {
+            String itemId = (String) field(line, "item-id");
+            plan = plan.child(itemId, "Item")
+                       .emitTo(itemId, "ItemReserveCommanded", (IPersistentMap) line);
+        }
+        return plan.build();
+    }
+
+    /**
+     * Every item has settled. All reserved: charge. Any unavailable: release and
+     * cancel. The counters are the kernel's; the handler only reads them.
+     */
+    @Transition(nodeType = "Order", from = "ORDER_RESERVING", on = "ItemSettled", to = "ORDER_DECIDING",
+                emit = {"OrderAllReserved", "OrderShort"},
+                countersCoverChildren = {"items-reserved", "items-unavailable"})
+    public IPersistentMap decide(NodeContext ctx, Event event) {
+        boolean allReserved = ctx.counter("items-unavailable") == 0;
+        return ctx.plan()
+            .state("ORDER_DECIDING")
+            .emitTo(ctx.nodeId(), allReserved ? "OrderAllReserved" : "OrderShort")
+            .build();
+    }
+
+    @Transition(nodeType = "Order", from = "ORDER_DECIDING", on = "OrderAllReserved", to = "ORDER_CHARGING",
+                effects = {"payment.charge"}, await = {"PaymentCharged"})
+    public IPersistentMap charge(NodeContext ctx, Event event) {
+        long total = 0;
+        for (Object line : (Iterable<?>) ctx.data("items")) {
+            total += number(field(line, "qty")) * number(field(line, "price"));
+        }
+        Map<String, Object> request = new HashMap<>();
+        request.put("order-id", ctx.nodeId());
+        request.put("customer", ctx.data("customer"));
+        request.put("amount", total);
+        return ctx.plan()
+            .state("ORDER_CHARGING")
+            .set("total", total)
+            .call(EffectIntent.of("payment.charge", request))
+            .await("PaymentCharged")
+            .build();
+    }
+
+    @Transition(nodeType = "Order", from = "ORDER_CHARGING", on = "PaymentCharged", to = "ORDER_SHIPPING",
+                effects = {"shipping.dispatch"}, await = {"OrderShipped"})
+    public IPersistentMap ship(NodeContext ctx, Event event) {
+        Map<String, Object> request = new HashMap<>();
+        request.put("order-id", ctx.nodeId());
+        request.put("items", ctx.data("items"));
+        return ctx.plan()
+            .state("ORDER_SHIPPING")
+            .set("payment-ref", event.string("payment-ref"))
+            .call(EffectIntent.of("shipping.dispatch", request))
+            .await("OrderShipped")
+            .build();
+    }
+
+    @Transition(nodeType = "Order", from = "ORDER_SHIPPING", on = "OrderShipped", to = "ORDER_COMPLETED")
+    public IPersistentMap completed(NodeContext ctx, Event event) {
+        return ctx.plan()
+            .state("ORDER_COMPLETED")
+            .set("tracking", event.string("tracking"))
+            .build();
+    }
+
+    /** Charged but not shipped: a person has to sort this one out. */
+    @Transition(nodeType = "Order", from = "ORDER_SHIPPING", on = "ShippingFailed", to = "ORDER_SHIPPING_FAILED")
+    public IPersistentMap shippingFailed(NodeContext ctx, Event event) {
+        return ctx.plan()
+            .state("ORDER_SHIPPING_FAILED")
+            .set("reason", event.string("error"))
+            .build();
+    }
+
+    /** Stock was short: release whatever this order reserved. */
+    @Transition(nodeType = "Order", from = "ORDER_DECIDING", on = "OrderShort", to = "ORDER_RELEASING",
+                effects = {"inventory.release"}, await = {"StockReleased"})
+    public IPersistentMap releaseShort(NodeContext ctx, Event event) {
+        return release(ctx, "stock unavailable");
+    }
+
+    /** The payment was declined: the same release. */
+    @Transition(nodeType = "Order", from = "ORDER_CHARGING", on = "PaymentDeclined", to = "ORDER_RELEASING",
+                effects = {"inventory.release"}, await = {"StockReleased"})
+    public IPersistentMap releaseDeclined(NodeContext ctx, Event event) {
+        String error = event.string("error");
+        return release(ctx, error == null ? "payment declined" : error);
+    }
+
+    private static IPersistentMap release(NodeContext ctx, String reason) {
+        Map<String, Object> request = new HashMap<>();
+        request.put("order-id", ctx.nodeId());
+        return ctx.plan()
+            .state("ORDER_RELEASING")
+            .set("cancel-reason", reason)
+            .call(EffectIntent.of("inventory.release", request))
+            .await("StockReleased")
+            .build();
+    }
+
+    @Transition(nodeType = "Order", from = "ORDER_RELEASING", on = "StockReleased", to = "ORDER_CANCELLED")
+    public IPersistentMap cancelled(NodeContext ctx, Event event) {
+        return ctx.plan().state("ORDER_CANCELLED").build();
+    }
+
+    /**
+     * The release itself failed: the order is still cancelled, and the stock is
+     * flagged for someone to reconcile. A failure must still end the order.
+     */
+    @Transition(nodeType = "Order", from = "ORDER_RELEASING", on = "StockReleaseFailed", to = "ORDER_CANCELLED")
+    public IPersistentMap cancelledUnreleased(NodeContext ctx, Event event) {
+        return ctx.plan()
+            .state("ORDER_CANCELLED")
+            .set("stock-release-pending", true)
+            .build();
+    }
+
+    // --- Item --------------------------------------------------------------------
+
+    /** Reserve this line's stock. Only while the order is reserving. */
+    @Transition(nodeType = "Item", from = "ITEM_NEW", on = "ItemReserveCommanded", to = "ITEM_RESERVING",
+                effects = {"inventory.reserve"}, await = {"ItemReserved"},
+                parentState = {"ORDER_RESERVING"})
+    public IPersistentMap itemReserve(NodeContext ctx, Event event) {
+        Map<String, Object> request = new HashMap<>();
+        request.put("item-id", ctx.nodeId());
+        request.put("sku", event.payload("sku"));
+        request.put("qty", event.payload("qty"));
+        return ctx.plan()
+            .state("ITEM_RESERVING")
+            .set("sku", event.payload("sku"))
+            .set("qty", event.payload("qty"))
+            .call(EffectIntent.of("inventory.reserve", request))
+            .await("ItemReserved")
+            .build();
+    }
+
+    @Transition(nodeType = "Item", from = "ITEM_RESERVING", on = "ItemReserved", to = "ITEM_RESERVED",
+                emit = {"ItemSettled"})
+    public IPersistentMap itemReserved(NodeContext ctx, Event event) {
+        return ctx.plan()
+            .state("ITEM_RESERVED")
+            .set("reservation", event.string("reservation"))
+            .emit("ItemSettled")
+            .build();
+    }
+
+    @Transition(nodeType = "Item", from = "ITEM_RESERVING", on = "ItemOutOfStock", to = "ITEM_UNAVAILABLE",
+                emit = {"ItemSettled"})
+    public IPersistentMap itemUnavailable(NodeContext ctx, Event event) {
+        return ctx.plan().state("ITEM_UNAVAILABLE").emit("ItemSettled").build();
+    }
+}
