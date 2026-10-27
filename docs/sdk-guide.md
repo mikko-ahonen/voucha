@@ -258,6 +258,13 @@ names. The cancel is declared once, on the composite, and applies whether a chec
 or the transaction is waiting to retry. A rule elsewhere that names `TX_SCREENING` admits both
 sub-states.
 
+Start flat and add a composite when a pattern repeats: several states that share a transition,
+a sub-process with a clear beginning and end such as a retry cycle, or a group of states a rule
+elsewhere should name as one. Keep the nesting shallow and give each composite one purpose. If
+the composite needs to announce that it is finished, its last sub-state emits an event to the
+node, as the retry cycles do with their give-up event; there is no implicit completion of a
+composite.
+
 The deciding handler counts in the node data and emits one of the two events to its own node:
 
 ```clojure
