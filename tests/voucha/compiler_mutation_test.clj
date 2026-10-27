@@ -50,7 +50,7 @@
     #(update-in % [:node-types "Attempt" :states] conj "ATTEMPT_LIMBO")
     :unreachable-state]
    ["a terminal parent state allowing a non-terminal child"
-    #(assoc-in % [:node-types "Batch" :child-states-allowed "BATCH_COMPLETED" "Transaction"] ["TX_PAYING"])
+    #(assoc-in % [:node-types "Batch" :child-states-allowed "BATCH_COMPLETED" "Transaction"] ["TX_PAYING_ATTEMPTING"])
     :terminal-parent-allows-nonterminal-child]
    ["a constraint reading a counter the type does not declare"
     #(update-transition % (fn [t] (= 'file/write-result (:handler t)))

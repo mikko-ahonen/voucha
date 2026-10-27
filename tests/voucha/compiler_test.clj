@@ -265,7 +265,7 @@
       (is (= ["TX_COMPLETED" "TX_FAILED"]
              (compiler/child-states-allowed specs "Batch" "BATCH_COMPLETED" "Transaction")))
       (is (not (contains? (set (compiler/child-states-allowed specs "Batch" "BATCH_COMPLETED" "Transaction"))
-                          "TX_PAYING"))))
+                          "TX_PAYING_ATTEMPTING"))))
 
     (testing "a file cannot complete unless all batches are terminal (design 17)"
       (let [t (compiler/transition-for specs "File" "PROCESSING_BATCHES" "BatchSettled")]
@@ -275,7 +275,8 @@
 
     (testing "an attempt may run only while its transaction is paying (design 14)"
       (let [t (compiler/transition-for specs "Attempt" "ATTEMPT_NEW" "AttemptCommanded")]
-        (is (= ["TX_PAYING"] (:allowed (first (:requires t)))))))
+        (is (= ["TX_PAYING_ATTEMPTING" "TX_PAYING_RETRY_WAIT"] (:allowed (first (:requires t))))
+            "the rule names the composite TX_PAYING; both sub-states are admitted")))
 
     (testing "the instant rail effect resolves uncertainty by querying, never resubmitting (design 29)"
       (let [e (compiler/effect-spec specs "rail.inst.send")]
@@ -319,3 +320,74 @@
     (is (contains? (set (get-in d [:node-types "File" :states])) "FILE_NEW") "the profile's states survive")
     (is (contains? (set (get-in d [:node-types "File" :states])) "FILE_AWAITING_APPROVAL") "and the domain's is added")
     (is (contains? (:events d) "FileReceived"))))
+
+;; --- nested states ------------------------------------------------------------------
+
+(def ^:private nested
+  "Parent with a composite WORKING state: two leaves, a retry loop inside, and an
+  operator cancel declared once on the composite."
+  {:profile {:name "nested" :version "v1"}
+   :events #{"Start" "Done" "Hiccup" "Retry" "Cancel" "Finished"}
+   :effects {"svc.call" {:version "v1" :kind :external
+                         :idempotency-key [:tree-id :node-id :attempt] :correlation-key :node-id
+                         :uncertainty-policy :retry-safe
+                         :completion-event "Done" :failure-event "Hiccup"}}
+   :node-types {"Parent" {:may-contain [] :may-emit-effects ["svc.call"]
+                          :initial-state "OPEN"
+                          :states ["OPEN"
+                                   {:name "WORKING" :initial "CALLING" :states ["CALLING" "RETRY_WAIT"]}
+                                   "DONE" "CANCELLED"]
+                          :terminal-states ["DONE" "CANCELLED"] :failure-state "CANCELLED"}}
+   :transitions [{:node-type "Parent" :from "OPEN" :on "Start" :to "WORKING" :handler 'p/start
+                  :effects ["svc.call"] :await ["Done"]}
+                 {:node-type "Parent" :from "CALLING" :on "Done" :to "DONE" :handler 'p/done}
+                 {:node-type "Parent" :from "CALLING" :on "Hiccup" :to "RETRY_WAIT" :handler 'p/wait :emit ["Retry"]}
+                 {:node-type "Parent" :from "RETRY_WAIT" :on "Retry" :to "CALLING" :handler 'p/start
+                  :effects ["svc.call"] :await ["Done"]}
+                 {:node-type "Parent" :from "WORKING" :on "Cancel" :to "CANCELLED" :handler 'p/cancel}
+                 ;; A more specific declaration wins: cancelling while waiting to retry
+                 ;; needs no cleanup and goes to DONE instead.
+                 {:node-type "Parent" :from "RETRY_WAIT" :on "Cancel" :to "DONE" :handler 'p/done}]})
+
+(deftest nested-states-flatten-to-leaves-the-runtime-can-execute
+  (let [errors (compiler/validate nested)
+        _ (is (empty? errors) (compiler/explain errors))
+        {:keys [specs]} (compiler/compile-definition nested)
+        parent (compiler/node-type-spec specs "Parent")]
+    (testing "the runtime sees only leaves, and keeps the tree for diagrams"
+      (is (= ["OPEN" "CALLING" "RETRY_WAIT" "DONE" "CANCELLED"] (:states parent)))
+      (is (= 1 (count (filter map? (:state-tree parent)))) "one composite in the tree"))
+    (testing "entering a composite enters its initial sub-state"
+      (let [t (compiler/transition-for specs "Parent" "OPEN" "Start")]
+        (is (= "CALLING" (:to t)))
+        (is (= "WORKING" (:to-composite t)))))
+    (testing "a transition from a composite applies to every leaf under it, inner declarations winning"
+      (is (= "CANCELLED" (:to (compiler/transition-for specs "Parent" "CALLING" "Cancel"))))
+      (is (= "WORKING" (:from-composite (compiler/transition-for specs "Parent" "CALLING" "Cancel"))))
+      (is (= "DONE" (:to (compiler/transition-for specs "Parent" "RETRY_WAIT" "Cancel")))
+          "the explicit RETRY_WAIT declaration overrides the composite's"))))
+
+(deftest a-composite-stands-for-its-leaves-wherever-a-state-is-named
+  (let [d (-> nested
+              (assoc-in [:node-types "Child"] {:may-contain [] :may-emit-effects []
+                                               :initial-state "C_NEW" :states ["C_NEW" "C_DONE"]
+                                               :terminal-states ["C_DONE"] :failure-state "C_DONE"})
+              (assoc-in [:node-types "Parent" :may-contain] ["Child"])
+              (assoc-in [:node-types "Parent" :counters] {:done {:child-type "Child" :when-child-enters ["C_DONE"]}})
+              (assoc-in [:node-types "Parent" :child-states-allowed] {"WORKING" {"Child" ["C_NEW" "C_DONE"]}
+                                                                      "DONE" {"Child" ["C_DONE"]}})
+              (update :transitions conj {:node-type "Child" :from "C_NEW" :on "Finished" :to "C_DONE" :handler 'c/done
+                                         :requires [{:constraint :parent-state :allowed ["WORKING"]}]}))
+        {:keys [specs]} (compiler/compile-definition d)]
+    (is (= ["C_NEW" "C_DONE"] (compiler/child-states-allowed specs "Parent" "CALLING" "Child"))
+        "an allowance on the composite applies in each of its leaves")
+    (is (= ["C_NEW" "C_DONE"] (compiler/child-states-allowed specs "Parent" "RETRY_WAIT" "Child")))
+    (is (= ["CALLING" "RETRY_WAIT"]
+           (:allowed (first (:requires (compiler/transition-for specs "Child" "C_NEW" "Finished")))))
+        "a hierarchy rule naming the composite admits every leaf under it")))
+
+(deftest nesting-mistakes-are-compile-errors
+  (is (= [:invalid-composite-state]
+         (map :code (compiler/validate (assoc-in nested [:node-types "Parent" :states 1 :initial] "ELSEWHERE")))))
+  (is (= [:duplicate-state]
+         (map :code (compiler/validate (update-in nested [:node-types "Parent" :states] conj "CALLING"))))))

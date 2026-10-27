@@ -63,7 +63,7 @@ A map from node type name to its specification.
 
 | Key | Required | Meaning |
 |---|---|---|
-| `:states` | yes | every state, as strings |
+| `:states` | yes | every state, as strings, or composite states (below) |
 | `:initial-state` | yes | the state a new node starts in |
 | `:terminal-states` | yes | states a node never leaves |
 | `:failure-state` | yes | one of the terminal states, named as the failure outcome |
@@ -71,6 +71,21 @@ A map from node type name to its specification.
 | `:may-emit-effects` | yes | effects a transition of this type may create; `[]` for none |
 | `:counters` | no | see below |
 | `:child-states-allowed` | no | see below |
+
+**Composite states.** An entry in `:states` may be a map `{:name "TX_SCREENING" :initial
+"TX_SCREENING_CHECKING" :states [...]}` whose `:states` nest the same way. A node is always in
+a leaf state; the composite is a name for all the leaves under it:
+
+- A transition into a composite enters its `:initial`, recursively. The handler's plan names
+  that leaf.
+- A transition declared from a composite applies in every leaf under it, unless a transition on
+  the same event is declared on a more specific state, which wins.
+- Anywhere else a state is named, including terminal states, counters, child-state allowances,
+  hierarchy rules and chain views, a composite stands for all of its leaves.
+
+The compiler flattens the definition before checking it, and keeps the tree on the node type as
+`:state-tree` for diagrams. A composite without an `:initial` among its states, or a name used
+twice, is a compile error.
 
 **Counters.** `{:tx-paid {:child-type "Transaction" :when-child-enters ["TX_COMPLETED"]}}`
 declares a counter the kernel keeps on every node of this type: the number of `Transaction`
@@ -188,6 +203,7 @@ most cases the fixes to choose from.
 | `:unrouted-effect-outcome` | an effect outcome no reachable transition consumes |
 | `:invalid-chain-step` | a chain view step is unnamed or names an unknown state |
 | `:unknown-policy` | a transition names a policy not declared in `:policies` |
+| `:invalid-composite-state`, `:duplicate-state` | a composite without states or an initial among them, or a state name declared twice |
 
 Warnings, which compile but are printed by `voucha compile`, cover things such as a declared
 event nothing consumes.

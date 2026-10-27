@@ -128,32 +128,39 @@ ships, or releases what was reserved and is cancelled.
 
 ```mermaid
 stateDiagram-v2
-  direction LR
-  state Order {
+  direction TB
+  state "Order" as Order {
     [*] --> ORDER_NEW
+    state ORDER_CHARGING {
+      [*] --> CHARGE_CALLING
+    }
+    ORDER_COMPLETED --> [*]
+    ORDER_CANCELLED --> [*]
+    ORDER_REJECTED --> [*]
+    ORDER_SHIPPING_FAILED --> [*]
     ORDER_NEW --> ORDER_VALIDATING : OrderPlaced
     ORDER_VALIDATING --> ORDER_RESERVING : OrderValid
     ORDER_VALIDATING --> ORDER_REJECTED : OrderRejected
     ORDER_RESERVING --> ORDER_DECIDING : ItemSettled (guarded)
     ORDER_DECIDING --> ORDER_CHARGING : OrderAllReserved / payment.charge
     ORDER_DECIDING --> ORDER_RELEASING : OrderShort / inventory.release
-    ORDER_CHARGING --> ORDER_SHIPPING : PaymentCharged / shipping.dispatch
-    ORDER_CHARGING --> ORDER_RELEASING : PaymentDeclined / inventory.release
+    CHARGE_CALLING --> CHARGE_RETRY_WAIT : PaymentFailed
+    CHARGE_CALLING --> ORDER_SHIPPING : PaymentCharged / shipping.dispatch
+    ORDER_CHARGING --> ORDER_RELEASING : OrderCancelRequested / inventory.release
+    CHARGE_RETRY_WAIT --> CHARGE_CALLING : ChargeRetry / payment.charge
+    CHARGE_RETRY_WAIT --> ORDER_RELEASING : ChargeGaveUp / inventory.release
     ORDER_SHIPPING --> ORDER_COMPLETED : OrderShipped
     ORDER_SHIPPING --> ORDER_SHIPPING_FAILED : ShippingFailed
     ORDER_RELEASING --> ORDER_CANCELLED : StockReleaseFailed
     ORDER_RELEASING --> ORDER_CANCELLED : StockReleased
-    ORDER_COMPLETED --> [*]
-    ORDER_CANCELLED --> [*]
-    ORDER_REJECTED --> [*]
-    ORDER_SHIPPING_FAILED --> [*]
-    state Item {
+    --
+    state "each Item (0..n)" as Item {
       [*] --> ITEM_NEW
-      ITEM_NEW --> ITEM_RESERVING : ItemReserveCommanded / inventory.reserve (guarded)
-      ITEM_RESERVING --> ITEM_RESERVED : ItemReserved
-      ITEM_RESERVING --> ITEM_UNAVAILABLE : ItemOutOfStock
       ITEM_RESERVED --> [*]
       ITEM_UNAVAILABLE --> [*]
+      ITEM_NEW --> ITEM_RESERVING : ItemReserveCommanded / inventory.reserve (guarded)
+      ITEM_RESERVING --> ITEM_RESERVED : ItemReserved ^ItemSettled
+      ITEM_RESERVING --> ITEM_UNAVAILABLE : ItemOutOfStock ^ItemSettled
     }
   }
 ```

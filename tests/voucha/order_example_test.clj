@@ -4,6 +4,7 @@
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [voucha.compiler :as compiler]
             [voucha.db :as db]
+            [voucha.dispatcher :as dispatcher]
             [voucha.example.order :as order]
             [voucha.fake :as fake]
             [voucha.invariants :as inv]
@@ -84,17 +85,51 @@
     (is (empty? (fake/calls charge)) "and the customer is never charged")
     (is (:ok? (db/in-tx [tx *ds*] (inv/check-all tx :handlers order/handlers))))))
 
-(deftest a-declined-payment-releases-the-stock
-  (let [release (fake/effect-adapter [(ok)])
+(deftest a-failed-charge-is-retried-inside-the-charging-state-then-given-up
+  ;; ORDER_CHARGING is a composite: the failure, the wait and the retry all happen
+  ;; inside it. Each retry is a new charge intent, keyed by attempt.
+  (let [charge  (fake/effect-adapter [{:outcome :failed :payload {:error "provider unavailable"}}])
+        release (fake/effect-adapter [(ok)])
         ship    (fake/effect-adapter [(ok)])
-        r (rt {"payment.charge" (fake/effect-adapter [{:outcome :failed :payload {:error "card declined"}}])
-               "inventory.release" release "shipping.dispatch" ship})]
+        r (rt {"payment.charge" charge "inventory.release" release "shipping.dispatch" ship})]
     (place-order! two-lines)
     (runtime/settle! *ds* r)
     (is (= "ORDER_CANCELLED" (state-of "O1")))
-    (is (= "card declined" (:cancel-reason (data-of "O1"))))
+    (is (= "provider unavailable" (:cancel-reason (data-of "O1"))))
+    (is (= 3 (count (filter #(= :dispatch (:op %)) (fake/calls charge)))) "the first charge and two retries")
     (is (= 1 (count (fake/calls release))))
     (is (empty? (fake/calls ship)))))
+
+(deftest a-failed-charge-that-succeeds-on-retry-ships
+  (let [charge (fake/effect-adapter [{:outcome :failed :payload {:error "provider unavailable"}}
+                                     {:outcome :completed :payload {:payment-ref "PAY-2"}}])
+        r (rt {"payment.charge" charge})]
+    (place-order! two-lines)
+    (runtime/settle! *ds* r)
+    (is (= "ORDER_COMPLETED" (state-of "O1")))
+    (is (= "PAY-2" (:payment-ref (data-of "O1"))))
+    (is (= 1 (:charge-attempts (data-of "O1"))))))
+
+(deftest an-operator-can-cancel-from-anywhere-inside-charging
+  ;; One transition declared on the composite ORDER_CHARGING covers both of its
+  ;; sub-states. Here the order is waiting to retry a charge; the cancel lands.
+  (let [charge  (fake/effect-adapter [{:outcome :failed :payload {:error "provider unavailable"}}])
+        release (fake/effect-adapter [(ok)])
+        r (rt {"payment.charge" charge "inventory.release" release})]
+    (place-order! two-lines)
+    (kernel/drain! *ds* r)                       ; validated, items created and commanded
+    (dispatcher/run-once! *ds* r) (kernel/drain! *ds* r)   ; reserved -> deciding -> CHARGE_CALLING
+    (is (= "CHARGE_CALLING" (state-of "O1")) "entering the composite entered its initial sub-state")
+    (dispatcher/run-once! *ds* r) (kernel/drain! *ds* r)   ; the charge fails -> CHARGE_RETRY_WAIT -> retry -> CHARGE_CALLING
+    (db/in-tx [tx *ds*]
+      (kernel/submit-event! tx {:event-id "cancel" :tree-id tree-id :target-node-id "O1"
+                                :event-type "OrderCancelRequested" :payload {:reason "customer called"}
+                                :operator-id "alice" :operator-reason "customer called"}))
+    (runtime/settle! *ds* r)
+    (is (= "ORDER_CANCELLED" (state-of "O1")))
+    (is (= "customer called" (:cancel-reason (data-of "O1"))))
+    (is (= 1 (count (fake/calls release))))
+    (is (:ok? (db/in-tx [tx *ds*] (inv/check-all tx :handlers order/handlers))))))
 
 (deftest an-uncertain-charge-is-resolved-by-asking-never-by-charging-again
   (let [charge (fake/effect-adapter [{:throw "gateway timeout"}]

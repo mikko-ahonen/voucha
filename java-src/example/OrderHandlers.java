@@ -81,9 +81,24 @@ public final class OrderHandlers {
             .build();
     }
 
+    /**
+     * Entering the ORDER_CHARGING composite enters its initial sub-state,
+     * CHARGE_CALLING, which is what the plan names.
+     */
     @Transition(nodeType = "Order", from = "ORDER_DECIDING", on = "OrderAllReserved", to = "ORDER_CHARGING",
                 effects = {"payment.charge"}, await = {"PaymentCharged"})
     public IPersistentMap charge(NodeContext ctx, Event event) {
+        return chargeAttempt(ctx);
+    }
+
+    /** The same charge again, as a new intent: the attempt number is in its key. */
+    @Transition(nodeType = "Order", from = "CHARGE_RETRY_WAIT", on = "ChargeRetry", to = "CHARGE_CALLING",
+                effects = {"payment.charge"}, await = {"PaymentCharged"})
+    public IPersistentMap chargeAgain(NodeContext ctx, Event event) {
+        return chargeAttempt(ctx);
+    }
+
+    private static IPersistentMap chargeAttempt(NodeContext ctx) {
         long total = 0;
         for (Object line : (Iterable<?>) ctx.data("items")) {
             total += number(field(line, "qty")) * number(field(line, "price"));
@@ -92,15 +107,54 @@ public final class OrderHandlers {
         request.put("order-id", ctx.nodeId());
         request.put("customer", ctx.data("customer"));
         request.put("amount", total);
+        request.put("attempt", number(ctx.data("charge-attempts")));
         return ctx.plan()
-            .state("ORDER_CHARGING")
+            .state("CHARGE_CALLING")
             .set("total", total)
             .call(EffectIntent.of("payment.charge", request))
             .await("PaymentCharged")
             .build();
     }
 
-    @Transition(nodeType = "Order", from = "ORDER_CHARGING", on = "PaymentCharged", to = "ORDER_SHIPPING",
+    /** The provider could not charge: wait and retry, up to a bound, then give up. */
+    @Transition(nodeType = "Order", from = "CHARGE_CALLING", on = "PaymentFailed", to = "CHARGE_RETRY_WAIT",
+                emit = {"ChargeRetry", "ChargeGaveUp"})
+    public IPersistentMap chargeFailed(NodeContext ctx, Event event) {
+        long attempts = number(ctx.data("charge-attempts"));
+        if (attempts < 2) {
+            return ctx.plan()
+                .state("CHARGE_RETRY_WAIT")
+                .increment("charge-attempts", 1)
+                .emitTo(ctx.nodeId(), "ChargeRetry")
+                .build();
+        }
+        return ctx.plan()
+            .state("CHARGE_RETRY_WAIT")
+            .set("cancel-reason", event.string("error"))
+            .emitTo(ctx.nodeId(), "ChargeGaveUp")
+            .build();
+    }
+
+    @Transition(nodeType = "Order", from = "CHARGE_RETRY_WAIT", on = "ChargeGaveUp", to = "ORDER_RELEASING",
+                effects = {"inventory.release"}, await = {"StockReleased"})
+    public IPersistentMap releaseAfterCharging(NodeContext ctx, Event event) {
+        Object reason = ctx.data("cancel-reason");
+        return release(ctx, reason == null ? "payment failed" : reason.toString());
+    }
+
+    /**
+     * An operator cancels the order while it is being charged. Declared once on
+     * the composite, so it applies whether a charge is in flight or the order is
+     * waiting to retry; a charge in flight is cancelled and flagged for review.
+     */
+    @Transition(nodeType = "Order", from = "ORDER_CHARGING", on = "OrderCancelRequested", to = "ORDER_RELEASING",
+                effects = {"inventory.release"}, await = {"StockReleased"})
+    public IPersistentMap cancelRequested(NodeContext ctx, Event event) {
+        String reason = event.string("reason");
+        return release(ctx, reason == null ? "cancelled by operator" : reason);
+    }
+
+    @Transition(nodeType = "Order", from = "CHARGE_CALLING", on = "PaymentCharged", to = "ORDER_SHIPPING",
                 effects = {"shipping.dispatch"}, await = {"OrderShipped"})
     public IPersistentMap ship(NodeContext ctx, Event event) {
         Map<String, Object> request = new HashMap<>();
@@ -136,14 +190,6 @@ public final class OrderHandlers {
                 effects = {"inventory.release"}, await = {"StockReleased"})
     public IPersistentMap releaseShort(NodeContext ctx, Event event) {
         return release(ctx, "stock unavailable");
-    }
-
-    /** The payment was declined: the same release. */
-    @Transition(nodeType = "Order", from = "ORDER_CHARGING", on = "PaymentDeclined", to = "ORDER_RELEASING",
-                effects = {"inventory.release"}, await = {"StockReleased"})
-    public IPersistentMap releaseDeclined(NodeContext ctx, Event event) {
-        String error = event.string("error");
-        return release(ctx, error == null ? "payment declined" : error);
     }
 
     private static IPersistentMap release(NodeContext ctx, String reason) {

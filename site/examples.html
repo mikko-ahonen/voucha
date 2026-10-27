@@ -39,32 +39,39 @@
   Run it with <code>bin/voucha dev voucha.example.order/app</code>.</p>
   <pre class="mermaid">
 stateDiagram-v2
-  direction LR
-  state Order {
+  direction TB
+  state "Order" as Order {
     [*] --> ORDER_NEW
+    state ORDER_CHARGING {
+      [*] --> CHARGE_CALLING
+    }
+    ORDER_COMPLETED --> [*]
+    ORDER_CANCELLED --> [*]
+    ORDER_REJECTED --> [*]
+    ORDER_SHIPPING_FAILED --> [*]
     ORDER_NEW --> ORDER_VALIDATING : OrderPlaced
     ORDER_VALIDATING --> ORDER_RESERVING : OrderValid
     ORDER_VALIDATING --> ORDER_REJECTED : OrderRejected
     ORDER_RESERVING --> ORDER_DECIDING : ItemSettled (guarded)
     ORDER_DECIDING --> ORDER_CHARGING : OrderAllReserved / payment.charge
     ORDER_DECIDING --> ORDER_RELEASING : OrderShort / inventory.release
-    ORDER_CHARGING --> ORDER_SHIPPING : PaymentCharged / shipping.dispatch
-    ORDER_CHARGING --> ORDER_RELEASING : PaymentDeclined / inventory.release
+    CHARGE_CALLING --> CHARGE_RETRY_WAIT : PaymentFailed
+    CHARGE_CALLING --> ORDER_SHIPPING : PaymentCharged / shipping.dispatch
+    ORDER_CHARGING --> ORDER_RELEASING : OrderCancelRequested / inventory.release
+    CHARGE_RETRY_WAIT --> CHARGE_CALLING : ChargeRetry / payment.charge
+    CHARGE_RETRY_WAIT --> ORDER_RELEASING : ChargeGaveUp / inventory.release
     ORDER_SHIPPING --> ORDER_COMPLETED : OrderShipped
     ORDER_SHIPPING --> ORDER_SHIPPING_FAILED : ShippingFailed
     ORDER_RELEASING --> ORDER_CANCELLED : StockReleaseFailed
     ORDER_RELEASING --> ORDER_CANCELLED : StockReleased
-    ORDER_COMPLETED --> [*]
-    ORDER_CANCELLED --> [*]
-    ORDER_REJECTED --> [*]
-    ORDER_SHIPPING_FAILED --> [*]
-    state Item {
+    --
+    state "each Item (0..n)" as Item {
       [*] --> ITEM_NEW
-      ITEM_NEW --> ITEM_RESERVING : ItemReserveCommanded / inventory.reserve (guarded)
-      ITEM_RESERVING --> ITEM_RESERVED : ItemReserved
-      ITEM_RESERVING --> ITEM_UNAVAILABLE : ItemOutOfStock
       ITEM_RESERVED --> [*]
       ITEM_UNAVAILABLE --> [*]
+      ITEM_NEW --> ITEM_RESERVING : ItemReserveCommanded / inventory.reserve (guarded)
+      ITEM_RESERVING --> ITEM_RESERVED : ItemReserved ^ItemSettled
+      ITEM_RESERVING --> ITEM_UNAVAILABLE : ItemOutOfStock ^ItemSettled
     }
   }
   </pre>
@@ -82,9 +89,11 @@ stateDiagram-v2
   Run it with <code>bin/voucha dev voucha.example.batch/app</code>.</p>
   <pre class="mermaid">
 stateDiagram-v2
-  direction LR
-  state File {
+  direction TB
+  state "File" as File {
     [*] --> FILE_NEW
+    FILE_COMPLETED --> [*]
+    FILE_PERMANENT_FAILURE --> [*]
     FILE_NEW --> WRITING_RECEIVE_FILE : FileReceived / file.writeReceive
     WRITING_RECEIVE_FILE --> PROCESSING_BATCHES : ReceiveFileWritten
     WRITING_RECEIVE_FILE --> FILE_PERMANENT_FAILURE : ReceiveFileWriteFailed
@@ -92,54 +101,64 @@ stateDiagram-v2
     PROCESSING_BATCHES --> WRITING_RESULT_FILE : FileNoPendingWork / file.writeResult
     WRITING_RESULT_FILE --> FILE_COMPLETED : ResultFileWritten
     WRITING_RESULT_FILE --> FILE_PERMANENT_FAILURE : ResultFileWriteFailed
-    FILE_COMPLETED --> [*]
-    FILE_PERMANENT_FAILURE --> [*]
-    state Batch {
+    --
+    state "each Batch (0..n)" as Batch {
       [*] --> BATCH_NEW
-      BATCH_NEW --> BATCH_VALIDATING : BatchStartCommanded (guarded)
-      BATCH_VALIDATING --> BATCH_PREPARING : BatchValidated
-      BATCH_VALIDATING --> BATCH_REJECTED : BatchRejected
-      BATCH_PREPARING --> BATCH_PAYING : TransactionFailedSettled (guarded)
-      BATCH_PREPARING --> BATCH_PAYING : TransactionReady (guarded)
-      BATCH_PREPARING --> BATCH_COMPLETED : BatchNoPendingWork
-      BATCH_PAYING --> BATCH_COMPLETED : BatchNoPendingWork
-      BATCH_PAYING --> BATCH_COMPLETED : TransactionFailedSettled (guarded)
-      BATCH_PAYING --> BATCH_COMPLETED : TransactionPaid (guarded)
+      state BATCH_PROCESSING {
+        [*] --> BATCH_PREPARING
+      }
       BATCH_COMPLETED --> [*]
       BATCH_REJECTED --> [*]
-      state Transaction {
+      BATCH_NEW --> BATCH_VALIDATING : BatchStartCommanded (guarded)
+      BATCH_VALIDATING --> BATCH_PROCESSING : BatchValidated
+      BATCH_VALIDATING --> BATCH_REJECTED : BatchRejected ^BatchSettled
+      BATCH_PREPARING --> BATCH_PAYING : TransactionFailedSettled (guarded)
+      BATCH_PREPARING --> BATCH_PAYING : TransactionReady (guarded)
+      BATCH_PROCESSING --> BATCH_COMPLETED : BatchNoPendingWork ^BatchSettled
+      BATCH_PAYING --> BATCH_COMPLETED : TransactionFailedSettled ^BatchSettled (guarded)
+      BATCH_PAYING --> BATCH_COMPLETED : TransactionPaid ^BatchSettled (guarded)
+      --
+      state "each Transaction (0..n)" as Transaction {
         [*] --> TX_NEW
-        TX_NEW --> TX_VALIDATING : TransactionStartCommanded
-        TX_VALIDATING --> TX_VALIDATED : TransactionValidated
-        TX_VALIDATING --> TX_FAILED : TransactionValidationFailed
-        TX_VALIDATED --> TX_SCREENING : TransactionScreeningStart / screening.check
-        TX_SCREENING --> TX_SCREENING_RETRY_WAIT : TransactionScreeningFailed
-        TX_SCREENING --> TX_SCREENED : TransactionScreeningCleared
-        TX_SCREENING_RETRY_WAIT --> TX_SCREENING : TransactionScreeningRetry / screening.check
-        TX_SCREENING_RETRY_WAIT --> TX_FAILED : TransactionScreeningGaveUp
-        TX_SCREENED --> TX_PAYING : TransactionPayCommanded (guarded)
-        TX_PAYING --> TX_RETRY_WAIT : AttemptFailed
-        TX_PAYING --> TX_COMPLETED : AttemptSucceeded
-        TX_RETRY_WAIT --> TX_PAYING : TransactionRetry (guarded)
-        TX_RETRY_WAIT --> TX_FAILED : TransactionGaveUp
+        state TX_SCREENING {
+          [*] --> TX_SCREENING_CHECKING
+        }
+        state TX_PAYING {
+          [*] --> TX_PAYING_ATTEMPTING
+        }
         TX_COMPLETED --> [*]
         TX_FAILED --> [*]
-        state Attempt {
+        TX_NEW --> TX_VALIDATING : TransactionStartCommanded
+        TX_VALIDATING --> TX_VALIDATED : TransactionValidated
+        TX_VALIDATING --> TX_FAILED : TransactionValidationFailed ^TransactionFailedSettled
+        TX_VALIDATED --> TX_SCREENING : TransactionScreeningStart / screening.check
+        TX_SCREENING_CHECKING --> TX_SCREENING_RETRY_WAIT : TransactionScreeningFailed
+        TX_SCREENING_CHECKING --> TX_SCREENED : TransactionScreeningCleared ^TransactionReady
+        TX_SCREENING --> TX_FAILED : TransactionCancelled ^TransactionFailedSettled
+        TX_SCREENING_RETRY_WAIT --> TX_SCREENING_CHECKING : TransactionScreeningRetry / screening.check
+        TX_SCREENING_RETRY_WAIT --> TX_FAILED : TransactionScreeningGaveUp ^TransactionFailedSettled
+        TX_SCREENED --> TX_PAYING : TransactionPayCommanded (guarded)
+        TX_PAYING_ATTEMPTING --> TX_PAYING_RETRY_WAIT : AttemptFailed
+        TX_PAYING_ATTEMPTING --> TX_COMPLETED : AttemptSucceeded ^TransactionPaid
+        TX_PAYING_RETRY_WAIT --> TX_PAYING_ATTEMPTING : TransactionRetry (guarded)
+        TX_PAYING_RETRY_WAIT --> TX_FAILED : TransactionGaveUp ^TransactionFailedSettled
+        --
+        state "each Attempt (0..n)" as Attempt {
           [*] --> ATTEMPT_NEW
+          ATTEMPT_SUCCEEDED --> [*]
+          ATTEMPT_FAILED --> [*]
           ATTEMPT_NEW --> ATTEMPT_DEBITING : AttemptCommanded / account.debit (guarded)
           ATTEMPT_DEBITING --> ATTEMPT_DEBITED : AccountDebited
-          ATTEMPT_DEBITING --> ATTEMPT_FAILED : AccountDebitFailed
+          ATTEMPT_DEBITING --> ATTEMPT_FAILED : AccountDebitFailed ^AttemptFailed
           ATTEMPT_DEBITED --> ATTEMPT_INST_SENDING : AttemptSendInst / rail.inst.send
           ATTEMPT_DEBITED --> ATTEMPT_SCT_SUBMITTING : AttemptSubmitSct / rail.sct.submit
           ATTEMPT_INST_SENDING --> ATTEMPT_INST_WAITING : InstPaymentSent
           ATTEMPT_INST_WAITING --> ATTEMPT_REVERSING : InstPaymentRejected / account.reverse
-          ATTEMPT_INST_WAITING --> ATTEMPT_SUCCEEDED : InstPaymentAccepted
+          ATTEMPT_INST_WAITING --> ATTEMPT_SUCCEEDED : InstPaymentAccepted ^AttemptSucceeded
           ATTEMPT_SCT_SUBMITTING --> ATTEMPT_REVERSING : SctPaymentRejected / account.reverse
-          ATTEMPT_SCT_SUBMITTING --> ATTEMPT_SUCCEEDED : SctPaymentAccepted
-          ATTEMPT_REVERSING --> ATTEMPT_FAILED : DebitReversalFailed
-          ATTEMPT_REVERSING --> ATTEMPT_FAILED : DebitReversed
-          ATTEMPT_SUCCEEDED --> [*]
-          ATTEMPT_FAILED --> [*]
+          ATTEMPT_SCT_SUBMITTING --> ATTEMPT_SUCCEEDED : SctPaymentAccepted ^AttemptSucceeded
+          ATTEMPT_REVERSING --> ATTEMPT_FAILED : DebitReversalFailed ^AttemptFailed
+          ATTEMPT_REVERSING --> ATTEMPT_FAILED : DebitReversed ^AttemptFailed
         }
       }
     }

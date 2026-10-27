@@ -20,7 +20,8 @@ public final class OrderProfile implements ProcessProfile {
 
          .events("OrderPlaced", "OrderValid", "OrderRejected",
                  "ItemSettled", "OrderAllReserved", "OrderShort",
-                 "PaymentCharged", "PaymentDeclined",
+                 "PaymentCharged", "PaymentFailed", "ChargeRetry", "ChargeGaveUp",
+                 "OrderCancelRequested",
                  "OrderShipped", "ShippingFailed",
                  "StockReleased", "StockReleaseFailed",
                  "ItemReserveCommanded", "ItemReserved", "ItemOutOfStock")
@@ -41,10 +42,13 @@ public final class OrderProfile implements ProcessProfile {
 
          // Charging twice is the one thing that must never happen: an unknown
          // outcome is resolved by asking the payment provider, never by resending.
+         // A failed charge is retried as a new intent, so the attempt number is
+         // part of the key.
          .effect(EffectSpec.external("payment.charge")
+                     .idempotencyKey("tree-id", "node-id", "attempt")
                      .query("payment.status")
                      .onCompletion("PaymentCharged")
-                     .onFailure("PaymentDeclined"))
+                     .onFailure("PaymentFailed"))
 
          .effect(EffectSpec.external("shipping.dispatch")
                      .retrySafe()
@@ -53,8 +57,12 @@ public final class OrderProfile implements ProcessProfile {
 
          .nodeType("Order")
              .mayContain("Item")
-             .states("ORDER_NEW", "ORDER_VALIDATING", "ORDER_RESERVING", "ORDER_DECIDING",
-                     "ORDER_CHARGING", "ORDER_SHIPPING", "ORDER_RELEASING",
+             .states("ORDER_NEW", "ORDER_VALIDATING", "ORDER_RESERVING", "ORDER_DECIDING")
+             // Charging is a composite state: entering it starts a charge, a failed
+             // charge waits and retries inside it, and an operator may cancel the
+             // order from anywhere inside it with one transition.
+             .composite("ORDER_CHARGING", "CHARGE_CALLING", "CHARGE_CALLING", "CHARGE_RETRY_WAIT")
+             .states("ORDER_SHIPPING", "ORDER_RELEASING",
                      "ORDER_COMPLETED", "ORDER_CANCELLED", "ORDER_REJECTED", "ORDER_SHIPPING_FAILED")
              .initialState("ORDER_NEW")
              .terminalStates("ORDER_COMPLETED", "ORDER_CANCELLED", "ORDER_REJECTED", "ORDER_SHIPPING_FAILED")

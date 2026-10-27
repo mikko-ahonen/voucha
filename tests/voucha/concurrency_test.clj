@@ -87,7 +87,7 @@
   ;; never fires and nothing else protects the read.
   (given-nodes! [{:id "F1" :type "File" :state "PROCESSING_BATCHES"}
                  {:id "B1" :type "Batch" :state "BATCH_PAYING" :parent "F1"}
-                 {:id "TX0" :type "Transaction" :state "TX_PAYING" :parent "B1"}
+                 {:id "TX0" :type "Transaction" :state "TX_PAYING_ATTEMPTING" :parent "B1"}
                  {:id "A1" :type "Attempt" :state "ATTEMPT_NEW" :parent "TX0"}])
   (submit! "ev-dispatch" "A1" "AttemptCommanded")
   (submit! "ev-settle" "TX0" "AttemptSucceeded")
@@ -115,7 +115,7 @@
     (deliver release true)
     (is (= :transitioned (:outcome @attempt)))
     (is (= "ATTEMPT_DEBITING" (state-of "A1")))
-    (is (= "TX_PAYING" (state-of "TX0"))
+    (is (= "TX_PAYING_ATTEMPTING" (state-of "TX0"))
         "the parent move rolled back entirely"))
 
   (testing "once the child has committed, the parent move applies"

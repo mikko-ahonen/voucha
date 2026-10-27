@@ -29,6 +29,12 @@ the **events** that exist; the **effects** that may be requested; the **transiti
 naming a node type, a from-state, an event, a to-state, a handler, and optionally the effects it
 creates, the event it awaits, the events it emits and the hierarchy rules it requires.
 
+States may nest. A composite state such as "screening" holds the sub-states of one node, a
+check in flight and a wait before a retry, so that entering it starts the check and a rule
+declared on it, an operator's cancel for instance, applies in every sub-state. The runtime only
+ever sees the leaves; the compiler expands the rest. This is hierarchy inside one node's machine,
+distinct from the hierarchy between nodes above.
+
 The compiler turns that map into an **artifact**: immutable, named by the hash of its content,
 and checked. It rejects a state nothing can reach, a state from which no terminal state can be
 reached, an event or effect nobody declared, an effect outcome no transition consumes, a

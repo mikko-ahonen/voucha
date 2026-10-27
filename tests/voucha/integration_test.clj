@@ -131,7 +131,7 @@
     ;; Any event that lost the race stays RECEIVED and is picked up on the next pass.
     (dotimes [_ 4] (kernel/drain! *ds* r))
 
-    (is (every? #(= "TX_PAYING" (state-of %)) tx-ids)
+    (is (every? #(= "TX_PAYING_ATTEMPTING" (state-of %)) tx-ids)
         "both children were accounted for and advanced past the fold")
     (testing "each child folded in exactly once"
       (doseq [t tx-ids] (is (= 1 (handler-count t "tx/screening-cleared")))))
@@ -147,7 +147,7 @@
     (mapv deref (repeatedly 3 #(future (kernel/drain! *ds* r))))
     (dotimes [_ 4] (kernel/drain! *ds* r))
 
-    (is (every? #(= "TX_PAYING" (state-of %)) tx-ids))
+    (is (every? #(= "TX_PAYING_ATTEMPTING" (state-of %)) tx-ids))
     (is (zero? (count (db/in-tx [tx *ds*] (event/parked tx tree-id))))
         "no event was parked: contention is retried, not treated as poison")
     (testing "each event produced exactly one checkpoint"
@@ -163,7 +163,7 @@
     (mapv deref (repeatedly 4 #(future (kernel/drain! *ds* r))))
     (dotimes [_ 4] (kernel/drain! *ds* r))
 
-    (is (every? #(= "TX_PAYING" (state-of %)) tx-ids))
+    (is (every? #(= "TX_PAYING_ATTEMPTING" (state-of %)) tx-ids))
     (is (= "BATCH_PAYING" (state-of "B1")))
     (testing "the batch's own transition happened once, not once per worker"
       (is (= 1 (handler-count "B1" "batch/start-paying"))))))
@@ -178,7 +178,7 @@
     (kernel/drain! *ds* r)          ; F1 -> WRITING_RECEIVE_FILE
     (dispatcher/run-once! *ds* r)   ; file.writeReceive completes
     (kernel/drain! *ds* r)          ; F1 -> PROCESSING_BATCHES, B1 prepares, TX0 -> TX_SCREENING
-    (is (= "TX_SCREENING" (state-of "TX0")))
+    (is (= "TX_SCREENING_CHECKING" (state-of "TX0")))
 
     (mapv deref (repeatedly 4 #(future (dispatcher/dispatch-once! *ds* r))))
     (is (= 1 (count (filter #(= :dispatch (:op %)) (fake/calls screening))))

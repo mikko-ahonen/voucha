@@ -145,7 +145,7 @@
     (send! r "TX1" "TransactionStartCommanded" {:amount 100 :payment-type "SCT"})
 
     (testing "design 38: .call(...) creates an effect intent and arms a timeout"
-      (is (= "TX_SCREENING" (state-of "TX1")))
+      (is (= "TX_SCREENING_CHECKING" (state-of "TX1")))
       (let [e (first (filter #(= "screening.check" (:effect-name %)) (effects-of "TX1")))]
         (is (= "CREATED" (:status e)) "no I/O happened inside the transition")
         (is (= 0 (:attempt (:request-payload e))))
@@ -158,7 +158,7 @@
       (dispatcher/run-once! *ds* r)
       (kernel/drain! *ds* r)
       (is (= "SCREEN-JAVA-1" (:screening-ref (data-of "TX1"))))
-      (is (= "TX_PAYING" (state-of "TX1")) "and readiness bubbled: the batch commanded it to pay"))
+      (is (= "TX_PAYING_ATTEMPTING" (state-of "TX1")) "and readiness bubbled: the batch commanded it to pay"))
 
     (runtime/settle! *ds* r)
 

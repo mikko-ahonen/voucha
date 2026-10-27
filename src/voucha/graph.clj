@@ -53,54 +53,100 @@
                       (format "  %s -> %s;" (quoted nt) (quoted child)))
                     ["}"])))
 
-;; --- nested state diagrams: Mermaid and PlantUML ---------------------------------
-;; Both notations draw a composite state the same way, so one walk over the
-;; containment hierarchy serves both. A node type becomes a composite state
-;; holding its own machine and, nested inside it, the machines of the types it
-;; may contain -- which is what a hierarchical state machine looks like.
+;; --- hierarchical state diagrams: Mermaid and PlantUML ------------------------------
+;; Two kinds of hierarchy, drawn differently because they mean different things:
+;;
+;;   * Sub-states (`voucha.substates`): a composite state and the states inside
+;;     it belong to the same node. Drawn as nested states, and a transition the
+;;     author declared on the composite is drawn once, from the composite.
+;;   * Containment: a node type's machine is one region of a composite state;
+;;     the machine of each type it may contain is a further, orthogonal region,
+;;     labelled "each Child (0..n)". Orthogonal regions run concurrently, which
+;;     is the relationship between a parent node's lifecycle and those of its
+;;     children: separate instances, any number of them.
+;;
+;; A child's event that bubbles up is shown on the child's transition as ^Event
+;; and appears again as the event of the parent transition it drives.
 
 (defn- root-types
-  "Node types no other type contains."
   [specs]
   (let [contained (into #{} (mapcat :may-contain) (vals (:node-types specs)))]
     (remove contained (keys (:node-types specs)))))
 
+(defn- bubbling-events
+  [specs nt]
+  (into #{} (comp (filter #(and (= nt (:from-node-type %)) (= :upward (:scope %))))
+                  (map :event))
+        (:routing specs)))
+
 (defn- transition-label
-  [{:keys [on effects requires]}]
+  [{:keys [on effects requires emit]} bubbling]
   (str on
        (when (seq effects) (str " / " (str/join ", " effects)))
+       (when-let [up (seq (filter bubbling emit))] (str " ^" (str/join " ^" up)))
        (when (seq requires) " (guarded)")))
 
-(defn- nested-lines
-  "The lines of one node type's composite state, children nested, indented."
-  [specs nt depth]
-  (let [{:keys [states terminal-states initial-state may-contain]} (get-in specs [:node-types nt])
+(defn- state-lines
+  "The states of a tree (leaves and composites, nested), as lines."
+  [tree initial terminal pad]
+  (mapcat (fn [s]
+            (if (map? s)
+              (concat [(str pad "state " (:name s) " {")
+                       (str pad "  [*] --> " (:initial s))]
+                      (state-lines (:states s) nil terminal (str pad "  "))
+                      [(str pad "}")])
+              (cond-> []
+                (= s initial) (conj (str pad "[*] --> " s))
+                (contains? terminal s) (conj (str pad s " --> [*]")))))
+          tree))
+
+(defn- edge-lines
+  "Transitions as edges. Those expanded from a composite are drawn once, from
+  the composite; those into a composite point at the composite."
+  [specs nt bubbling pad]
+  (let [{:keys [states state-tree]} (get-in specs [:node-types nt])
+        leaf-order (into {} (map-indexed (fn [i s] [s i])) states)
+        composites (letfn [(walk [tree] (mapcat #(when (map? %) (cons % (walk (:states %)))) tree))]
+                     (walk (or state-tree states)))
+        ;; A composite sorts where its initial sub-state does.
+        order (into leaf-order (map (fn [c] [(:name c) (leaf-order (:initial c) -1)])) composites)
+        ts (filter #(= nt (:node-type %)) (:transitions specs))
+        drawn (distinct (map (fn [t] (-> t
+                                         (assoc :from (or (:from-composite t) (:from t))
+                                                :to (or (:to-composite t) (:to t)))
+                                         (select-keys [:from :to :on :effects :requires :emit])))
+                             ts))]
+    (for [t (sort-by (juxt #(order (:from %) -1) #(order (:to %) -1) :on) drawn)]
+      (str pad (:from t) " --> " (:to t) " : " (transition-label t bubbling)))))
+
+(defn- machine-lines
+  "One node type as a composite state: its own machine, then one region per
+  contained type, recursively."
+  [specs nt title depth]
+  (let [{:keys [state-tree states terminal-states initial-state may-contain]} (get-in specs [:node-types nt])
         pad (apply str (repeat (* 2 depth) " "))
         in (str pad "  ")
-        order (into {} (map-indexed (fn [i s] [s i])) states)
-        ;; In the order the states are declared, so the diagram reads top to bottom.
-        transitions (sort-by (juxt #(order (:from %)) #(order (:to %)) :on)
-                             (filter #(= nt (:node-type %)) (:transitions specs)))]
+        tree (or state-tree states)]
     (concat
-     [(str pad "state " nt " {")]
-     [(str in "[*] --> " initial-state)]
-     (for [t transitions]
-       (str in (:from t) " --> " (:to t) " : " (transition-label t)))
-     (for [s states :when (contains? (set terminal-states) s)]
-       (str in s " --> [*]"))
-     (mapcat #(nested-lines specs % (inc depth)) may-contain)
+     [(format "%sstate \"%s\" as %s {" pad title nt)]
+     (state-lines tree initial-state (set terminal-states) in)
+     (edge-lines specs nt (bubbling-events specs nt) in)
+     (mapcat (fn [child]
+               (cons (str in "--")
+                     (machine-lines specs child (str "each " child " (0..n)") (inc depth))))
+             may-contain)
      [(str pad "}")])))
 
 (defn to-mermaid
   "A Mermaid `stateDiagram-v2`, which GitHub and most Markdown renderers draw
-  inline. Nested composite states show the containment hierarchy."
+  inline: sub-states nested, contained node types as concurrent regions."
   [specs]
-  (str/join "\n" (concat ["stateDiagram-v2" "  direction LR"]
-                         (mapcat #(nested-lines specs % 1) (root-types specs)))))
+  (str/join "\n" (concat ["stateDiagram-v2" "  direction TB"]
+                         (mapcat #(machine-lines specs % % 1) (root-types specs)))))
 
 (defn to-plantuml
   "The same diagram as PlantUML."
   [specs]
-  (str/join "\n" (concat ["@startuml" "hide empty description" "left to right direction"]
-                         (mapcat #(nested-lines specs % 0) (root-types specs))
+  (str/join "\n" (concat ["@startuml" "hide empty description"]
+                         (mapcat #(machine-lines specs % % 0) (root-types specs))
                          ["@enduml"])))

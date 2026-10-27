@@ -198,7 +198,7 @@
     (set-state! "B1" "BATCH_PAYING")
     (let [[outcome] (send! "TX0" "TransactionPayCommanded")]
       (is (= :transitioned (:outcome outcome)))
-      (is (= "TX_PAYING" (state-of "TX0"))))))
+      (is (= "TX_PAYING_ATTEMPTING" (state-of "TX0"))))))
 
 (deftest a-rejected-transition-reports-every-blocking-rule
   ;; The profile as shipped declares at most one constraint per transition. To
@@ -349,7 +349,7 @@
     (add! "F1" "PB" "Batch")
     (add! "PB" "PT" "Transaction")
     (add! "PT" "PA" "Attempt")
-    (set-state! "PT" "TX_PAYING")
+    (set-state! "PT" "TX_PAYING_ATTEMPTING")
     (set-state! "PA" "ATTEMPT_DEBITED")
     (send! "PA" "AttemptSendInst")
     (let [e (first (filter #(= "rail.inst.send" (:effect-name %))

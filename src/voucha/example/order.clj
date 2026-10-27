@@ -24,7 +24,7 @@
              :complete-states ["ORDER_CHARGING" "ORDER_SHIPPING" "ORDER_COMPLETED" "ORDER_SHIPPING_FAILED"]
              :failed-states ["ORDER_RELEASING" "ORDER_CANCELLED"]
              :progress-counters [:items-reserved :items-unavailable]}
-            {:name "Charge" :active-states ["ORDER_CHARGING"]
+            {:name "Charge" :active-states ["ORDER_CHARGING"]   ; the composite: both sub-states
              :complete-states ["ORDER_SHIPPING" "ORDER_COMPLETED" "ORDER_SHIPPING_FAILED"]
              :failed-states ["ORDER_RELEASING" "ORDER_CANCELLED"]}
             {:name "Ship" :active-states ["ORDER_SHIPPING"]

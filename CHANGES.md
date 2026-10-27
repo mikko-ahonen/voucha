@@ -46,6 +46,12 @@
   are cached by their content-addressed id -- the kernel no longer transfers and re-parses the
   profile on every event -- and the receipt-order claim probe has a composite index for large
   backlogs.
+- Composite states (`voucha.substates`): a node type's states may nest. Entering a composite
+  enters its initial sub-state; a transition declared on a composite applies in every sub-state
+  under it unless a more specific one is declared; anywhere a state is named a composite stands
+  for its leaves. The compiler flattens before checking and keeps the tree for diagrams; the
+  runtime sees leaves only. Both examples use them for their retry cycles, with an operator
+  cancel declared once on the composite. The Java builder has `composite(...)`.
 - A second example, an order and its line items, written in Java (`example.OrderProfile`,
   `example.OrderHandlers`) and assembled by `voucha.example.order`.
 - `voucha graph --mermaid` and `--plantuml` draw a definition as nested composite states, one per

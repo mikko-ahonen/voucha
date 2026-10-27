@@ -13,7 +13,8 @@
   (:require [clojure.set :as set]
             [clojure.string :as str]
             [voucha.codec :as codec]
-            [voucha.constraint :as constraint]))
+            [voucha.constraint :as constraint]
+            [voucha.substates :as substates]))
 
 ;; --- error accumulation ------------------------------------------------------
 
@@ -580,8 +581,20 @@
 
 ;; --- compile -----------------------------------------------------------------
 
+(declare validate-flat)
+
 (defn validate
-  "Return a vector of compiler errors, empty when the definition is sound."
+  "Return a vector of compiler errors, empty when the definition is sound.
+
+  Nested states are flattened first (see `voucha.substates`); every check below
+  sees leaves only."
+  [d]
+  (let [nesting-errors (substates/validate d)]
+    (if (seq nesting-errors)
+      nesting-errors
+      (validate-flat (substates/flatten-definition d)))))
+
+(defn- validate-flat
   [d]
   (->> []
        (validate-node-types d)
@@ -637,7 +650,8 @@
     (when (seq errors)
       (throw (ex-info (str "Artifact does not compile:\n\n" (explain errors))
                       {:type ::compile-failed :errors errors}))))
-  (let [specs (expand d)
+  (let [d (substates/flatten-definition d)
+        specs (expand d)
         artifact-id (codec/content-hash specs)]
     {:artifact-id artifact-id
      :profile-name (get-in d [:profile :name])

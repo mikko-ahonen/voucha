@@ -42,8 +42,29 @@ public final class ProfileBuilder {
         return this;
     }
 
+    @SuppressWarnings("unchecked")
+    private List<Object> stateList() {
+        return (List<Object>) nodeTypes.get(current).computeIfAbsent("states", k -> new ArrayList<Object>());
+    }
+
+    /** Declare states, in order. Call again, or {@link #composite}, to add more. */
     public ProfileBuilder states(String... states) {
-        nodeTypes.get(current).put("states", Arrays.asList(states));
+        stateList().addAll(Arrays.asList(states));
+        return this;
+    }
+
+    /**
+     * Declare a composite state: a state with sub-states. Entering it enters
+     * {@code initial}; a transition declared from it applies in every sub-state
+     * unless a sub-state declares its own. The runtime only ever sees the
+     * sub-states.
+     */
+    public ProfileBuilder composite(String name, String initial, String... subStates) {
+        Map<String, Object> c = new LinkedHashMap<>();
+        c.put("name", name);
+        c.put("initial", initial);
+        c.put("states", new ArrayList<Object>(Arrays.asList(subStates)));
+        stateList().add(c);
         return this;
     }
 

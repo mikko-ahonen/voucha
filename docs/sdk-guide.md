@@ -233,15 +233,30 @@ retry cycle, so each cycle is a distinct intent:
 (plan/call "screening.check" {... :attempt (get (data ctx) :screening-retries 0)})
 ```
 
-## Retrying
+## Retrying, and composite states
 
-A retry is a loop in the state machine, not a loop in code. The example's screening retry:
+A retry is a loop in the state machine, not a loop in code, and it is the natural place for a
+composite state. The example's screening:
+
+```clojure
+:states ["TX_NEW" "TX_VALIDATING" "TX_VALIDATED"
+         {:name "TX_SCREENING" :initial "TX_SCREENING_CHECKING"
+          :states ["TX_SCREENING_CHECKING" "TX_SCREENING_RETRY_WAIT"]}
+         "TX_SCREENED" ...]
+```
 
 ```
-TX_SCREENING --TransactionScreeningFailed--> TX_SCREENING_RETRY_WAIT
-TX_SCREENING_RETRY_WAIT --TransactionScreeningRetry--> TX_SCREENING       (new screening.check)
+TX_VALIDATED --TransactionScreeningStart--> TX_SCREENING          (enters TX_SCREENING_CHECKING)
+TX_SCREENING_CHECKING --TransactionScreeningFailed--> TX_SCREENING_RETRY_WAIT
+TX_SCREENING_RETRY_WAIT --TransactionScreeningRetry--> TX_SCREENING_CHECKING   (new screening.check)
 TX_SCREENING_RETRY_WAIT --TransactionScreeningGaveUp--> TX_FAILED
+TX_SCREENING --TransactionCancelled--> TX_FAILED                  (from either sub-state)
 ```
+
+A transition into the composite enters its initial sub-state, which is what the handler's plan
+names. The cancel is declared once, on the composite, and applies whether a check is in flight
+or the transaction is waiting to retry. A rule elsewhere that names `TX_SCREENING` admits both
+sub-states.
 
 The deciding handler counts in the node data and emits one of the two events to its own node:
 
@@ -397,6 +412,10 @@ public final class OrderProfile implements ProcessProfile {
     }
 }
 ```
+
+`composite(name, initial, subStates...)` declares a composite state in the builder's state list;
+the order example's `ORDER_CHARGING` is one, holding the charge call and its retry wait, with the
+operator's cancel declared on it.
 
 `EffectSpec.external(name)` and `EffectSpec.store(name, adapter)` default to version `v1`, an
 idempotency key of tree and node, and the retry-safe policy; `query(statusQuery)` and

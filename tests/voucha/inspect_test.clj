@@ -67,7 +67,7 @@
                      {:id "TX1" :type "Transaction" :state "TX_VALIDATED" :parent "B1"}])
       (h/when-event "TX1" "TransactionScreeningStart")
       (h/expect-transitioned)
-      (h/expect-state "TX1" "TX_SCREENING")
+      (h/expect-state "TX1" "TX_SCREENING_CHECKING")
       (h/expect-effect "TX1" "screening.check:v1")
       (h/expect-await "TX1" "TransactionScreeningCleared")))
 
@@ -82,8 +82,8 @@
 
 (deftest harness-failures-are-legible
   (is (thrown-with-msg?
-       clojure.lang.ExceptionInfo #"Expected TX1 to be in state TX_PAYING, but it is TX_SCREENED"
-       (-> (harness) (h/given-tree a-tree) (h/expect-state "TX1" "TX_PAYING")))))
+       clojure.lang.ExceptionInfo #"Expected TX1 to be in state TX_PAYING_ATTEMPTING, but it is TX_SCREENED"
+       (-> (harness) (h/given-tree a-tree) (h/expect-state "TX1" "TX_PAYING_ATTEMPTING")))))
 
 ;; --- inspection --------------------------------------------------------------------
 
@@ -94,7 +94,7 @@
     (is (empty? (:allowed-next-events w)) "nothing can advance TX1 right now")
     (let [[blocked] (:blocked-transitions w)]
       (is (= "TransactionPayCommanded" (:event blocked)))
-      (is (= "TX_PAYING" (:to blocked)))
+      (is (= "TX_PAYING_ATTEMPTING" (:to blocked)))
       (is (re-find #"parent is BATCH_PREPARING" (first (:blocked-by blocked)))))))
 
 (deftest allowed-next-events-reflects-the-live-hierarchy
@@ -180,14 +180,21 @@
           mm (graph/to-mermaid specs)
           pu (graph/to-plantuml specs)]
       (is (str/starts-with? mm "stateDiagram-v2"))
-      (is (< (str/index-of mm "state File {") (str/index-of mm "state Batch {")
-             (str/index-of mm "state Transaction {") (str/index-of mm "state Attempt {"))
-          "each type's composite state opens inside its parent's")
-      (is (str/includes? mm "BATCH_PAYING --> BATCH_COMPLETED : TransactionPaid (guarded)"))
+      (is (< (str/index-of mm "as File {") (str/index-of mm "as Batch {")
+             (str/index-of mm "as Transaction {") (str/index-of mm "as Attempt {"))
+          "each contained type's machine is a region inside its container's composite state")
+      (is (str/includes? mm "state \"each Transaction (0..n)\" as Transaction {"))
+      (is (str/includes? mm "    --\n") "regions are orthogonal: the parent's lifecycle and each child's run concurrently")
+      (is (str/includes? mm "TX_PAYING_ATTEMPTING --> TX_COMPLETED : AttemptSucceeded ^TransactionPaid")
+          "a bubbling event is shown where the child emits it")
+      (is (str/includes? mm "state TX_PAYING {") "a composite state is drawn as a nested state")
+      (is (str/includes? mm "TX_SCREENING --> TX_FAILED : TransactionCancelled ^TransactionFailedSettled")
+          "a transition declared on a composite is drawn once, from the composite")
+      (is (str/includes? mm "BATCH_PAYING --> BATCH_COMPLETED : TransactionPaid ^BatchSettled (guarded)"))
       (is (str/includes? mm "TX_VALIDATED --> TX_SCREENING : TransactionScreeningStart / screening.check"))
       (is (str/includes? mm "FILE_COMPLETED --> [*]"))
       (is (str/starts-with? pu "@startuml"))
-      (is (str/includes? pu "state Attempt {")))))
+      (is (str/includes? pu "as Attempt {")))))
 
 ;; --- replay (design 57) -----------------------------------------------------------------
 
@@ -246,7 +253,7 @@
                                            (db/in-tx [tx *ds*]
                                              (tlog/history tx "test-tree" "TX1")))))
         e (db/in-tx [tx *ds*] (replay/explain-transition tx "test-tree" "TX1" tid))]
-    (is (= "TX_PAYING" (:to-state e)))
+    (is (= "TX_PAYING_ATTEMPTING" (:to-state e)))
     (is (true? (:context-hash-verified? e))
         "the recorded read-set still hashes to the recorded context hash")
     (is (= 1 (count (:constraints e))))
