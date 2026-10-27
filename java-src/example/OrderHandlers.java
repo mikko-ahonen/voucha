@@ -179,6 +179,7 @@ public final class OrderHandlers {
     public IPersistentMap ship(NodeContext ctx, Event event) {
         Map<String, Object> request = new HashMap<>();
         request.put("order-id", ctx.nodeId());
+        request.put("customer", ctx.data("customer"));
         request.put("items", ctx.data("items"));
         return ctx.plan()
             .state("ORDER_SHIPPING")

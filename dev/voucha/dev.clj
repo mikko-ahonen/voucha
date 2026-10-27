@@ -62,11 +62,17 @@
 
   Returns the running instance, including `:stop` and the `:jdbc-url` that
   `voucha inspect` and friends need in order to talk to this database."
-  [{:keys [app port] :or {port 8710}}]
+  [{:keys [app port scenario seed] :or {port 8710}}]
   (let [pg (.start (EmbeddedPostgres/builder))
         ds (.getPostgresDatabase ^EmbeddedPostgres pg)
         jdbc-url (.getJdbcUrl ^EmbeddedPostgres pg "postgres" "postgres")
         _ (migrate/migrate! ds)
+        ;; an application may bring its own tables, data and adapters over this database
+        _ (when-let [dir (:migrations app)] (migrate/migrate! ds dir))
+        _ (when-let [setup (:setup app)] (setup ds))
+        app (if-let [make (:adapters app)]
+              (merge-with merge app (select-keys (make ds) [:effect-adapters :store-adapters]))
+              app)
         artifact (compiler/compile-definition (:definition app))
         {:keys [effect-adapters store-adapters faked]} (fill-adapters (:specs artifact) app)
         rt (runtime/runtime {:handlers (:handlers app)
@@ -74,12 +80,15 @@
                              :store-adapters store-adapters})
         stop-workers (runtime/start-workers! ds rt)
         _ (artifact/insert! ds artifact)
+        placed (when (and scenario (:scenario app))
+                 ((:scenario app) ds rt {:artifact-id (:artifact-id artifact) :n scenario :seed (or seed 1)}))
         server (admin/start! ds rt {:port port :artifact artifact})]
     {:ds ds
      :jdbc-url jdbc-url
      :runtime rt
      :artifact artifact
      :faked-effects faked
+     :scenario (when placed {:n scenario :seed (or seed 1)})
      :admin-port (:port server)
      :stop (fn stop! []
              ((:stop server))
@@ -87,7 +96,7 @@
              (.close ^EmbeddedPostgres pg))}))
 
 (defn banner
-  [{:keys [jdbc-url admin-port artifact faked-effects]}]
+  [{:keys [jdbc-url admin-port artifact faked-effects scenario]}]
   (str/join
    "\n"
    (concat
@@ -102,6 +111,9 @@
     (when (seq faked-effects)
       [(str "  faked effects (no adapter supplied): " (str/join ", " faked-effects))
        "  simulate their outcomes with POST /simulate/callback and POST /simulate/timeouts"
+       ""])
+    (when scenario
+      [(format "  scenario    %d orders placed (seed %d); watch them with the admin API" (:n scenario) (:seed scenario))
        ""])
     (for [w (:warnings artifact)]
       (format "  warning [%s] %s" (name (:code w)) (:message w))))))

@@ -183,9 +183,11 @@
     (println "  cd" root "&& clojure -X:test")))
 
 (defn cmd-dev
-  [[app-sym & {:strs [--port]}]]
+  "voucha dev <ns/app-var> [--port <n>] [--scenario <n> [--seed <n>]] -- `--scenario`
+  runs the app's scenario, such as placing n generated orders, once the runtime is up."
+  [[app-sym & {:strs [--port --scenario --seed]}]]
   (when-not app-sym
-    (throw (ex-info "usage: voucha dev <ns/app-var> [--port <n>]" {:type ::usage})))
+    (throw (ex-info "usage: voucha dev <ns/app-var> [--port <n>] [--scenario <n> [--seed <n>]]" {:type ::usage})))
   ;; `voucha.dev` is the only namespace that needs an embedded database, so it
   ;; lives behind the :dev alias and is resolved rather than required.
   (let [serve! (try (requiring-resolve 'voucha.dev/serve!)
@@ -199,7 +201,9 @@
           (println "warning: functions registered for transitions that carry a plan are not called:"
                    (str/join ", " cs))))
       (serve! (cond-> {:app app}
-                --port (assoc :port (parse-long --port)))))))
+                --port (assoc :port (parse-long --port))
+                --scenario (assoc :scenario (parse-long --scenario))
+                --seed (assoc :seed (parse-long --seed)))))))
 
 (defn cmd-verify
   [[tree-id definition-sym]]

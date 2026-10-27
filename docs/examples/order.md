@@ -8,7 +8,9 @@ state, one bounded retry. It is the example to read first.
 | Language | Java |
 | Definition | [`java-src/example/OrderProfile.java`](../../java-src/example/OrderProfile.java) |
 | Handlers | [`java-src/example/OrderHandlers.java`](../../java-src/example/OrderHandlers.java), annotated methods |
-| Assembled by | [`src/voucha/example/order.clj`](../../src/voucha/example/order.clj), which adds the chain view |
+| Assembled by | [`src/voucha/example/order.clj`](../../src/voucha/example/order.clj), which adds the chain view, the tables, the data and the adapters |
+| Its systems | [`src/voucha/example/order_adapters.clj`](../../src/voucha/example/order_adapters.clj): a warehouse, a payment provider and a carrier over the example's own tables |
+| Its data | [`src/voucha/example/order_data.clj`](../../src/voucha/example/order_data.clj): a catalogue, customers, and generated orders |
 | Tests | [`tests/voucha/order_example_test.clj`](../../tests/voucha/order_example_test.clj) |
 | Run | `bin/voucha dev voucha.example.order/app` |
 
@@ -46,14 +48,48 @@ item machine.
   with their completion and failure events; the handlers never call anything.
 - **Hierarchy rules.** An item may reserve only while its order is reserving.
 
+## Real data
+
+The effects reach real systems, each an adapter over tables in the same database, created by
+the example's own migrations (`resources/example/order/migrations`):
+
+| System | Effect | What it does |
+|---|---|---|
+| warehouse | `inventory.reserve` | takes the line's quantity off `example_product.stock` and writes an `example_reservation`, keyed by the line; refuses, definitely, when the shelf is short |
+| warehouse | `inventory.release` | puts back everything the order holds and marks the reservations released |
+| payment provider | `payment.charge` | writes an `example_payment` per attempt, keyed by the idempotency key the platform sends; declines when the order would exceed the customer's credit limit; answers a status query from the same row |
+| carrier | `shipping.dispatch` | writes an `example_shipment` with a tracking number, once per order |
+
+The catalogue has eight products, two of them scarce, and five customers, one with a credit
+limit low enough to be declined. Generated orders over them exercise every path: most
+complete and ship, some are cancelled for stock, some for credit, and every cancellation puts
+the stock back.
+
 ## Try it
 
 ```bash
-bin/voucha dev voucha.example.order/app
+bin/voucha dev voucha.example.order/app --scenario 20
+```
+
+places twenty generated orders at start and runs them through the warehouse, the provider and
+the carrier. `--seed` changes the orders. Then:
+
+```bash
+curl localhost:8710/tree/O-001                      # one order's tree
+psql "${VOUCHA_DB_URL#jdbc:}" -c 'select sku, stock from example_product'       # the shelves now
+psql "${VOUCHA_DB_URL#jdbc:}" -c 'select order_id, status, amount_cents from example_payment'
+```
+
+`VOUCHA_DB_URL` is the JDBC URL the banner prints; without its `jdbc:` prefix it is a PostgreSQL
+URL `psql` accepts.
+
+Or place an order by hand:
+
+```bash
 curl -XPOST localhost:8710/tree  -d '{"tree-id":"o1","root-node-id":"O1","root-node-type":"Order"}'
 curl -XPOST localhost:8710/event -d '{"tree-id":"o1","node-id":"O1","event-type":"OrderPlaced",
-  "payload":{"customer":"C-9","items":[{"item-id":"O1-L1","sku":"SKU-A","qty":2,"price":10},
-                                        {"item-id":"O1-L2","sku":"SKU-B","qty":1,"price":25}]}}'
+  "payload":{"customer":"C-100","items":[{"item-id":"O1-L1","sku":"SKU-1001","qty":2,"price":1250},
+                                          {"item-id":"O1-L2","sku":"SKU-1004","qty":1,"price":12900}]}}'
 curl localhost:8710/tree/o1
 ```
 

@@ -102,6 +102,11 @@
   data. A transition on a code handler is abstracted to what the definition declares it may
   do; `:creates` and `:commands` declare the children such a handler creates and the commands
   it sends them. Replaces the `export-model` skeleton.
+- The order example runs against real data: its effects reach a warehouse, a payment provider
+  and a carrier, each an adapter over tables in the same database that the example's own
+  migrations create; a catalogue and customers are loaded at start, and `voucha dev --scenario N`
+  places N generated orders. An app may bring `:migrations`, `:setup`, `:adapters` and
+  `:scenario`; `voucha.migrate/migrate!` takes a migration directory.
 - Handlers as data (`voucha.handler`, D17): a transition's `:plan` is its handler as a vector
   of ops with expressions over node data and payload, interpreted by the kernel; the compiler
   validates it without running it and derives `:effects`, `:await`, `:emit`, `:creates`,

@@ -6,6 +6,9 @@
             [voucha.db :as db]
             [voucha.dispatcher :as dispatcher]
             [voucha.example.order :as order]
+            [voucha.example.order-adapters :as adapters]
+            [voucha.example.order-data :as order-data]
+            [voucha.migrate :as migrate]
             [voucha.fake :as fake]
             [voucha.invariants :as inv]
             [voucha.kernel :as kernel]
@@ -149,3 +152,78 @@
     (runtime/settle! *ds* r)
     (is (= "ORDER_REJECTED" (state-of "O1")))
     (is (empty? (fake/calls reserve)))))
+
+;; --- real data: the example's own tables ---------------------------------------------
+
+(defn- with-example-tables!
+  "The example's migrations over the test database, and its tables emptied."
+  []
+  (migrate/migrate! *ds* "example/order/migrations")
+  (db/execute! *ds* ["TRUNCATE example_shipment, example_payment, example_reservation, example_customer, example_product CASCADE"])
+  (order-data/seed! *ds*))
+
+(defn- real-rt []
+  (runtime/runtime (merge {:handlers order/handlers
+                           :config {:dispatcher {:batch-size 25 :backoff-ms 20 :max-attempts 3} :event {:max-attempts 3}}}
+                          (adapters/adapters *ds*))))
+
+(defn- stock-of [sku] (:stock (db/execute-one! *ds* ["SELECT stock FROM example_product WHERE sku = ?" sku])))
+(defn- rows [sql & params] (db/execute! *ds* (into [sql] params)))
+
+(deftest orders-write-real-rows-through-real-adapters
+  (with-example-tables!)
+  (let [r (real-rt)
+        aid (db/in-tx [tx *ds*]
+              (let [a (compiler/compile-definition order/definition)]
+                (artifact/insert! tx a) (:artifact-id a)))
+        place! (fn [o] (order-data/place-order! *ds* aid o))]
+
+    (testing "an order that can be filled reserves stock, charges, and ships"
+      (place! {:tree-id "O-1" :order-id "O-1" :customer "C-100"
+               :items [{:item-id "O-1-L1" :sku "SKU-1001" :qty 2 :price 1250}
+                       {:item-id "O-1-L2" :sku "SKU-1003" :qty 1 :price 1800}]})
+      (runtime/settle! *ds* r)
+      (is (= "ORDER_COMPLETED" (:local-state (db/in-tx [tx *ds*] (node/fetch tx "O-1" "O-1")))))
+      (is (= 38 (stock-of "SKU-1001")) "two notebooks left the shelf")
+      (is (= 59 (stock-of "SKU-1003")))
+      (is (= #{"RESERVED"} (set (map :status (rows "SELECT status FROM example_reservation WHERE order_id = 'O-1'")))))
+      (is (= [{:amount_cents 4300 :status "CHARGED"}]
+             (rows "SELECT amount_cents, status FROM example_payment WHERE order_id = 'O-1'")))
+      (is (= [{:tracking "TRK-O-1" :customer_id "C-100" :line_count 2}]
+             (rows "SELECT tracking, customer_id, line_count FROM example_shipment WHERE order_id = 'O-1'"))))
+
+    (testing "an order a shelf cannot fill is cancelled and what it held goes back"
+      (place! {:tree-id "O-2" :order-id "O-2" :customer "C-101"
+               :items [{:item-id "O-2-L1" :sku "SKU-1007" :qty 2 :price 3400}
+                       {:item-id "O-2-L2" :sku "SKU-1004" :qty 9 :price 12900}]})
+      (runtime/settle! *ds* r)
+      (is (= "ORDER_CANCELLED" (:local-state (db/in-tx [tx *ds*] (node/fetch tx "O-2" "O-2")))))
+      (is (= 3 (stock-of "SKU-1007")) "the wax seal kits reserved for it are back")
+      (is (= 6 (stock-of "SKU-1004")) "the lamps were never taken")
+      (is (= [{:item_id "O-2-L1" :status "RELEASED"}]
+             (rows "SELECT item_id, status FROM example_reservation WHERE order_id = 'O-2' ORDER BY item_id")))
+      (is (empty? (rows "SELECT 1 FROM example_payment WHERE order_id = 'O-2'")) "nothing was charged"))
+
+    (testing "a customer over the credit limit is declined, retried as new charges, then cancelled"
+      (place! {:tree-id "O-3" :order-id "O-3" :customer "C-102"
+               :items [{:item-id "O-3-L1" :sku "SKU-1004" :qty 1 :price 12900}]})
+      (runtime/settle! *ds* r)
+      (is (= "ORDER_CANCELLED" (:local-state (db/in-tx [tx *ds*] (node/fetch tx "O-3" "O-3")))))
+      (is (= ["DECLINED" "DECLINED" "DECLINED"]
+             (map :status (rows "SELECT status FROM example_payment WHERE order_id = 'O-3' ORDER BY payment_ref")))
+          "three attempts, each its own charge, none of them twice")
+      (is (= 6 (stock-of "SKU-1004")) "the lamp is back on the shelf")
+      (is (empty? (rows "SELECT 1 FROM example_shipment WHERE order_id = 'O-3'"))))
+
+    (testing "a run of generated orders leaves every tree finished and every shelf consistent"
+      (let [placed (order-data/place-orders! *ds* aid {:n 12 :seed 7})]
+        (runtime/settle! *ds* r 400)
+        (doseq [{:keys [tree-id order-id]} placed]
+          (is (contains? #{"ORDER_COMPLETED" "ORDER_CANCELLED"}
+                         (:local-state (db/in-tx [tx *ds*] (node/fetch tx tree-id order-id))))
+              order-id))
+        (is (every? (complement neg?) (map :stock (rows "SELECT stock FROM example_product"))) "no shelf went negative")
+        (let [{:keys [shipments payments]} (order-data/report *ds*)]
+          (is (pos? (get shipments "DISPATCHED" 0)) "some orders shipped")
+          (is (= (get shipments "DISPATCHED" 0) (get payments "CHARGED" 0)) "every shipment was paid for exactly once"))
+        (is (:ok? (db/in-tx [tx *ds*] (inv/check-all tx :handlers order/handlers))))))))

@@ -11,7 +11,7 @@
 |---|---|
 | `voucha init <name> [--dir <path>]` | scaffold a project: definition, handlers, smoke test, `deps.edn` |
 | `voucha compile <ns/var>` | compile a definition (or an app map holding one) and store the artifact |
-| `voucha dev <ns/app-var> [--port <n>]` | run kernel, dispatchers, an embedded database, fakes and the admin API in one process |
+| `voucha dev <ns/app-var> [--port <n>] [--scenario <n> [--seed <n>]]` | run kernel, dispatchers, an embedded database, the app's own migrations, data and adapters (fakes for the rest) and the admin API in one process; `--scenario` runs the app's scenario, such as placing n generated orders |
 | `voucha profiles` | list the profiles in stored artifacts |
 | `voucha inspect <tree> [node]` | a node, or the whole tree |
 | `voucha why <tree> <node>` | why the node is where it is: allowed events, blocked transitions and their rules, outstanding effects, parked events |
@@ -26,7 +26,11 @@
 | `voucha simulate <ns/app-var> --root <Type> <id> --event <Event> [--payload <edn\|file>] [--handlers <ns/var>] [--walks N [--steps N] [--seed N]] [--max-worlds N] [--succeed]` | explore every interleaving of one tree in memory, from the root's first event, with no database; with `--walks`, seeded random walks instead; exit 1 on any violation |
 
 An app var is a map with `:definition`, `:handlers`, `:effect-adapters` and `:store-adapters`,
-which is what `voucha init` generates and what `voucha dev` runs.
+which is what `voucha init` generates and what `voucha dev` runs. It may also carry
+`:migrations` (a resource directory of the app's own migrations), `:setup` (a function of the
+datasource, run after them), `:adapters` (a function of the datasource returning
+`:effect-adapters` and `:store-adapters` over it) and `:scenario` (a function of datasource,
+runtime and `{:artifact-id :n :seed}`), as the order example does.
 
 ## Admin API
 
