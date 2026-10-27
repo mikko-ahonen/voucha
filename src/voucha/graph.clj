@@ -87,26 +87,11 @@
        (when-let [up (seq (filter bubbling emit))] (str " ^" (str/join " ^" up)))
        (when (seq requires) " (guarded)")))
 
-(defn- common-state-prefix
-  "The prefix every state of a node type shares up to an underscore, e.g. TX_."
-  [states]
-  (let [first* (first states)
-        pref (loop [n (count first*)]
-               (cond (zero? n) ""
-                     (every? #(str/starts-with? % (subs first* 0 n)) states) (subs first* 0 n)
-                     :else (recur (dec n))))
-        cut (str/last-index-of pref "_")]
-    (if cut (subs pref 0 (inc cut)) "")))
-
 (defn- label-for
-  "A readable label for a state: the shared prefix dropped, words spaced,
-  first letter capitalised. The state's id is unchanged; only the drawing
-  shows the label, so long names fit their boxes."
-  [prefix s]
-  (let [bare (if (and (seq prefix) (str/starts-with? s prefix) (> (count s) (count prefix)))
-               (subs s (count prefix)) s)
-        words (str/lower-case (str/replace bare "_" " "))]
-    (str (str/upper-case (subs words 0 1)) (subs words 1))))
+  "A state's label is its id, exactly as the definition names it: the level is
+  in the prefix (BATCH_FAILED, TX_FAILED), which is what makes a diagram with
+  several levels in one box readable."
+  [_prefix s] s)
 
 (defn- ancestry
   "For every state name in a tree, the chain of composites above it, outermost
@@ -151,74 +136,113 @@
 
 (defn- indent [pad lines] (map #(str pad %) lines))
 
+;; One soft colour per hierarchy level, so a reader can tell a file's state
+;; from a batch's from a transaction's at a glance.
+(def ^:private level-colours ["#F2F4F8" "#DDE9FF" "#DDF3E1" "#FFF0D6" "#F3E3F7" "#E6F7F7"])
+(defn- colour [depth] (nth level-colours (mod depth (count level-colours))))
+
+(def ^:dynamic ^:private *notation* :plantuml)
+(def ^:dynamic ^:private *classes* nil)   ; mermaid: state id -> depth, for classDef lines
+
+(defn- declare-state
+  "A state declaration: `state \"Label\" as ID` with the level's colour, in the
+  notation's way; `open?` adds the brace of a container."
+  [pad label id depth open?]
+  (when *classes* (swap! *classes* assoc id depth))
+  (str pad "state \"" label "\" as " id
+       (when (= *notation* :plantuml) (str " " (colour depth)))
+       (when open? " {")))
+
 (defn- tree-lines
   "The states of one tree level, the edges that belong at this level (an edge is
   drawn inside the innermost composite containing both its ends), and the
-  machines of child node types inside the states that host them. Every state is
-  declared with a readable label; transitions use the ids."
-  [entries here edges-at hosted label initial terminal order pad]
+  machines of child node types inside the states that host them -- directly
+  inside, with no container of their own: the hosting state is the container.
+  `markers` names this machine's start and end pseudo-states."
+  [entries here edges-at hosted label depth markers initial terminal order pad]
   (concat
    (mapcat (fn [s]
              (let [name* (if (map? s) (:name s) s)
-                   children (get hosted name*)
-                   open (format "%sstate \"%s\" as %s {" pad (label name*) name*)]
+                   children (get hosted name*)]
                (cond
                  (map? s)
                  (let [inner (conj here name*)]
-                   (concat [open (str pad "  [*] --> " (:initial s))]
-                           (tree-lines (:states s) inner edges-at hosted label nil terminal order (str pad "  "))
-                           (mapcat (fn [lines] (cons (str pad "  --") (indent (str pad "  ") lines))) children)
+                   (concat [(declare-state pad (label name*) name* depth true)
+                            (str pad "  [*] --> " (:initial s))]
+                           (tree-lines (:states s) inner edges-at hosted label depth markers nil terminal order (str pad "  "))
+                           (mapcat #(indent (str pad "  ") %) children)
                            [(str pad "}")]))
-                 ;; A leaf that hosts children becomes a container for their machines.
+                 ;; A leaf that hosts children becomes the container for their machines.
                  (seq children)
-                 (concat (cond-> [] (= s initial) (conj (str pad "[*] --> " s)))
-                         [open]
-                         (apply concat (interpose [(str pad "  --")] (map #(indent (str pad "  ") %) children)))
+                 (concat (cond-> [] (= s initial) (conj (str pad (:start markers) " --> " s)))
+                         [(declare-state pad (label name*) name* depth true)]
+                         (mapcat #(indent (str pad "  ") %) children)
                          [(str pad "}")]
-                         (cond-> [] (contains? terminal s) (conj (str pad s " --> [*]"))))
+                         (cond-> [] (contains? terminal s) (conj (str pad s " --> " (:end markers)))))
                  :else
-                 (cond-> [(format "%sstate \"%s\" as %s" pad (label name*) name*)]
-                   (= s initial) (conj (str pad "[*] --> " s))
-                   (contains? terminal s) (conj (str pad s " --> [*]"))))))
+                 (cond-> [(declare-state pad (label name*) name* depth false)]
+                   (= s initial) (conj (str pad (:start markers) " --> " s))
+                   (contains? terminal s) (conj (str pad s " --> " (:end markers)))))))
            entries)
    (for [t (sort-by (juxt #(order (:from %) -1) #(order (:to %) -1) :on) (edges-at here))]
      (str pad (:from t) " --> " (:to t) " : " (transition-label t (:bubbling (meta edges-at)))))))
 
 (defn- machine-lines
-  "One node type as a composite state, at indentation zero: its machine with
-  sub-states nested, and each contained type's machine inside the state that
-  hosts it."
-  [specs nt]
+  "One node type's machine at indentation zero: its states with sub-states
+  nested, and each contained type's machine inside the state that hosts it. The
+  root type is wrapped in a container of its own; a hosted type is not, since
+  the hosting state already is one, and it gets start and end pseudo-states of
+  its own so they are not confused with the host's."
+  [specs nt depth wrap?]
   (let [{:keys [state-tree states terminal-states initial-state may-contain]} (get-in specs [:node-types nt])
         tree (or state-tree states)
         anc (ancestry tree)
         leaf-order (into {} (map-indexed (fn [i s] [s i])) states)
         composites (letfn [(walk [t] (mapcat #(when (map? %) (cons % (walk (:states %)))) t))] (walk tree))
         order (into leaf-order (map (fn [c] [(:name c) (leaf-order (:initial c) -1)])) composites)
-        label (partial label-for (common-state-prefix states))
+        label (partial label-for nil)
         by-level (group-by (fn [t] (common-prefix (anc (:from t) []) (anc (:to t) [])))
                            (drawn-transitions specs nt))
         edges-at (with-meta (fn [here] (get by-level here [])) {:bubbling (bubbling-events specs nt)})
-        placements (map (fn [child] [(host-state specs nt child anc) (machine-lines specs child)]) may-contain)
+        placements (map (fn [child] (let [host (host-state specs nt child anc)]
+                                      [host (machine-lines specs child (inc depth) (nil? host))]))
+                        may-contain)
         hosted (reduce (fn [m [host lines]] (if host (update m host (fnil conj []) lines) m)) {} placements)
-        unhosted (keep (fn [[host lines]] (when-not host lines)) placements)]
-    (concat
-     [(format "state \"%s\" as %s {" nt nt)]
-     (tree-lines tree [] edges-at hosted label initial-state (set terminal-states) order "  ")
-     (mapcat (fn [lines] (cons "  --" (indent "  " lines))) unhosted)
-     ["}"])))
+        unhosted (keep (fn [[host lines]] (when-not host lines)) placements)
+        markers (if wrap?
+                  {:start "[*]" :end "[*]"}
+                  {:start (str nt "_start") :end (str nt "_end")})
+        pseudo (when-not wrap?
+                 (if (= *notation* :plantuml)
+                   [(str "state \" \" as " (:start markers) " <<start>>")
+                    (str "state \" \" as " (:end markers) " <<end>>")]
+                   ;; Mermaid has no named pseudo-states; its [*] is per container.
+                   []))
+        markers (if (and (not wrap?) (= *notation* :mermaid)) {:start "[*]" :end "[*]"} markers)
+        pad (if wrap? "  " "")
+        body (concat pseudo
+                     (tree-lines tree [] edges-at hosted label depth markers initial-state (set terminal-states) order pad)
+                     (mapcat #(indent pad %) unhosted))]
+    (if wrap?
+      (concat [(declare-state "" nt nt depth true)] body ["}"])
+      body)))
 
 (defn to-mermaid
-  "A Mermaid `stateDiagram-v2`, which GitHub and most Markdown renderers draw
-  inline: sub-states nested, and each contained node type's machine inside the
-  parent state that hosts it."
+  "A Mermaid `stateDiagram-v2`: sub-states nested, each contained node type's
+  machine inside the parent state that hosts it, one colour per level."
   [specs]
-  (str/join "\n" (concat ["stateDiagram-v2" "  direction TB"]
-                         (mapcat #(indent "  " (machine-lines specs %)) (root-types specs)))))
+  (binding [*notation* :mermaid *classes* (atom {})]
+    (let [body (vec (mapcat #(indent "  " (machine-lines specs % 0 true)) (root-types specs)))
+          depths (distinct (vals @*classes*))]
+      (str/join "\n" (concat ["stateDiagram-v2" "  direction TB"]
+                             body
+                             (for [d (sort depths)] (format "  classDef level%d fill:%s,stroke:#777" d (colour d)))
+                             (for [[id d] (sort @*classes*)] (format "  class %s level%d" id d)))))))
 
 (defn to-plantuml
   "The same diagram as PlantUML."
   [specs]
-  (str/join "\n" (concat ["@startuml" "hide empty description"]
-                         (mapcat #(machine-lines specs %) (root-types specs))
-                         ["@enduml"])))
+  (binding [*notation* :plantuml *classes* nil]
+    (str/join "\n" (concat ["@startuml" "hide empty description"]
+                           (mapcat #(machine-lines specs % 0 true) (root-types specs))
+                           ["@enduml"]))))

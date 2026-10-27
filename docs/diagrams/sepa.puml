@@ -1,100 +1,99 @@
 @startuml
 hide empty description
-state "File" as File {
-  state "File new" as FILE_NEW
+state "File" as File #F2F4F8 {
+  state "FILE_NEW" as FILE_NEW #F2F4F8
   [*] --> FILE_NEW
-  state "Writing receive file" as WRITING_RECEIVE_FILE
-  state "Processing batches" as PROCESSING_BATCHES {
-    state "Batch" as Batch {
-      state "New" as BATCH_NEW
-      [*] --> BATCH_NEW
-      state "Validating" as BATCH_VALIDATING
-      state "Processing" as BATCH_PROCESSING {
-        [*] --> BATCH_PREPARING
-        state "Preparing" as BATCH_PREPARING
-        state "Paying" as BATCH_PAYING
-        BATCH_PREPARING --> BATCH_PAYING : TransactionFailedSettled (guarded)
-        BATCH_PREPARING --> BATCH_PAYING : TransactionReady (guarded)
-        --
-        state "Transaction" as Transaction {
-          state "New" as TX_NEW
-          [*] --> TX_NEW
-          state "Validating" as TX_VALIDATING
-          state "Validated" as TX_VALIDATED
-          state "Screening" as TX_SCREENING {
-            [*] --> TX_SCREENING_CHECKING
-            state "Screening checking" as TX_SCREENING_CHECKING
-            state "Screening retry wait" as TX_SCREENING_RETRY_WAIT
-            TX_SCREENING_CHECKING --> TX_SCREENING_RETRY_WAIT : TransactionScreeningFailed
-            TX_SCREENING_RETRY_WAIT --> TX_SCREENING_CHECKING : TransactionScreeningRetry / screening.check
-          }
-          state "Screened" as TX_SCREENED
-          state "Paying" as TX_PAYING {
-            [*] --> TX_PAYING_ATTEMPTING
-            state "Paying attempting" as TX_PAYING_ATTEMPTING {
-              state "Attempt" as Attempt {
-                state "New" as ATTEMPT_NEW
-                [*] --> ATTEMPT_NEW
-                state "Debiting" as ATTEMPT_DEBITING
-                state "Debited" as ATTEMPT_DEBITED
-                state "Inst sending" as ATTEMPT_INST_SENDING
-                state "Inst waiting" as ATTEMPT_INST_WAITING
-                state "Sct submitting" as ATTEMPT_SCT_SUBMITTING
-                state "Reversing" as ATTEMPT_REVERSING
-                state "Succeeded" as ATTEMPT_SUCCEEDED
-                ATTEMPT_SUCCEEDED --> [*]
-                state "Failed" as ATTEMPT_FAILED
-                ATTEMPT_FAILED --> [*]
-                ATTEMPT_NEW --> ATTEMPT_DEBITING : AttemptCommanded / account.debit (guarded)
-                ATTEMPT_DEBITING --> ATTEMPT_DEBITED : AccountDebited
-                ATTEMPT_DEBITING --> ATTEMPT_FAILED : AccountDebitFailed ^AttemptFailed
-                ATTEMPT_DEBITED --> ATTEMPT_INST_SENDING : AttemptSendInst / rail.inst.send
-                ATTEMPT_DEBITED --> ATTEMPT_SCT_SUBMITTING : AttemptSubmitSct / rail.sct.submit
-                ATTEMPT_INST_SENDING --> ATTEMPT_INST_WAITING : InstPaymentSent
-                ATTEMPT_INST_WAITING --> ATTEMPT_REVERSING : InstPaymentRejected / account.reverse
-                ATTEMPT_INST_WAITING --> ATTEMPT_SUCCEEDED : InstPaymentAccepted ^AttemptSucceeded
-                ATTEMPT_SCT_SUBMITTING --> ATTEMPT_REVERSING : SctPaymentRejected / account.reverse
-                ATTEMPT_SCT_SUBMITTING --> ATTEMPT_SUCCEEDED : SctPaymentAccepted ^AttemptSucceeded
-                ATTEMPT_REVERSING --> ATTEMPT_FAILED : DebitReversalFailed ^AttemptFailed
-                ATTEMPT_REVERSING --> ATTEMPT_FAILED : DebitReversed ^AttemptFailed
-              }
-            }
-            state "Paying retry wait" as TX_PAYING_RETRY_WAIT
-            TX_PAYING_ATTEMPTING --> TX_PAYING_RETRY_WAIT : AttemptFailed
-            TX_PAYING_RETRY_WAIT --> TX_PAYING_ATTEMPTING : TransactionRetry (guarded)
-          }
-          state "Completed" as TX_COMPLETED
-          TX_COMPLETED --> [*]
-          state "Failed" as TX_FAILED
-          TX_FAILED --> [*]
-          TX_NEW --> TX_VALIDATING : TransactionStartCommanded
-          TX_VALIDATING --> TX_VALIDATED : TransactionValidated
-          TX_VALIDATING --> TX_FAILED : TransactionValidationFailed ^TransactionFailedSettled
-          TX_VALIDATED --> TX_SCREENING : TransactionScreeningStart / screening.check
-          TX_SCREENING_CHECKING --> TX_SCREENED : TransactionScreeningCleared ^TransactionReady
-          TX_SCREENING --> TX_FAILED : TransactionCancelled ^TransactionFailedSettled
-          TX_SCREENING_RETRY_WAIT --> TX_FAILED : TransactionScreeningGaveUp ^TransactionFailedSettled
-          TX_SCREENED --> TX_PAYING : TransactionPayCommanded (guarded)
-          TX_PAYING_ATTEMPTING --> TX_COMPLETED : AttemptSucceeded ^TransactionPaid
-          TX_PAYING_RETRY_WAIT --> TX_FAILED : TransactionGaveUp ^TransactionFailedSettled
-        }
+  state "WRITING_RECEIVE_FILE" as WRITING_RECEIVE_FILE #F2F4F8
+  state "PROCESSING_BATCHES" as PROCESSING_BATCHES #F2F4F8 {
+    state " " as Batch_start <<start>>
+    state " " as Batch_end <<end>>
+    state "BATCH_NEW" as BATCH_NEW #DDE9FF
+    Batch_start --> BATCH_NEW
+    state "BATCH_VALIDATING" as BATCH_VALIDATING #DDE9FF
+    state "BATCH_PROCESSING" as BATCH_PROCESSING #DDE9FF {
+      [*] --> BATCH_PREPARING
+      state "BATCH_PREPARING" as BATCH_PREPARING #DDE9FF
+      state "BATCH_PAYING" as BATCH_PAYING #DDE9FF
+      BATCH_PREPARING --> BATCH_PAYING : TransactionFailedSettled (guarded)
+      BATCH_PREPARING --> BATCH_PAYING : TransactionReady (guarded)
+      state " " as Transaction_start <<start>>
+      state " " as Transaction_end <<end>>
+      state "TX_NEW" as TX_NEW #DDF3E1
+      Transaction_start --> TX_NEW
+      state "TX_VALIDATING" as TX_VALIDATING #DDF3E1
+      state "TX_VALIDATED" as TX_VALIDATED #DDF3E1
+      state "TX_SCREENING" as TX_SCREENING #DDF3E1 {
+        [*] --> TX_SCREENING_CHECKING
+        state "TX_SCREENING_CHECKING" as TX_SCREENING_CHECKING #DDF3E1
+        state "TX_SCREENING_RETRY_WAIT" as TX_SCREENING_RETRY_WAIT #DDF3E1
+        TX_SCREENING_CHECKING --> TX_SCREENING_RETRY_WAIT : TransactionScreeningFailed
+        TX_SCREENING_RETRY_WAIT --> TX_SCREENING_CHECKING : TransactionScreeningRetry / screening.check
       }
-      state "Completed" as BATCH_COMPLETED
-      BATCH_COMPLETED --> [*]
-      state "Rejected" as BATCH_REJECTED
-      BATCH_REJECTED --> [*]
-      BATCH_NEW --> BATCH_VALIDATING : BatchStartCommanded (guarded)
-      BATCH_VALIDATING --> BATCH_PROCESSING : BatchValidated
-      BATCH_VALIDATING --> BATCH_REJECTED : BatchRejected ^BatchSettled
-      BATCH_PROCESSING --> BATCH_COMPLETED : BatchNoPendingWork ^BatchSettled
-      BATCH_PAYING --> BATCH_COMPLETED : TransactionFailedSettled ^BatchSettled (guarded)
-      BATCH_PAYING --> BATCH_COMPLETED : TransactionPaid ^BatchSettled (guarded)
+      state "TX_SCREENED" as TX_SCREENED #DDF3E1
+      state "TX_PAYING" as TX_PAYING #DDF3E1 {
+        [*] --> TX_PAYING_ATTEMPTING
+        state "TX_PAYING_ATTEMPTING" as TX_PAYING_ATTEMPTING #DDF3E1 {
+          state " " as Attempt_start <<start>>
+          state " " as Attempt_end <<end>>
+          state "ATTEMPT_NEW" as ATTEMPT_NEW #FFF0D6
+          Attempt_start --> ATTEMPT_NEW
+          state "ATTEMPT_DEBITING" as ATTEMPT_DEBITING #FFF0D6
+          state "ATTEMPT_DEBITED" as ATTEMPT_DEBITED #FFF0D6
+          state "ATTEMPT_INST_SENDING" as ATTEMPT_INST_SENDING #FFF0D6
+          state "ATTEMPT_INST_WAITING" as ATTEMPT_INST_WAITING #FFF0D6
+          state "ATTEMPT_SCT_SUBMITTING" as ATTEMPT_SCT_SUBMITTING #FFF0D6
+          state "ATTEMPT_REVERSING" as ATTEMPT_REVERSING #FFF0D6
+          state "ATTEMPT_SUCCEEDED" as ATTEMPT_SUCCEEDED #FFF0D6
+          ATTEMPT_SUCCEEDED --> Attempt_end
+          state "ATTEMPT_FAILED" as ATTEMPT_FAILED #FFF0D6
+          ATTEMPT_FAILED --> Attempt_end
+          ATTEMPT_NEW --> ATTEMPT_DEBITING : AttemptCommanded / account.debit (guarded)
+          ATTEMPT_DEBITING --> ATTEMPT_DEBITED : AccountDebited
+          ATTEMPT_DEBITING --> ATTEMPT_FAILED : AccountDebitFailed ^AttemptFailed
+          ATTEMPT_DEBITED --> ATTEMPT_INST_SENDING : AttemptSendInst / rail.inst.send
+          ATTEMPT_DEBITED --> ATTEMPT_SCT_SUBMITTING : AttemptSubmitSct / rail.sct.submit
+          ATTEMPT_INST_SENDING --> ATTEMPT_INST_WAITING : InstPaymentSent
+          ATTEMPT_INST_WAITING --> ATTEMPT_REVERSING : InstPaymentRejected / account.reverse
+          ATTEMPT_INST_WAITING --> ATTEMPT_SUCCEEDED : InstPaymentAccepted ^AttemptSucceeded
+          ATTEMPT_SCT_SUBMITTING --> ATTEMPT_REVERSING : SctPaymentRejected / account.reverse
+          ATTEMPT_SCT_SUBMITTING --> ATTEMPT_SUCCEEDED : SctPaymentAccepted ^AttemptSucceeded
+          ATTEMPT_REVERSING --> ATTEMPT_FAILED : DebitReversalFailed ^AttemptFailed
+          ATTEMPT_REVERSING --> ATTEMPT_FAILED : DebitReversed ^AttemptFailed
+        }
+        state "TX_PAYING_RETRY_WAIT" as TX_PAYING_RETRY_WAIT #DDF3E1
+        TX_PAYING_ATTEMPTING --> TX_PAYING_RETRY_WAIT : AttemptFailed
+        TX_PAYING_RETRY_WAIT --> TX_PAYING_ATTEMPTING : TransactionRetry (guarded)
+      }
+      state "TX_COMPLETED" as TX_COMPLETED #DDF3E1
+      TX_COMPLETED --> Transaction_end
+      state "TX_FAILED" as TX_FAILED #DDF3E1
+      TX_FAILED --> Transaction_end
+      TX_NEW --> TX_VALIDATING : TransactionStartCommanded
+      TX_VALIDATING --> TX_VALIDATED : TransactionValidated
+      TX_VALIDATING --> TX_FAILED : TransactionValidationFailed ^TransactionFailedSettled
+      TX_VALIDATED --> TX_SCREENING : TransactionScreeningStart / screening.check
+      TX_SCREENING_CHECKING --> TX_SCREENED : TransactionScreeningCleared ^TransactionReady
+      TX_SCREENING --> TX_FAILED : TransactionCancelled ^TransactionFailedSettled
+      TX_SCREENING_RETRY_WAIT --> TX_FAILED : TransactionScreeningGaveUp ^TransactionFailedSettled
+      TX_SCREENED --> TX_PAYING : TransactionPayCommanded (guarded)
+      TX_PAYING_ATTEMPTING --> TX_COMPLETED : AttemptSucceeded ^TransactionPaid
+      TX_PAYING_RETRY_WAIT --> TX_FAILED : TransactionGaveUp ^TransactionFailedSettled
     }
+    state "BATCH_COMPLETED" as BATCH_COMPLETED #DDE9FF
+    BATCH_COMPLETED --> Batch_end
+    state "BATCH_REJECTED" as BATCH_REJECTED #DDE9FF
+    BATCH_REJECTED --> Batch_end
+    BATCH_NEW --> BATCH_VALIDATING : BatchStartCommanded (guarded)
+    BATCH_VALIDATING --> BATCH_PROCESSING : BatchValidated
+    BATCH_VALIDATING --> BATCH_REJECTED : BatchRejected ^BatchSettled
+    BATCH_PROCESSING --> BATCH_COMPLETED : BatchNoPendingWork ^BatchSettled
+    BATCH_PAYING --> BATCH_COMPLETED : TransactionFailedSettled ^BatchSettled (guarded)
+    BATCH_PAYING --> BATCH_COMPLETED : TransactionPaid ^BatchSettled (guarded)
   }
-  state "Writing result file" as WRITING_RESULT_FILE
-  state "File completed" as FILE_COMPLETED
+  state "WRITING_RESULT_FILE" as WRITING_RESULT_FILE #F2F4F8
+  state "FILE_COMPLETED" as FILE_COMPLETED #F2F4F8
   FILE_COMPLETED --> [*]
-  state "File permanent failure" as FILE_PERMANENT_FAILURE
+  state "FILE_PERMANENT_FAILURE" as FILE_PERMANENT_FAILURE #F2F4F8
   FILE_PERMANENT_FAILURE --> [*]
   FILE_NEW --> WRITING_RECEIVE_FILE : FileReceived / file.writeReceive
   WRITING_RECEIVE_FILE --> PROCESSING_BATCHES : ReceiveFileWritten

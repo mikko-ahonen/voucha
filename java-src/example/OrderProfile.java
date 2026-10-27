@@ -61,7 +61,7 @@ public final class OrderProfile implements ProcessProfile {
              // Charging is a composite state: entering it starts a charge, a failed
              // charge waits and retries inside it, and an operator may cancel the
              // order from anywhere inside it with one transition.
-             .composite("ORDER_CHARGING", "CHARGE_CALLING", "CHARGE_CALLING", "CHARGE_RETRY_WAIT")
+             .composite("ORDER_CHARGING", "ORDER_CHARGE_CALLING", "ORDER_CHARGE_CALLING", "ORDER_CHARGE_RETRY_WAIT")
              .states("ORDER_SHIPPING", "ORDER_RELEASING",
                      "ORDER_COMPLETED", "ORDER_CANCELLED", "ORDER_REJECTED", "ORDER_SHIPPING_FAILED")
              .initialState("ORDER_NEW")

@@ -1,40 +1,40 @@
 @startuml
 hide empty description
-state "Order" as Order {
-  state "Order new" as ORDER_NEW
+state "Order" as Order #F2F4F8 {
+  state "ORDER_NEW" as ORDER_NEW #F2F4F8
   [*] --> ORDER_NEW
-  state "Order validating" as ORDER_VALIDATING
-  state "Order reserving" as ORDER_RESERVING {
-    state "Item" as Item {
-      state "New" as ITEM_NEW
-      [*] --> ITEM_NEW
-      state "Reserving" as ITEM_RESERVING
-      state "Reserved" as ITEM_RESERVED
-      ITEM_RESERVED --> [*]
-      state "Unavailable" as ITEM_UNAVAILABLE
-      ITEM_UNAVAILABLE --> [*]
-      ITEM_NEW --> ITEM_RESERVING : ItemReserveCommanded / inventory.reserve (guarded)
-      ITEM_RESERVING --> ITEM_RESERVED : ItemReserved ^ItemSettled
-      ITEM_RESERVING --> ITEM_UNAVAILABLE : ItemOutOfStock ^ItemSettled
-    }
+  state "ORDER_VALIDATING" as ORDER_VALIDATING #F2F4F8
+  state "ORDER_RESERVING" as ORDER_RESERVING #F2F4F8 {
+    state " " as Item_start <<start>>
+    state " " as Item_end <<end>>
+    state "ITEM_NEW" as ITEM_NEW #DDE9FF
+    Item_start --> ITEM_NEW
+    state "ITEM_RESERVING" as ITEM_RESERVING #DDE9FF
+    state "ITEM_RESERVED" as ITEM_RESERVED #DDE9FF
+    ITEM_RESERVED --> Item_end
+    state "ITEM_UNAVAILABLE" as ITEM_UNAVAILABLE #DDE9FF
+    ITEM_UNAVAILABLE --> Item_end
+    ITEM_NEW --> ITEM_RESERVING : ItemReserveCommanded / inventory.reserve (guarded)
+    ITEM_RESERVING --> ITEM_RESERVED : ItemReserved ^ItemSettled
+    ITEM_RESERVING --> ITEM_UNAVAILABLE : ItemOutOfStock ^ItemSettled
   }
-  state "Order deciding" as ORDER_DECIDING
-  state "Order charging" as ORDER_CHARGING {
-    [*] --> CHARGE_CALLING
-    state "Charge calling" as CHARGE_CALLING
-    state "Charge retry wait" as CHARGE_RETRY_WAIT
-    CHARGE_CALLING --> CHARGE_RETRY_WAIT : PaymentFailed
-    CHARGE_RETRY_WAIT --> CHARGE_CALLING : ChargeRetry / payment.charge
+  state "ORDER_DECIDING" as ORDER_DECIDING #F2F4F8
+  state "ORDER_CHARGING" as ORDER_CHARGING #F2F4F8 {
+    [*] --> ORDER_CHARGE_CALLING
+    state "ORDER_CHARGE_CALLING" as ORDER_CHARGE_CALLING #F2F4F8
+    state "ORDER_CHARGE_RETRY_WAIT" as ORDER_CHARGE_RETRY_WAIT #F2F4F8
+    ORDER_CHARGE_CALLING --> ORDER_CHARGE_RETRY_WAIT : PaymentFailed
+    ORDER_CHARGE_RETRY_WAIT --> ORDER_CHARGE_CALLING : ChargeRetry / payment.charge
   }
-  state "Order shipping" as ORDER_SHIPPING
-  state "Order releasing" as ORDER_RELEASING
-  state "Order completed" as ORDER_COMPLETED
+  state "ORDER_SHIPPING" as ORDER_SHIPPING #F2F4F8
+  state "ORDER_RELEASING" as ORDER_RELEASING #F2F4F8
+  state "ORDER_COMPLETED" as ORDER_COMPLETED #F2F4F8
   ORDER_COMPLETED --> [*]
-  state "Order cancelled" as ORDER_CANCELLED
+  state "ORDER_CANCELLED" as ORDER_CANCELLED #F2F4F8
   ORDER_CANCELLED --> [*]
-  state "Order rejected" as ORDER_REJECTED
+  state "ORDER_REJECTED" as ORDER_REJECTED #F2F4F8
   ORDER_REJECTED --> [*]
-  state "Order shipping failed" as ORDER_SHIPPING_FAILED
+  state "ORDER_SHIPPING_FAILED" as ORDER_SHIPPING_FAILED #F2F4F8
   ORDER_SHIPPING_FAILED --> [*]
   ORDER_NEW --> ORDER_VALIDATING : OrderPlaced
   ORDER_VALIDATING --> ORDER_RESERVING : OrderValid
@@ -42,9 +42,9 @@ state "Order" as Order {
   ORDER_RESERVING --> ORDER_DECIDING : ItemSettled (guarded)
   ORDER_DECIDING --> ORDER_CHARGING : OrderAllReserved / payment.charge
   ORDER_DECIDING --> ORDER_RELEASING : OrderShort / inventory.release
-  CHARGE_CALLING --> ORDER_SHIPPING : PaymentCharged / shipping.dispatch
+  ORDER_CHARGE_CALLING --> ORDER_SHIPPING : PaymentCharged / shipping.dispatch
   ORDER_CHARGING --> ORDER_RELEASING : OrderCancelRequested / inventory.release
-  CHARGE_RETRY_WAIT --> ORDER_RELEASING : ChargeGaveUp / inventory.release
+  ORDER_CHARGE_RETRY_WAIT --> ORDER_RELEASING : ChargeGaveUp / inventory.release
   ORDER_SHIPPING --> ORDER_COMPLETED : OrderShipped
   ORDER_SHIPPING --> ORDER_SHIPPING_FAILED : ShippingFailed
   ORDER_RELEASING --> ORDER_CANCELLED : StockReleaseFailed

@@ -119,7 +119,7 @@
     (place-order! two-lines)
     (kernel/drain! *ds* r)                       ; validated, items created and commanded
     (dispatcher/run-once! *ds* r) (kernel/drain! *ds* r)   ; reserved -> deciding -> CHARGE_CALLING
-    (is (= "CHARGE_CALLING" (state-of "O1")) "entering the composite entered its initial sub-state")
+    (is (= "ORDER_CHARGE_CALLING" (state-of "O1")) "entering the composite entered its initial sub-state")
     (dispatcher/run-once! *ds* r) (kernel/drain! *ds* r)   ; the charge fails -> CHARGE_RETRY_WAIT -> retry -> CHARGE_CALLING
     (db/in-tx [tx *ds*]
       (kernel/submit-event! tx {:event-id "cancel" :tree-id tree-id :target-node-id "O1"

@@ -92,7 +92,7 @@ public final class OrderHandlers {
     }
 
     /** The same charge again, as a new intent: the attempt number is in its key. */
-    @Transition(nodeType = "Order", from = "CHARGE_RETRY_WAIT", on = "ChargeRetry", to = "CHARGE_CALLING",
+    @Transition(nodeType = "Order", from = "ORDER_CHARGE_RETRY_WAIT", on = "ChargeRetry", to = "ORDER_CHARGE_CALLING",
                 effects = {"payment.charge"}, await = {"PaymentCharged"})
     public IPersistentMap chargeAgain(NodeContext ctx, Event event) {
         return chargeAttempt(ctx);
@@ -109,7 +109,7 @@ public final class OrderHandlers {
         request.put("amount", total);
         request.put("attempt", number(ctx.data("charge-attempts")));
         return ctx.plan()
-            .state("CHARGE_CALLING")
+            .state("ORDER_CHARGE_CALLING")
             .set("total", total)
             .call(EffectIntent.of("payment.charge", request))
             .await("PaymentCharged")
@@ -117,25 +117,25 @@ public final class OrderHandlers {
     }
 
     /** The provider could not charge: wait and retry, up to a bound, then give up. */
-    @Transition(nodeType = "Order", from = "CHARGE_CALLING", on = "PaymentFailed", to = "CHARGE_RETRY_WAIT",
+    @Transition(nodeType = "Order", from = "ORDER_CHARGE_CALLING", on = "PaymentFailed", to = "ORDER_CHARGE_RETRY_WAIT",
                 emit = {"ChargeRetry", "ChargeGaveUp"})
     public IPersistentMap chargeFailed(NodeContext ctx, Event event) {
         long attempts = number(ctx.data("charge-attempts"));
         if (attempts < 2) {
             return ctx.plan()
-                .state("CHARGE_RETRY_WAIT")
+                .state("ORDER_CHARGE_RETRY_WAIT")
                 .increment("charge-attempts", 1)
                 .emitTo(ctx.nodeId(), "ChargeRetry")
                 .build();
         }
         return ctx.plan()
-            .state("CHARGE_RETRY_WAIT")
+            .state("ORDER_CHARGE_RETRY_WAIT")
             .set("cancel-reason", event.string("error"))
             .emitTo(ctx.nodeId(), "ChargeGaveUp")
             .build();
     }
 
-    @Transition(nodeType = "Order", from = "CHARGE_RETRY_WAIT", on = "ChargeGaveUp", to = "ORDER_RELEASING",
+    @Transition(nodeType = "Order", from = "ORDER_CHARGE_RETRY_WAIT", on = "ChargeGaveUp", to = "ORDER_RELEASING",
                 effects = {"inventory.release"}, await = {"StockReleased"})
     public IPersistentMap releaseAfterCharging(NodeContext ctx, Event event) {
         Object reason = ctx.data("cancel-reason");
@@ -154,7 +154,7 @@ public final class OrderHandlers {
         return release(ctx, reason == null ? "cancelled by operator" : reason);
     }
 
-    @Transition(nodeType = "Order", from = "CHARGE_CALLING", on = "PaymentCharged", to = "ORDER_SHIPPING",
+    @Transition(nodeType = "Order", from = "ORDER_CHARGE_CALLING", on = "PaymentCharged", to = "ORDER_SHIPPING",
                 effects = {"shipping.dispatch"}, await = {"OrderShipped"})
     public IPersistentMap ship(NodeContext ctx, Event event) {
         Map<String, Object> request = new HashMap<>();

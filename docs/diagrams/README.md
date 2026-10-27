@@ -9,7 +9,7 @@ documentation renders without tooling.
 - [The SEPA example](sepa.svg) ([source](sepa.puml)): File → Batch → Transaction → Attempt, in Clojure.
 
 How to read them: a composite state holds its sub-states, and a child node type's machine is
-drawn inside the parent state in which its instances live. Boxes show readable labels; the
-upper-case ids in the definition appear on the transitions. A transition label reads
-`event / effects`, `^Event` is an event bubbled up to the parent, and `(guarded)` marks a
-hierarchy rule.
+drawn inside the parent state in which its instances live, with its own start and end markers.
+Each hierarchy level has its own colour. States are named as the definition names them, with
+the level in the prefix. A transition label reads `event / effects`, `^Event` is an event
+bubbled up to the parent, and `(guarded)` marks a hierarchy rule.
