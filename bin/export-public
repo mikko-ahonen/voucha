@@ -37,7 +37,7 @@ allow=(
   docs/getting-started.md docs/concepts.md docs/sdk-guide.md docs/testing.md
   docs/operator-guide.md docs/intro.md
   docs/hand-rolled-state-machine.md docs/reference docs/voucha-logo.png
-  docs/testing/budgets.edn docs/testing/results docs/diagrams bin/render-diagrams
+  docs/testing/budgets.edn docs/testing/results docs/diagrams
 )
 for p in "${allow[@]}"; do
   if [ ! -e "$src/$p" ]; then echo "allowlisted path missing: $p" >&2; exit 1; fi

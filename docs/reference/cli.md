@@ -17,7 +17,7 @@
 | `voucha why <tree> <node>` | why the node is where it is: allowed events, blocked transitions and their rules, outstanding effects, parked events |
 | `voucha history <tree> <node>` | the node's transitions, with patches, created effects and what each read |
 | `voucha chain <tree> <view> <node>` | a chain view over the node |
-| `voucha graph <ns/var> [--hierarchy]` | the definition as Graphviz: the state machines, or the containment hierarchy |
+| `voucha graph <ns/var> [--mermaid \| --plantuml \| --hierarchy]` | the definition as a state diagram: Graphviz by default, Mermaid or PlantUML with the machines nested by containment, or the containment hierarchy alone |
 | `voucha send-event <tree> <node> <event> [--operator <id>] [--reason <text>]` | submit an event |
 | `voucha replay <tree> [node]` | reconstruct the node's (or tree's) history from the log |
 | `voucha verify <tree> <ns/app-var>` | re-run every recorded handler and compare; exit 1 on divergence |

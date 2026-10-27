@@ -52,3 +52,55 @@
                           child may-contain]
                       (format "  %s -> %s;" (quoted nt) (quoted child)))
                     ["}"])))
+
+;; --- nested state diagrams: Mermaid and PlantUML ---------------------------------
+;; Both notations draw a composite state the same way, so one walk over the
+;; containment hierarchy serves both. A node type becomes a composite state
+;; holding its own machine and, nested inside it, the machines of the types it
+;; may contain -- which is what a hierarchical state machine looks like.
+
+(defn- root-types
+  "Node types no other type contains."
+  [specs]
+  (let [contained (into #{} (mapcat :may-contain) (vals (:node-types specs)))]
+    (remove contained (keys (:node-types specs)))))
+
+(defn- transition-label
+  [{:keys [on effects requires]}]
+  (str on
+       (when (seq effects) (str " / " (str/join ", " effects)))
+       (when (seq requires) " (guarded)")))
+
+(defn- nested-lines
+  "The lines of one node type's composite state, children nested, indented."
+  [specs nt depth]
+  (let [{:keys [states terminal-states initial-state may-contain]} (get-in specs [:node-types nt])
+        pad (apply str (repeat (* 2 depth) " "))
+        in (str pad "  ")
+        order (into {} (map-indexed (fn [i s] [s i])) states)
+        ;; In the order the states are declared, so the diagram reads top to bottom.
+        transitions (sort-by (juxt #(order (:from %)) #(order (:to %)) :on)
+                             (filter #(= nt (:node-type %)) (:transitions specs)))]
+    (concat
+     [(str pad "state " nt " {")]
+     [(str in "[*] --> " initial-state)]
+     (for [t transitions]
+       (str in (:from t) " --> " (:to t) " : " (transition-label t)))
+     (for [s states :when (contains? (set terminal-states) s)]
+       (str in s " --> [*]"))
+     (mapcat #(nested-lines specs % (inc depth)) may-contain)
+     [(str pad "}")])))
+
+(defn to-mermaid
+  "A Mermaid `stateDiagram-v2`, which GitHub and most Markdown renderers draw
+  inline. Nested composite states show the containment hierarchy."
+  [specs]
+  (str/join "\n" (concat ["stateDiagram-v2" "  direction LR"]
+                         (mapcat #(nested-lines specs % 1) (root-types specs)))))
+
+(defn to-plantuml
+  "The same diagram as PlantUML."
+  [specs]
+  (str/join "\n" (concat ["@startuml" "hide empty description" "left to right direction"]
+                         (mapcat #(nested-lines specs % 0) (root-types specs))
+                         ["@enduml"])))

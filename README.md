@@ -126,7 +126,37 @@ effects, written in Java (`java-src/example/OrderProfile.java` and `OrderHandler
 line reserves its stock; when every line has settled, the order either charges the customer and
 ships, or releases what was reserved and is cancelled.
 
-<p align="center"><img src="docs/diagrams/order.svg" alt="The order example's state machines" width="900"></p>
+```mermaid
+stateDiagram-v2
+  direction LR
+  state Order {
+    [*] --> ORDER_NEW
+    ORDER_NEW --> ORDER_VALIDATING : OrderPlaced
+    ORDER_VALIDATING --> ORDER_RESERVING : OrderValid
+    ORDER_VALIDATING --> ORDER_REJECTED : OrderRejected
+    ORDER_RESERVING --> ORDER_DECIDING : ItemSettled (guarded)
+    ORDER_DECIDING --> ORDER_CHARGING : OrderAllReserved / payment.charge
+    ORDER_DECIDING --> ORDER_RELEASING : OrderShort / inventory.release
+    ORDER_CHARGING --> ORDER_SHIPPING : PaymentCharged / shipping.dispatch
+    ORDER_CHARGING --> ORDER_RELEASING : PaymentDeclined / inventory.release
+    ORDER_SHIPPING --> ORDER_COMPLETED : OrderShipped
+    ORDER_SHIPPING --> ORDER_SHIPPING_FAILED : ShippingFailed
+    ORDER_RELEASING --> ORDER_CANCELLED : StockReleaseFailed
+    ORDER_RELEASING --> ORDER_CANCELLED : StockReleased
+    ORDER_COMPLETED --> [*]
+    ORDER_CANCELLED --> [*]
+    ORDER_REJECTED --> [*]
+    ORDER_SHIPPING_FAILED --> [*]
+    state Item {
+      [*] --> ITEM_NEW
+      ITEM_NEW --> ITEM_RESERVING : ItemReserveCommanded / inventory.reserve (guarded)
+      ITEM_RESERVING --> ITEM_RESERVED : ItemReserved
+      ITEM_RESERVING --> ITEM_UNAVAILABLE : ItemOutOfStock
+      ITEM_RESERVED --> [*]
+      ITEM_UNAVAILABLE --> [*]
+    }
+  }
+```
 
 `voucha.profiles.file-batch-transaction` and `voucha.example.batch` are the full-size one, in
 Clojure: a SEPA credit-transfer file as a debtor bank processes it, four levels deep, with
@@ -134,10 +164,10 @@ control-sum validation per batch, sanctions screening per transaction, and per p
 debtor-account debit, a send over SCT Inst or SCT, and a reversal if the rail rejects. Every term
 in it is public ISO 20022 and EPC vocabulary. It is the fixture for most of the test suite.
 
-<p align="center"><img src="docs/diagrams/sepa.svg" alt="The SEPA example's state machines" width="900"></p>
+Its state diagram, four levels of nested machines, is in [docs/diagrams/sepa.md](docs/diagrams/sepa.md).
 
-Both diagrams are generated from the compiled definitions by `bin/render-diagrams`; `voucha
-graph` prints the same Graphviz source for any definition.
+Both diagrams are generated from the compiled definitions by `voucha graph --mermaid`; `--plantuml`
+produces the same diagram as PlantUML.
 
 ## Status
 

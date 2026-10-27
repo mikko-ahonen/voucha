@@ -174,7 +174,20 @@
     (is (str/includes? dot "peripheries=2") "terminal states are doubled"))
   (let [dot (graph/hierarchy-dot (:specs (compiler/compile-definition fbt/definition)))]
     (is (str/includes? dot "\"File\" -> \"Batch\""))
-    (is (str/includes? dot "\"Transaction\" -> \"Attempt\""))))
+    (is (str/includes? dot "\"Transaction\" -> \"Attempt\"")))
+  (testing "Mermaid and PlantUML nest the machines by containment"
+    (let [specs (:specs (compiler/compile-definition fbt/definition))
+          mm (graph/to-mermaid specs)
+          pu (graph/to-plantuml specs)]
+      (is (str/starts-with? mm "stateDiagram-v2"))
+      (is (< (str/index-of mm "state File {") (str/index-of mm "state Batch {")
+             (str/index-of mm "state Transaction {") (str/index-of mm "state Attempt {"))
+          "each type's composite state opens inside its parent's")
+      (is (str/includes? mm "BATCH_PAYING --> BATCH_COMPLETED : TransactionPaid (guarded)"))
+      (is (str/includes? mm "TX_VALIDATED --> TX_SCREENING : TransactionScreeningStart / screening.check"))
+      (is (str/includes? mm "FILE_COMPLETED --> [*]"))
+      (is (str/starts-with? pu "@startuml"))
+      (is (str/includes? pu "state Attempt {")))))
 
 ;; --- replay (design 57) -----------------------------------------------------------------
 

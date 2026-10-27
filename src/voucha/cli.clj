@@ -8,7 +8,7 @@
     voucha inspect    node and tree state, with blocked transitions
     voucha history    transition log for a node
     voucha chain      profile-defined chain view over a tree
-    voucha graph      Graphviz export of a compiled artifact
+    voucha graph      state diagram of a definition: Graphviz, Mermaid or PlantUML
     voucha send-event submit an event to a node
     voucha replay     reconstruct or verify past execution
     voucha check      run the invariant oracle over the whole database
@@ -142,9 +142,14 @@
         (println (format "      total: %s" (:total p)))))))
 
 (defn cmd-graph
-  [[definition-sym & {:strs [--hierarchy]}]]
-  (let [specs (:specs (compiler/compile-definition (load-definition definition-sym)))]
-    (println (if --hierarchy (graph/hierarchy-dot specs) (graph/to-dot specs)))))
+  "voucha graph <ns/var> [--mermaid | --plantuml | --hierarchy] -- Graphviz by default."
+  [[definition-sym & flags]]
+  (let [specs (:specs (compiler/compile-definition (load-definition definition-sym)))
+        flag (set flags)]
+    (println (cond (flag "--mermaid") (graph/to-mermaid specs)
+                   (flag "--plantuml") (graph/to-plantuml specs)
+                   (flag "--hierarchy") (graph/hierarchy-dot specs)
+                   :else (graph/to-dot specs)))))
 
 (defn cmd-send-event
   [[tree-id node-id event-type & {:strs [--operator --reason]}]]
