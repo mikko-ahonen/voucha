@@ -54,16 +54,17 @@
                     ["}"])))
 
 ;; --- hierarchical state diagrams: Mermaid and PlantUML ------------------------------
-;; Two kinds of hierarchy, drawn differently because they mean different things:
+;; Two kinds of hierarchy, drawn as one picture:
 ;;
 ;;   * Sub-states (`voucha.substates`): a composite state and the states inside
 ;;     it belong to the same node. Drawn as nested states, and a transition the
 ;;     author declared on the composite is drawn once, from the composite.
-;;   * Containment: a node type's machine is one region of a composite state;
-;;     the machine of each type it may contain is a further, orthogonal region,
-;;     labelled "each Child (0..n)". Orthogonal regions run concurrently, which
-;;     is the relationship between a parent node's lifecycle and those of its
-;;     children: separate instances, any number of them.
+;;   * Containment: a parent node's children live while the parent is in some
+;;     state -- a file processes its batches in PROCESSING_BATCHES, a batch runs
+;;     its transactions throughout BATCH_PROCESSING. The child type's machine
+;;     is drawn inside that state, which is found from the definition: it is the
+;;     innermost state containing every parent transition driven by an event
+;;     the child bubbles up.
 ;;
 ;; A child's event that bubbles up is shown on the child's transition as ^Event
 ;; and appears again as the event of the parent transition it drives.
@@ -85,6 +86,27 @@
        (when (seq effects) (str " / " (str/join ", " effects)))
        (when-let [up (seq (filter bubbling emit))] (str " ^" (str/join " ^" up)))
        (when (seq requires) " (guarded)")))
+
+(defn- common-state-prefix
+  "The prefix every state of a node type shares up to an underscore, e.g. TX_."
+  [states]
+  (let [first* (first states)
+        pref (loop [n (count first*)]
+               (cond (zero? n) ""
+                     (every? #(str/starts-with? % (subs first* 0 n)) states) (subs first* 0 n)
+                     :else (recur (dec n))))
+        cut (str/last-index-of pref "_")]
+    (if cut (subs pref 0 (inc cut)) "")))
+
+(defn- label-for
+  "A readable label for a state: the shared prefix dropped, words spaced,
+  first letter capitalised. The state's id is unchanged; only the drawing
+  shows the label, so long names fit their boxes."
+  [prefix s]
+  (let [bare (if (and (seq prefix) (str/starts-with? s prefix) (> (count s) (count prefix)))
+               (subs s (count prefix)) s)
+        words (str/lower-case (str/replace bare "_" " "))]
+    (str (str/upper-case (subs words 0 1)) (subs words 1))))
 
 (defn- ancestry
   "For every state name in a tree, the chain of composites above it, outermost
@@ -111,60 +133,92 @@
                              (select-keys [:from :to :on :effects :requires :emit])))
                  (filter #(= nt (:node-type %)) (:transitions specs)))))
 
+(defn- host-state
+  "The parent state in which children of `child` live: the innermost state that
+  contains every parent transition consuming an event the child bubbles up.
+  Nil when the definition gives no such hint."
+  [specs parent child anc]
+  (let [events (into #{} (comp (filter #(and (= child (:from-node-type %)) (= parent (:to-node-type %))))
+                               (map :event))
+                     (:routing specs))
+        froms (distinct (map :from (filter #(and (= parent (:node-type %)) (contains? events (:on %)))
+                                           (:transitions specs))))]
+    (when (seq froms)
+      (if (= 1 (count froms))
+        (first froms)
+        (let [prefix (reduce common-prefix (map #(anc % []) froms))]
+          (last prefix))))))
+
+(defn- indent [pad lines] (map #(str pad %) lines))
+
 (defn- tree-lines
-  "The states of one tree level and the edges that belong at this level: an
-  edge is drawn inside the innermost composite that contains both its ends, so
-  a composite's block holds its own machine and renders as a container."
-  [entries here edges-at initial terminal order pad]
+  "The states of one tree level, the edges that belong at this level (an edge is
+  drawn inside the innermost composite containing both its ends), and the
+  machines of child node types inside the states that host them. Every state is
+  declared with a readable label; transitions use the ids."
+  [entries here edges-at hosted label initial terminal order pad]
   (concat
    (mapcat (fn [s]
-             (if (map? s)
-               (let [inner (conj here (:name s))]
-                 (concat [(str pad "state " (:name s) " {")
-                          (str pad "  [*] --> " (:initial s))]
-                         (tree-lines (:states s) inner edges-at nil terminal order (str pad "  "))
-                         [(str pad "}")]))
-               (cond-> []
-                 (= s initial) (conj (str pad "[*] --> " s))
-                 (contains? terminal s) (conj (str pad s " --> [*]")))))
+             (let [name* (if (map? s) (:name s) s)
+                   children (get hosted name*)
+                   open (format "%sstate \"%s\" as %s {" pad (label name*) name*)]
+               (cond
+                 (map? s)
+                 (let [inner (conj here name*)]
+                   (concat [open (str pad "  [*] --> " (:initial s))]
+                           (tree-lines (:states s) inner edges-at hosted label nil terminal order (str pad "  "))
+                           (mapcat (fn [lines] (cons (str pad "  --") (indent (str pad "  ") lines))) children)
+                           [(str pad "}")]))
+                 ;; A leaf that hosts children becomes a container for their machines.
+                 (seq children)
+                 (concat (cond-> [] (= s initial) (conj (str pad "[*] --> " s)))
+                         [open]
+                         (apply concat (interpose [(str pad "  --")] (map #(indent (str pad "  ") %) children)))
+                         [(str pad "}")]
+                         (cond-> [] (contains? terminal s) (conj (str pad s " --> [*]"))))
+                 :else
+                 (cond-> [(format "%sstate \"%s\" as %s" pad (label name*) name*)]
+                   (= s initial) (conj (str pad "[*] --> " s))
+                   (contains? terminal s) (conj (str pad s " --> [*]"))))))
            entries)
    (for [t (sort-by (juxt #(order (:from %) -1) #(order (:to %) -1) :on) (edges-at here))]
      (str pad (:from t) " --> " (:to t) " : " (transition-label t (:bubbling (meta edges-at)))))))
 
 (defn- machine-lines
-  "One node type as a composite state: its own machine with sub-states nested,
-  then one region per contained type, recursively."
-  [specs nt title depth]
+  "One node type as a composite state, at indentation zero: its machine with
+  sub-states nested, and each contained type's machine inside the state that
+  hosts it."
+  [specs nt]
   (let [{:keys [state-tree states terminal-states initial-state may-contain]} (get-in specs [:node-types nt])
-        pad (apply str (repeat (* 2 depth) " "))
-        in (str pad "  ")
         tree (or state-tree states)
         anc (ancestry tree)
         leaf-order (into {} (map-indexed (fn [i s] [s i])) states)
         composites (letfn [(walk [t] (mapcat #(when (map? %) (cons % (walk (:states %)))) t))] (walk tree))
         order (into leaf-order (map (fn [c] [(:name c) (leaf-order (:initial c) -1)])) composites)
+        label (partial label-for (common-state-prefix states))
         by-level (group-by (fn [t] (common-prefix (anc (:from t) []) (anc (:to t) [])))
                            (drawn-transitions specs nt))
-        edges-at (with-meta (fn [here] (get by-level here [])) {:bubbling (bubbling-events specs nt)})]
+        edges-at (with-meta (fn [here] (get by-level here [])) {:bubbling (bubbling-events specs nt)})
+        placements (map (fn [child] [(host-state specs nt child anc) (machine-lines specs child)]) may-contain)
+        hosted (reduce (fn [m [host lines]] (if host (update m host (fnil conj []) lines) m)) {} placements)
+        unhosted (keep (fn [[host lines]] (when-not host lines)) placements)]
     (concat
-     [(format "%sstate \"%s\" as %s {" pad title nt)]
-     (tree-lines tree [] edges-at initial-state (set terminal-states) order in)
-     (mapcat (fn [child]
-               (cons (str in "--")
-                     (machine-lines specs child (str "each " child " (0..n)") (inc depth))))
-             may-contain)
-     [(str pad "}")])))
+     [(format "state \"%s\" as %s {" nt nt)]
+     (tree-lines tree [] edges-at hosted label initial-state (set terminal-states) order "  ")
+     (mapcat (fn [lines] (cons "  --" (indent "  " lines))) unhosted)
+     ["}"])))
 
 (defn to-mermaid
   "A Mermaid `stateDiagram-v2`, which GitHub and most Markdown renderers draw
-  inline: sub-states nested, contained node types as concurrent regions."
+  inline: sub-states nested, and each contained node type's machine inside the
+  parent state that hosts it."
   [specs]
   (str/join "\n" (concat ["stateDiagram-v2" "  direction TB"]
-                         (mapcat #(machine-lines specs % % 1) (root-types specs)))))
+                         (mapcat #(indent "  " (machine-lines specs %)) (root-types specs)))))
 
 (defn to-plantuml
   "The same diagram as PlantUML."
   [specs]
   (str/join "\n" (concat ["@startuml" "hide empty description"]
-                         (mapcat #(machine-lines specs % % 0) (root-types specs))
+                         (mapcat #(machine-lines specs %) (root-types specs))
                          ["@enduml"])))

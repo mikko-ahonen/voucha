@@ -130,15 +130,40 @@ ships, or releases what was reserved and is cancelled.
 stateDiagram-v2
   direction TB
   state "Order" as Order {
+    state "Order new" as ORDER_NEW
     [*] --> ORDER_NEW
-    state ORDER_CHARGING {
+    state "Order validating" as ORDER_VALIDATING
+    state "Order reserving" as ORDER_RESERVING {
+      state "Item" as Item {
+        state "New" as ITEM_NEW
+        [*] --> ITEM_NEW
+        state "Reserving" as ITEM_RESERVING
+        state "Reserved" as ITEM_RESERVED
+        ITEM_RESERVED --> [*]
+        state "Unavailable" as ITEM_UNAVAILABLE
+        ITEM_UNAVAILABLE --> [*]
+        ITEM_NEW --> ITEM_RESERVING : ItemReserveCommanded / inventory.reserve (guarded)
+        ITEM_RESERVING --> ITEM_RESERVED : ItemReserved ^ItemSettled
+        ITEM_RESERVING --> ITEM_UNAVAILABLE : ItemOutOfStock ^ItemSettled
+      }
+    }
+    state "Order deciding" as ORDER_DECIDING
+    state "Order charging" as ORDER_CHARGING {
       [*] --> CHARGE_CALLING
+      state "Charge calling" as CHARGE_CALLING
+      state "Charge retry wait" as CHARGE_RETRY_WAIT
       CHARGE_CALLING --> CHARGE_RETRY_WAIT : PaymentFailed
       CHARGE_RETRY_WAIT --> CHARGE_CALLING : ChargeRetry / payment.charge
     }
+    state "Order shipping" as ORDER_SHIPPING
+    state "Order releasing" as ORDER_RELEASING
+    state "Order completed" as ORDER_COMPLETED
     ORDER_COMPLETED --> [*]
+    state "Order cancelled" as ORDER_CANCELLED
     ORDER_CANCELLED --> [*]
+    state "Order rejected" as ORDER_REJECTED
     ORDER_REJECTED --> [*]
+    state "Order shipping failed" as ORDER_SHIPPING_FAILED
     ORDER_SHIPPING_FAILED --> [*]
     ORDER_NEW --> ORDER_VALIDATING : OrderPlaced
     ORDER_VALIDATING --> ORDER_RESERVING : OrderValid
@@ -153,15 +178,6 @@ stateDiagram-v2
     ORDER_SHIPPING --> ORDER_SHIPPING_FAILED : ShippingFailed
     ORDER_RELEASING --> ORDER_CANCELLED : StockReleaseFailed
     ORDER_RELEASING --> ORDER_CANCELLED : StockReleased
-    --
-    state "each Item (0..n)" as Item {
-      [*] --> ITEM_NEW
-      ITEM_RESERVED --> [*]
-      ITEM_UNAVAILABLE --> [*]
-      ITEM_NEW --> ITEM_RESERVING : ItemReserveCommanded / inventory.reserve (guarded)
-      ITEM_RESERVING --> ITEM_RESERVED : ItemReserved ^ItemSettled
-      ITEM_RESERVING --> ITEM_UNAVAILABLE : ItemOutOfStock ^ItemSettled
-    }
   }
 ```
 
