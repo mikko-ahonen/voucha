@@ -45,6 +45,9 @@ for p in "${allow[@]}"; do
   cp -R "$src/$p" "$dest/$p"
 done
 find "$dest" -name "*.swp" -delete
+# GitHub writes the custom domain as a root CNAME when Pages is configured;
+# carry it so a re-export does not look like the domain was removed.
+cp "$src/site/CNAME" "$dest/CNAME"
 
 cat > "$dest/.gitignore" <<'GI'
 .cpcache/
