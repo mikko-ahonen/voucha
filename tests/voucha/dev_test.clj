@@ -146,7 +146,7 @@
   (testing "the fake instant rail stops at its dispatch, as its declared lifecycle says"
     (is (= "ATTEMPT_INST_WAITING" (await-state "sim-tree" "ST1-A0" "ATTEMPT_INST_WAITING"))
         "a fake that only dispatches parks the attempt awaiting the rail's response")
-    (is (= "TX_PAYING_ATTEMPTING" (node-state "sim-tree" "ST1"))
+    (is (= "TX_PAYING" (node-state "sim-tree" "ST1"))
         "the transaction did not race to success; it waits on the attempt"))
 
   (testing "an operator injects the completion the fake never sends"
@@ -166,7 +166,7 @@
   (testing "GET /chain projects the profile's chain view over the finished batch"
     (is (= "BATCH_COMPLETED" (await-state "sim-tree" "SB1" "BATCH_COMPLETED")))
     (let [{:keys [body]} (GET "/chain/sim-tree/BatchChain/SB1")]
-      (is (= ["Validate" "Screen" "Pay"]
+      (is (= ["Validate" "Process"]
              (mapv :name (:steps body))))
       (is (every? #(= "complete" (:status %)) (:steps body))))))
 

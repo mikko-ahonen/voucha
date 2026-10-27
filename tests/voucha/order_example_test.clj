@@ -86,8 +86,8 @@
     (is (:ok? (db/in-tx [tx *ds*] (inv/check-all tx :handlers order/handlers))))))
 
 (deftest a-failed-charge-is-retried-inside-the-charging-state-then-given-up
-  ;; ORDER_CHARGING is a composite: the failure, the wait and the retry all happen
-  ;; inside it. Each retry is a new charge intent, keyed by attempt.
+  ;; A failed charge waits in ORDER_CHARGE_RETRY_WAIT and retries into
+  ;; ORDER_CHARGING. Each retry is a new charge intent, keyed by attempt.
   (let [charge  (fake/effect-adapter [{:outcome :failed :payload {:error "provider unavailable"}}])
         release (fake/effect-adapter [(ok)])
         ship    (fake/effect-adapter [(ok)])
@@ -110,17 +110,17 @@
     (is (= "PAY-2" (:payment-ref (data-of "O1"))))
     (is (= 1 (:charge-attempts (data-of "O1"))))))
 
-(deftest an-operator-can-cancel-from-anywhere-inside-charging
-  ;; One transition declared on the composite ORDER_CHARGING covers both of its
-  ;; sub-states. Here the order is waiting to retry a charge; the cancel lands.
+(deftest an-operator-can-cancel-while-the-order-is-being-charged
+  ;; The cancel is declared from the charge call and from the retry wait. Here
+  ;; the order is between a failed charge and its retry; the cancel lands.
   (let [charge  (fake/effect-adapter [{:outcome :failed :payload {:error "provider unavailable"}}])
         release (fake/effect-adapter [(ok)])
         r (rt {"payment.charge" charge "inventory.release" release})]
     (place-order! two-lines)
     (kernel/drain! *ds* r)                       ; validated, items created and commanded
     (dispatcher/run-once! *ds* r) (kernel/drain! *ds* r)   ; reserved -> deciding -> CHARGE_CALLING
-    (is (= "ORDER_CHARGE_CALLING" (state-of "O1")) "entering the composite entered its initial sub-state")
-    (dispatcher/run-once! *ds* r) (kernel/drain! *ds* r)   ; the charge fails -> CHARGE_RETRY_WAIT -> retry -> CHARGE_CALLING
+    (is (= "ORDER_CHARGING" (state-of "O1")))
+    (dispatcher/run-once! *ds* r) (kernel/drain! *ds* r)   ; the charge fails -> CHARGE_RETRY_WAIT -> retry -> CHARGING
     (db/in-tx [tx *ds*]
       (kernel/submit-event! tx {:event-id "cancel" :tree-id tree-id :target-node-id "O1"
                                 :event-type "OrderCancelRequested" :payload {:reason "customer called"}

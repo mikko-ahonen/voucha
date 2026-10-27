@@ -133,7 +133,7 @@
   (let [screening (ext/rest-service clear-screening)
         r (rt {:screening screening})]
     (a-transaction-in-screening! r)
-    (is (= "TX_SCREENING_CHECKING" (state-of "TX1")))
+    (is (= "TX_SCREENING" (state-of "TX1")))
     (let [e (effect-of "TX1" "screening.check")]
       (is (= "CREATED" (:status e)) "the transition created an intent, not a call")
       (is (empty? (ext/rest-calls screening)) "no HTTP happened inside the transaction"))
@@ -144,7 +144,7 @@
       (is (= 1 (count (ext/rest-calls screening)))))
 
     (kernel/drain! *ds* r)
-    (is (= "TX_PAYING_ATTEMPTING" (state-of "TX1")) "the cleared transaction advanced to payment")
+    (is (= "TX_PAYING" (state-of "TX1")) "the cleared transaction advanced to payment")
     (testing "the endpoint's answer is durably recorded on the effect"
       (let [e (effect-of "TX1" "screening.check")]
         (is (= "clear" (:result (:completion-payload e))))
@@ -160,7 +160,7 @@
     (dispatcher/run-once! *ds* r)
     (is (= "FAILED" (:status (effect-of "TX1" "screening.check"))) "not DISPATCH_FAILED: the answer was definite")
     (kernel/drain! *ds* r)
-    (is (= "TX_SCREENING_CHECKING" (state-of "TX1")) "the refusal drove TransactionScreeningFailed, and a new cycle began")
+    (is (= "TX_SCREENING" (state-of "TX1")) "the refusal drove TransactionScreeningFailed, and a new cycle began")
     (is (= 1 (:screening-retries (data-of "TX1"))))
     (is (= #{"FAILED" "CREATED"} (set (map :status (effects-of "TX1" "screening.check"))))
         "the refused intent stays on the record; the retry is a distinct one")))
@@ -177,13 +177,13 @@
     (let [e (effect-of "TX1" "screening.check")]
       (is (= "DISPATCH_FAILED" (:status e)) "not FAILED: nobody knows what happened")
       (is (= 1 (:retry-count e)))
-      (is (= "TX_SCREENING_CHECKING" (state-of "TX1")) "the transaction waits, it does not fail"))
+      (is (= "TX_SCREENING" (state-of "TX1")) "the transaction waits, it does not fail"))
 
     (Thread/sleep 100)
     (dispatcher/run-once! *ds* r)
     (kernel/drain! *ds* r)
     (is (= "COMPLETED" (:status (effect-of "TX1" "screening.check"))))
-    (is (= "TX_PAYING_ATTEMPTING" (state-of "TX1")) "the cleared transaction advanced to payment")
+    (is (= "TX_PAYING" (state-of "TX1")) "the cleared transaction advanced to payment")
     (testing "both sends carried the same idempotency key"
       (let [keys* (map :idempotency-key (ext/rest-calls screening))]
         (is (= 2 (count keys*)))
@@ -197,7 +197,7 @@
     (an-inst-attempt! r)
 
     (testing "the transaction delegates to an Attempt on the instant rail"
-      (is (= "TX_PAYING_ATTEMPTING" (state-of "TX1")))
+      (is (= "TX_PAYING" (state-of "TX1")))
       (is (= "ATTEMPT_INST_SENDING" (state-of "TX1-A0"))))
 
     (testing "the send returns only the fact that the message left"
@@ -297,13 +297,13 @@
     (is (= "FAILED" (:status (effect-of "TX1-A0" "rail.inst.send"))))
     (is (= "ATTEMPT_REVERSING" (state-of "TX1-A0"))
         "design 17 -- the attempt reverses the debit it already made")
-    (is (= "TX_PAYING_ATTEMPTING" (state-of "TX1")) "and the transaction has not moved")
+    (is (= "TX_PAYING" (state-of "TX1")) "and the transaction has not moved")
 
     (testing "once reversed, the attempt fails and the transaction retries with a new one"
       (dispatcher/run-once! *ds* r)   ; account.reverse completes
       (kernel/drain! *ds* r)
       (is (= "ATTEMPT_FAILED" (state-of "TX1-A0")))
-      (is (= "TX_PAYING_ATTEMPTING" (state-of "TX1")) "the transaction does not fail on one rejected attempt")
+      (is (= "TX_PAYING" (state-of "TX1")) "the transaction does not fail on one rejected attempt")
       (is (= "ATTEMPT_DEBITING" (state-of "TX1-A1")) "a second attempt is under way"))))
 
 ;; --- a live queue processor ---------------------------------------------------------------

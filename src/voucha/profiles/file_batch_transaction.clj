@@ -54,7 +54,7 @@
     "BatchSettled" "AllBatchesProcessed" "BatchesPending" "ResultFileWritten" "ResultFileWriteFailed"
     ;; --- Batch ---------------------------------------------------------------
     "BatchStartCommanded" "BatchValidated" "BatchRejected"
-    "TransactionReady" "TransactionPaid" "TransactionFailedSettled"
+    "TransactionReady" "TransactionRejected" "TransactionPaid" "TransactionFailedSettled"
     "AllTransactionsScreened" "ScreeningPending" "AllTransactionsSettled" "PaymentsPending"
     ;; --- Transaction ---------------------------------------------------------
     "TransactionStartCommanded" "TransactionValidated" "TransactionValidationFailed"
@@ -136,11 +136,13 @@
     :completion-event "ResultFileWritten"
     :failure-event "ResultFileWriteFailed"}})
 
-;; A transaction may pay only while its batch is actively paying, and an attempt
-;; may run only while its transaction is paying -- the constraints that stop a
-;; late callback from moving a node under a finished parent (design 16).
-(def ^:private under-paying-batch {:constraint :parent-state :allowed ["BATCH_PAY_TRANSACTIONS" "BATCH_PAYING"]})
-(def ^:private under-paying-transaction {:constraint :parent-state :allowed ["TX_PAYING"]})   ; the composite: both sub-states
+;; A transaction may pay only while its batch is processing, and an attempt may
+;; run only while its transaction is paying -- the constraints that stop a late
+;; command or callback from moving a node under a parent that has not started
+;; or has finished (design 16).
+(def ^:private under-processing-batch
+  {:constraint :parent-state :allowed ["BATCH_SCREEN_TRANSACTIONS" "BATCH_PROCESSING" "BATCH_PAY_TRANSACTIONS"]})
+(def ^:private under-paying-transaction {:constraint :parent-state :allowed ["TX_PAYING"]})
 
 (def node-types
   {"File"
@@ -164,12 +166,10 @@
    {:may-contain ["Transaction"]
     :initial-state "BATCH_NEW"
     ;; Two phases, screen every transaction then pay the survivors, each a
-    ;; decision state outside the composite and a waiting state inside it. The
-    ;; composite BATCH_PROCESSING is where the transactions live; the decisions
-    ;; are auto transitions over the counters, and every transaction's settle
-    ;; event leaves the composite for the phase's decision state.
-    :states ["BATCH_NEW" "BATCH_VALIDATING" "BATCH_SCREEN_TRANSACTIONS"
-             {:name "BATCH_PROCESSING" :initial "BATCH_SCREENING" :states ["BATCH_SCREENING" "BATCH_PAYING"]}
+    ;; decision state: an auto transition over the counters. BATCH_PROCESSING is
+    ;; where the transactions live, in both phases; a transaction's settle event
+    ;; names its phase and takes the batch to that phase's decision.
+    :states ["BATCH_NEW" "BATCH_VALIDATING" "BATCH_SCREEN_TRANSACTIONS" "BATCH_PROCESSING"
              "BATCH_PAY_TRANSACTIONS" "BATCH_COMPLETED" "BATCH_REJECTED"]
     :terminal-states ["BATCH_COMPLETED" "BATCH_REJECTED"]
     :failure-state "BATCH_REJECTED"
@@ -184,19 +184,14 @@
    "Transaction"
    {:may-contain ["Attempt"]
     :initial-state "TX_NEW"
-    ;; Screening and paying are composite states, each holding a call and a
-    ;; retry wait. Entering one starts its call; an operator cancel is declared
-    ;; once on TX_SCREENING and applies in both of its sub-states.
-    :states ["TX_NEW" "TX_VALIDATING" "TX_VALIDATED"
-             {:name "TX_SCREENING" :initial "TX_SCREENING_CHECKING"
-              :states ["TX_SCREENING_CHECKING" "TX_SCREENING_RETRY_WAIT"]}
-             "TX_SCREENED"
-             {:name "TX_PAYING" :initial "TX_PAYING_ATTEMPTING"
-              :states ["TX_PAYING_ATTEMPTING" "TX_PAYING_RETRY_WAIT"]}
-             "TX_COMPLETED" "TX_FAILED"]
+    ;; Screening and paying each have a call state and a retry wait. The
+    ;; attempts live in TX_PAYING, one per cycle.
+    :states ["TX_NEW" "TX_VALIDATING" "TX_VALIDATED" "TX_SCREENING" "TX_SCREEN_RETRY_WAIT"
+             "TX_SCREENED" "TX_PAYING" "TX_PAY_RETRY_WAIT" "TX_COMPLETED" "TX_FAILED"]
     :terminal-states ["TX_COMPLETED" "TX_FAILED"]
     :failure-state "TX_FAILED"
     :may-emit-effects ["screening.check"]
+    :hosts {"Attempt" "TX_PAYING"}
     :child-states-allowed {"TX_COMPLETED" {"Attempt" ["ATTEMPT_SUCCEEDED" "ATTEMPT_FAILED"]}
                            "TX_FAILED"    {"Attempt" ["ATTEMPT_SUCCEEDED" "ATTEMPT_FAILED"]}}}
 
@@ -249,7 +244,7 @@
    {:node-type "Batch" :from "BATCH_VALIDATING" :on "BatchRejected" :to "BATCH_REJECTED"
     :handler 'batch/rejected
     :emit ["BatchSettled"]}
-   ;; Phase 1, screening. Decision: every transaction screened or failed? Then
+   ;; Phase 1, screening. Decision: every transaction screened or rejected? Then
    ;; command the survivors to pay; otherwise wait, and decide again on each one.
    {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "AllTransactionsScreened" :to "BATCH_PAY_TRANSACTIONS"
     :auto true
@@ -257,10 +252,6 @@
     :handler 'batch/start-paying}
    {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "ScreeningPending" :to "BATCH_PROCESSING"
     :auto true}
-   {:node-type "Batch" :from "BATCH_SCREENING" :on "TransactionReady" :to "BATCH_SCREEN_TRANSACTIONS"}
-   {:node-type "Batch" :from "BATCH_SCREENING" :on "TransactionFailedSettled" :to "BATCH_SCREEN_TRANSACTIONS"}
-   {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "TransactionReady" :to "BATCH_SCREEN_TRANSACTIONS"}
-   {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "TransactionFailedSettled" :to "BATCH_SCREEN_TRANSACTIONS"}
    ;; Phase 2, paying. Decision: every transaction paid or failed? Then the batch
    ;; is complete -- at once, if nothing was left to pay.
    {:node-type "Batch" :from "BATCH_PAY_TRANSACTIONS" :on "AllTransactionsSettled" :to "BATCH_COMPLETED"
@@ -268,12 +259,25 @@
     :requires [{:constraint :counters-cover-children :counters [:tx-paid :tx-failed]}]
     :handler 'batch/completed
     :emit ["BatchSettled"]}
-   {:node-type "Batch" :from "BATCH_PAY_TRANSACTIONS" :on "PaymentsPending" :to "BATCH_PAYING"
+   {:node-type "Batch" :from "BATCH_PAY_TRANSACTIONS" :on "PaymentsPending" :to "BATCH_PROCESSING"
     :auto true}
-   {:node-type "Batch" :from "BATCH_PAYING" :on "TransactionPaid" :to "BATCH_PAY_TRANSACTIONS"}
-   {:node-type "Batch" :from "BATCH_PAYING" :on "TransactionFailedSettled" :to "BATCH_PAY_TRANSACTIONS"}
+   ;; A transaction's settle event names its phase and takes the batch to that
+   ;; phase's decision, from waiting or from deciding again. The decisions are
+   ;; taken from the counters, so a screening event may arrive after the batch
+   ;; has already decided to pay: it then decides to pay once more, which sends
+   ;; nothing twice, and a paying batch merely decides again.
+   {:node-type "Batch" :from "BATCH_PROCESSING" :on "TransactionReady" :to "BATCH_SCREEN_TRANSACTIONS"}
+   {:node-type "Batch" :from "BATCH_PROCESSING" :on "TransactionRejected" :to "BATCH_SCREEN_TRANSACTIONS"}
+   {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "TransactionReady" :to "BATCH_SCREEN_TRANSACTIONS"}
+   {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "TransactionRejected" :to "BATCH_SCREEN_TRANSACTIONS"}
+   {:node-type "Batch" :from "BATCH_PAY_TRANSACTIONS" :on "TransactionReady" :to "BATCH_PAY_TRANSACTIONS"}
+   {:node-type "Batch" :from "BATCH_PAY_TRANSACTIONS" :on "TransactionRejected" :to "BATCH_PAY_TRANSACTIONS"}
+   {:node-type "Batch" :from "BATCH_PROCESSING" :on "TransactionPaid" :to "BATCH_PAY_TRANSACTIONS"}
+   {:node-type "Batch" :from "BATCH_PROCESSING" :on "TransactionFailedSettled" :to "BATCH_PAY_TRANSACTIONS"}
    {:node-type "Batch" :from "BATCH_PAY_TRANSACTIONS" :on "TransactionPaid" :to "BATCH_PAY_TRANSACTIONS"}
    {:node-type "Batch" :from "BATCH_PAY_TRANSACTIONS" :on "TransactionFailedSettled" :to "BATCH_PAY_TRANSACTIONS"}
+   {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "TransactionPaid" :to "BATCH_PAY_TRANSACTIONS"}
+   {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "TransactionFailedSettled" :to "BATCH_PAY_TRANSACTIONS"}
 
    ;; ========================= Transaction =============================
    {:node-type "Transaction" :from "TX_NEW" :on "TransactionStartCommanded" :to "TX_VALIDATING"
@@ -282,45 +286,49 @@
    {:node-type "Transaction" :from "TX_VALIDATING" :on "TransactionValidated" :to "TX_VALIDATED"
     :handler 'tx/validated
     :emit ["TransactionScreeningStart"]}
+   ;; A transaction that fails before it is paid is rejected: the batch's
+   ;; screening phase counts it, not the paying phase.
    {:node-type "Transaction" :from "TX_VALIDATING" :on "TransactionValidationFailed" :to "TX_FAILED"
-    :handler 'tx/fail
-    :emit ["TransactionFailedSettled"]}
-   ;; Entering the TX_SCREENING composite enters TX_SCREENING_CHECKING.
+    :handler 'tx/reject
+    :emit ["TransactionRejected"]}
    {:node-type "Transaction" :from "TX_VALIDATED" :on "TransactionScreeningStart" :to "TX_SCREENING"
     :handler 'tx/start-screening
     :effects ["screening.check"] :await ["TransactionScreeningCleared"]}
-   {:node-type "Transaction" :from "TX_SCREENING_CHECKING" :on "TransactionScreeningCleared" :to "TX_SCREENED"
+   {:node-type "Transaction" :from "TX_SCREENING" :on "TransactionScreeningCleared" :to "TX_SCREENED"
     :handler 'tx/screening-cleared
     :emit ["TransactionReady"]}
-   {:node-type "Transaction" :from "TX_SCREENING_CHECKING" :on "TransactionScreeningFailed" :to "TX_SCREENING_RETRY_WAIT"
+   {:node-type "Transaction" :from "TX_SCREENING" :on "TransactionScreeningFailed" :to "TX_SCREEN_RETRY_WAIT"
     :handler 'tx/screening-decide
     :emit ["TransactionScreeningRetry" "TransactionScreeningGaveUp"]}
-   {:node-type "Transaction" :from "TX_SCREENING_RETRY_WAIT" :on "TransactionScreeningRetry" :to "TX_SCREENING_CHECKING"
+   {:node-type "Transaction" :from "TX_SCREEN_RETRY_WAIT" :on "TransactionScreeningRetry" :to "TX_SCREENING"
     :handler 'tx/start-screening
     :effects ["screening.check"] :await ["TransactionScreeningCleared"]}
-   {:node-type "Transaction" :from "TX_SCREENING_RETRY_WAIT" :on "TransactionScreeningGaveUp" :to "TX_FAILED"
-    :handler 'tx/fail
-    :emit ["TransactionFailedSettled"]}
+   {:node-type "Transaction" :from "TX_SCREEN_RETRY_WAIT" :on "TransactionScreeningGaveUp" :to "TX_FAILED"
+    :handler 'tx/reject
+    :emit ["TransactionRejected"]}
    ;; An operator may cancel a transaction while it is being screened, whether a
-   ;; check is in flight or it is waiting to retry: one transition, on the composite.
+   ;; check is in flight or it is waiting to retry.
    {:node-type "Transaction" :from "TX_SCREENING" :on "TransactionCancelled" :to "TX_FAILED"
-    :handler 'tx/fail
-    :emit ["TransactionFailedSettled"]}
-   ;; Pay: one Attempt per cycle inside the TX_PAYING composite; a rejected
-   ;; attempt is retried up to a bound.
+    :handler 'tx/reject
+    :emit ["TransactionRejected"]}
+   {:node-type "Transaction" :from "TX_SCREEN_RETRY_WAIT" :on "TransactionCancelled" :to "TX_FAILED"
+    :handler 'tx/reject
+    :emit ["TransactionRejected"]}
+   ;; Pay: one Attempt per cycle, living in TX_PAYING; a rejected attempt is
+   ;; retried up to a bound.
    {:node-type "Transaction" :from "TX_SCREENED" :on "TransactionPayCommanded" :to "TX_PAYING"
     :handler 'tx/start-paying
-    :requires [under-paying-batch]}
-   {:node-type "Transaction" :from "TX_PAYING_ATTEMPTING" :on "AttemptSucceeded" :to "TX_COMPLETED"
+    :requires [under-processing-batch]}
+   {:node-type "Transaction" :from "TX_PAYING" :on "AttemptSucceeded" :to "TX_COMPLETED"
     :handler 'tx/paid
     :emit ["TransactionPaid"]}
-   {:node-type "Transaction" :from "TX_PAYING_ATTEMPTING" :on "AttemptFailed" :to "TX_PAYING_RETRY_WAIT"
+   {:node-type "Transaction" :from "TX_PAYING" :on "AttemptFailed" :to "TX_PAY_RETRY_WAIT"
     :handler 'tx/decide-retry
     :emit ["TransactionRetry" "TransactionGaveUp"]}
-   {:node-type "Transaction" :from "TX_PAYING_RETRY_WAIT" :on "TransactionRetry" :to "TX_PAYING_ATTEMPTING"
+   {:node-type "Transaction" :from "TX_PAY_RETRY_WAIT" :on "TransactionRetry" :to "TX_PAYING"
     :handler 'tx/start-paying
-    :requires [under-paying-batch]}
-   {:node-type "Transaction" :from "TX_PAYING_RETRY_WAIT" :on "TransactionGaveUp" :to "TX_FAILED"
+    :requires [under-processing-batch]}
+   {:node-type "Transaction" :from "TX_PAY_RETRY_WAIT" :on "TransactionGaveUp" :to "TX_FAILED"
     :handler 'tx/fail
     :emit ["TransactionFailedSettled"]}
 
@@ -376,6 +384,8 @@
     :scope :upward :on-unsatisfied :ignore}
    {:event "TransactionFailedSettled" :from-node-type "Transaction" :to-node-type "Batch"
     :scope :upward :on-unsatisfied :ignore}
+   {:event "TransactionRejected" :from-node-type "Transaction" :to-node-type "Batch"
+    :scope :upward :on-unsatisfied :ignore}
    ;; Attempt -> Transaction
    {:event "AttemptSucceeded" :from-node-type "Attempt" :to-node-type "Transaction"
     :scope :upward :on-unsatisfied :ignore}
@@ -388,34 +398,33 @@
 (def chain-views
   {"PaymentChain"
    {:node-type "Transaction"
-    ;; A composite state names all of its sub-states here, as everywhere.
     :steps [{:name "Validate"
              :active-states ["TX_NEW" "TX_VALIDATING"]
-             :complete-states ["TX_VALIDATED" "TX_SCREENING" "TX_SCREENED" "TX_PAYING" "TX_COMPLETED"]
+             :complete-states ["TX_VALIDATED" "TX_SCREENING" "TX_SCREEN_RETRY_WAIT" "TX_SCREENED"
+                               "TX_PAYING" "TX_PAY_RETRY_WAIT" "TX_COMPLETED"]
              :failed-states ["TX_FAILED"]}
             {:name "Screen"
-             :active-states ["TX_SCREENING"]
-             :complete-states ["TX_SCREENED" "TX_PAYING" "TX_COMPLETED"]
+             :active-states ["TX_SCREENING" "TX_SCREEN_RETRY_WAIT"]
+             :complete-states ["TX_SCREENED" "TX_PAYING" "TX_PAY_RETRY_WAIT" "TX_COMPLETED"]
              :failed-states ["TX_FAILED"]}
             {:name "Pay"
-             :active-states ["TX_PAYING"]
+             :active-states ["TX_PAYING" "TX_PAY_RETRY_WAIT"]
              :complete-states ["TX_COMPLETED"]
              :failed-states ["TX_FAILED"]}]}
 
+   ;; The batch's state does not tell its phase apart -- the transactions live in
+   ;; BATCH_PROCESSING throughout -- so its view has one processing step whose
+   ;; progress is the counters.
    "BatchChain"
    {:node-type "Batch"
     :steps [{:name "Validate"
              :active-states ["BATCH_NEW" "BATCH_VALIDATING"]
              :complete-states ["BATCH_SCREEN_TRANSACTIONS" "BATCH_PROCESSING" "BATCH_PAY_TRANSACTIONS" "BATCH_COMPLETED"]
              :failed-states ["BATCH_REJECTED"]}
-            {:name "Screen"
-             :active-states ["BATCH_SCREEN_TRANSACTIONS" "BATCH_SCREENING"]
-             :complete-states ["BATCH_PAY_TRANSACTIONS" "BATCH_PAYING" "BATCH_COMPLETED"]
-             :progress-counters [:tx-ready :tx-failed]}
-            {:name "Pay"
-             :active-states ["BATCH_PAY_TRANSACTIONS" "BATCH_PAYING"]
+            {:name "Process"
+             :active-states ["BATCH_SCREEN_TRANSACTIONS" "BATCH_PROCESSING" "BATCH_PAY_TRANSACTIONS"]
              :complete-states ["BATCH_COMPLETED"]
-             :progress-counters [:tx-paid :tx-failed]}]}})
+             :progress-counters [:tx-ready :tx-paid :tx-failed]}]}})
 
 (def definition
   {:profile {:name profile-name :version profile-version}

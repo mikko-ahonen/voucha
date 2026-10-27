@@ -255,17 +255,17 @@
 
 (deftest standard-profile-encodes-the-design-constraints
   (let [{:keys [specs]} (compiler/compile-definition fbt/definition)]
-    (testing "a transaction cannot pay unless its batch is actively paying (design 14)"
+    (testing "a transaction cannot pay unless its batch is processing (design 14)"
       (let [t (compiler/transition-for specs "Transaction" "TX_SCREENED" "TransactionPayCommanded")]
         (is (= [{:constraint :parent-state
-                 :allowed ["BATCH_PAY_TRANSACTIONS" "BATCH_PAYING"]}]
+                 :allowed ["BATCH_SCREEN_TRANSACTIONS" "BATCH_PROCESSING" "BATCH_PAY_TRANSACTIONS"]}]
                (:requires t)))))
 
     (testing "a batch cannot complete while a transaction is still paying (design 14, 16)"
       (is (= ["TX_COMPLETED" "TX_FAILED"]
              (compiler/child-states-allowed specs "Batch" "BATCH_COMPLETED" "Transaction")))
       (is (not (contains? (set (compiler/child-states-allowed specs "Batch" "BATCH_COMPLETED" "Transaction"))
-                          "TX_PAYING_ATTEMPTING"))))
+                          "TX_PAYING"))))
 
     (testing "a file cannot complete unless all batches are terminal (design 17)"
       (let [t (compiler/transition-for specs "File" "FILE_PROCESS_BATCHES" "AllBatchesProcessed")]
@@ -275,8 +275,7 @@
 
     (testing "an attempt may run only while its transaction is paying (design 14)"
       (let [t (compiler/transition-for specs "Attempt" "ATTEMPT_NEW" "AttemptCommanded")]
-        (is (= ["TX_PAYING_ATTEMPTING" "TX_PAYING_RETRY_WAIT"] (:allowed (first (:requires t))))
-            "the rule names the composite TX_PAYING; both sub-states are admitted")))
+        (is (= ["TX_PAYING"] (:allowed (first (:requires t)))))))
 
     (testing "the instant rail effect resolves uncertainty by querying, never resubmitting (design 29)"
       (let [e (compiler/effect-spec specs "rail.inst.send")]
@@ -289,7 +288,7 @@
 
     (testing "terminality is a per-node-type artifact fact, not a kernel constant"
       (is (compiler/terminal? specs "Batch" "BATCH_COMPLETED"))
-      (is (not (compiler/terminal? specs "Batch" "BATCH_PAYING"))))))
+      (is (not (compiler/terminal? specs "Batch" "BATCH_PROCESSING"))))))
 
 (deftest kernel-has-no-knowledge-of-profile-concepts
   ;; Invariant (design 65): "No kernel logic that special-cases Batch or Transaction."

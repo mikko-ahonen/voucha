@@ -122,11 +122,13 @@
 (defn batch-start-paying
   "Every transaction is screened or has failed: command the survivors to pay,
   entering the paying phase's decision state. Whether any survived is that
-  state's decision."
+  state's decision. A screening event arriving late can bring the batch here
+  a second time; the commands go out once."
   [ctx _ev]
-  (-> (plan/plan)
-      (plan/state "BATCH_PAY_TRANSACTIONS")
-      (command-each (:children (data ctx)) "TransactionPayCommanded")))
+  (let [{:keys [children pay-commanded]} (data ctx)]
+    (cond-> (-> (plan/plan) (plan/state "BATCH_PAY_TRANSACTIONS"))
+      (not pay-commanded) (-> (plan/patch (list 'assoc-in [:pay-commanded] true))
+                              (command-each children "TransactionPayCommanded")))))
 
 (defn batch-completed
   [ctx _ev]
@@ -159,11 +161,10 @@
       (plan/emit-to (node-id ctx) "TransactionScreeningStart")))
 
 (defn tx-start-screening
-  "Screen the transaction against the sanctions list. The plan names the
-  composite's initial sub-state. Re-entered on retry, where `:screening-retries`
-  has already advanced the cycle."
+  "Screen the transaction against the sanctions list. Re-entered on retry,
+  where `:screening-retries` has already advanced the cycle."
   [ctx _ev]
-  (-> (plan/plan) (plan/state "TX_SCREENING_CHECKING")
+  (-> (plan/plan) (plan/state "TX_SCREENING")
       (plan/call "screening.check" {:tx-id (node-id ctx) :amount (:amount (data ctx))
                                     :attempt (retries ctx :screening-retries)})
       (plan/await* "TransactionScreeningCleared")))
@@ -177,10 +178,10 @@
   [ctx _ev]
   (let [n (retries ctx :screening-retries)]
     (if (< n max-retries)
-      (-> (plan/plan) (plan/state "TX_SCREENING_RETRY_WAIT")
+      (-> (plan/plan) (plan/state "TX_SCREEN_RETRY_WAIT")
           (plan/patch (list 'inc-in [:screening-retries] 1))
           (plan/emit-to (node-id ctx) "TransactionScreeningRetry"))
-      (-> (plan/plan) (plan/state "TX_SCREENING_RETRY_WAIT")
+      (-> (plan/plan) (plan/state "TX_SCREEN_RETRY_WAIT")
           (plan/emit-to (node-id ctx) "TransactionScreeningGaveUp")))))
 
 (defn tx-start-paying
@@ -188,7 +189,7 @@
   down; `:attempts` names the cycle, so a retry gets a fresh child."
   [ctx _ev]
   (let [aid (str (node-id ctx) "-A" (retries ctx :attempts))]
-    (-> (plan/plan) (plan/state "TX_PAYING_ATTEMPTING")
+    (-> (plan/plan) (plan/state "TX_PAYING")
         (plan/child aid "Attempt")
         (plan/emit-to aid "AttemptCommanded"
                       {:payment-type (:payment-type (data ctx)) :amount (:amount (data ctx))}))))
@@ -202,16 +203,23 @@
   [ctx _ev]
   (let [n (retries ctx :attempts)]
     (if (< n max-retries)
-      (-> (plan/plan) (plan/state "TX_PAYING_RETRY_WAIT")
+      (-> (plan/plan) (plan/state "TX_PAY_RETRY_WAIT")
           (plan/patch (list 'inc-in [:attempts] 1))
           (plan/emit-to (node-id ctx) "TransactionRetry"))
-      (-> (plan/plan) (plan/state "TX_PAYING_RETRY_WAIT")
+      (-> (plan/plan) (plan/state "TX_PAY_RETRY_WAIT")
           (plan/emit-to (node-id ctx) "TransactionGaveUp")))))
+
+(defn tx-reject
+  "Failed before any payment was tried: the batch's screening phase counts it."
+  [_ctx ev]
+  (-> (plan/plan) (plan/state "TX_FAILED")
+      (plan/patch (list 'assoc-in [:error] (or (payload ev :reason) "validation or screening failed")))
+      (plan/emit "TransactionRejected")))
 
 (defn tx-fail
   [_ctx ev]
   (-> (plan/plan) (plan/state "TX_FAILED")
-      (plan/patch (list 'assoc-in [:error] (or (payload ev :reason) "validation, screening or payment failed")))
+      (plan/patch (list 'assoc-in [:error] (or (payload ev :reason) "payment failed")))
       (plan/emit "TransactionFailedSettled")))
 
 ;; ============================ Attempt ================================
@@ -294,6 +302,7 @@
    'tx/screening-decide tx-screening-decide
    'tx/start-paying tx-start-paying
    'tx/paid tx-paid
+   'tx/reject tx-reject
    'tx/decide-retry tx-decide-retry
    'tx/fail tx-fail
 

@@ -54,7 +54,7 @@
       (kernel/add-child! tx {:tree-id "T" :parent-node-id "TX1" :node-id "TX1-A0" :node-type "Attempt"})
       ;; The attempt may only run under a paying transaction; this test is about
       ;; event order, not how the transaction got there.
-      (db/execute! tx ["UPDATE state_node SET local_state = 'TX_PAYING_ATTEMPTING' WHERE tree_id = 'T' AND node_id = 'TX1'"]))))
+      (db/execute! tx ["UPDATE state_node SET local_state = 'TX_PAYING' WHERE tree_id = 'T' AND node_id = 'TX1'"]))))
 
 (defn- state-of [nid] (:local-state (db/in-tx [tx *ds*] (node/fetch tx "T" nid))))
 (defn- events [status]

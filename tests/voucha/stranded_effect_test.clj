@@ -63,7 +63,7 @@
        (kernel/create-tree! tx {:tree-id "T" :artifact-id aid :root-node-id "F1" :root-node-type "File"})
        (kernel/add-child! tx {:tree-id "T" :parent-node-id "F1" :node-id "B1" :node-type "Batch"})
        (kernel/add-child! tx {:tree-id "T" :parent-node-id "B1" :node-id "TX1" :node-type "Transaction"})
-       (node/update-state! tx (assoc (node/fetch tx "T" "B1") :local-state "BATCH_PAYING")))
+       (node/update-state! tx (assoc (node/fetch tx "T" "B1") :local-state "BATCH_PROCESSING")))
      aid)))
 
 (defn- send! [rt node-id event-type payload]

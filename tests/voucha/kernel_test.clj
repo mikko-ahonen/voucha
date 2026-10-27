@@ -181,30 +181,30 @@
 (deftest a-transaction-cannot-pay-while-its-batch-is-not-yet-paying
   ;; Design 14's headline example, in the payment vocabulary: the transaction is
   ;; locally ready (screened, TX_SCREENED), but a transaction may pay only
-  ;; while its batch is actively paying (BATCH_PAYING). Its sibling not yet being
-  ;; screened, the batch is still preparing, so the hierarchy forbids the pay.
+  ;; while its batch is processing. A pay command that reaches it while the
+  ;; batch has not started is forbidden by the hierarchy.
   (new-tree! 2)
-  (set-state! "B1" "BATCH_SCREENING")
+  (set-state! "B1" "BATCH_PROCESSING")
   (ready! "TX0")
   (is (= "TX_SCREENED" (state-of "TX0")))
-  (is (= "BATCH_SCREENING" (state-of "B1")) "one of two transactions screened: the batch waits")
-
+  (is (= "BATCH_PROCESSING" (state-of "B1")) "one of two transactions screened: the batch waits")
+  (set-state! "B1" "BATCH_NEW")
   (let [[outcome] (send! "TX0" "TransactionPayCommanded")]
     (is (= :rejected (:outcome outcome)))
-    (is (re-find #"parent is BATCH_SCREENING, must be one of BATCH_PAYING, BATCH_PAY_TRANSACTIONS" (:reason outcome)))
+    (is (re-find #"parent is BATCH_NEW, must be one of BATCH_PAY_TRANSACTIONS, BATCH_PROCESSING, BATCH_SCREEN_TRANSACTIONS" (:reason outcome)))
     (is (= "TX_SCREENED" (state-of "TX0")) "the transaction did not move"))
 
-  (testing "once the batch is paying, the same event succeeds"
-    (set-state! "B1" "BATCH_PAYING")
+  (testing "once the batch is processing, the same event succeeds"
+    (set-state! "B1" "BATCH_PROCESSING")
     (let [[outcome] (send! "TX0" "TransactionPayCommanded")]
       (is (= :transitioned (:outcome outcome)))
-      (is (= "TX_PAYING_ATTEMPTING" (state-of "TX0"))))))
+      (is (= "TX_PAYING" (state-of "TX0"))))))
 
 (deftest a-rejected-transition-reports-every-blocking-rule
   ;; The profile as shipped declares at most one constraint per transition. To
   ;; exercise the kernel property that an operator sees *every* failing rule --
   ;; not just the first -- we pin a variant artifact whose pay transition also
-  ;; requires the File to have completed. With the batch not yet paying AND the
+  ;; requires the File to have completed. With the batch not yet processing AND the
   ;; file still processing, both rules fail at once.
   (let [def+ (update fbt/definition :transitions
                      (fn [ts]
@@ -223,12 +223,12 @@
       (kernel/add-child! tx {:tree-id "T" :parent-node-id "B1" :node-id "TX0" :node-type "Transaction"}))
     (ready! "TX0")
     (is (= "TX_SCREENED" (state-of "TX0")))
-    ;; TX0 is ready, but its batch is not paying and the file is not complete.
+    ;; TX0 is ready, but its batch has not started and the file is not complete.
     (let [[outcome] (send! "TX0" "TransactionPayCommanded")]
       (is (= :rejected (:outcome outcome)))
       (is (= 2 (count (:blocked-by outcome)))
           "an operator asking why a node is stuck sees all blocking rules, not just the first")
-      (is (re-find #"parent is BATCH_NEW, must be one of BATCH_PAYING, BATCH_PAY_TRANSACTIONS" (:reason outcome)))
+      (is (re-find #"parent is BATCH_NEW, must be one of BATCH_PAY_TRANSACTIONS, BATCH_PROCESSING, BATCH_SCREEN_TRANSACTIONS" (:reason outcome)))
       (is (re-find #"File ancestor is FILE_NEW, must be one of FILE_COMPLETED" (:reason outcome))))))
 
 (deftest an-attempt-cannot-run-under-a-failed-transaction
@@ -254,28 +254,31 @@
 
 (deftest child-completion-bubbles-and-updates-parent-counters
   (new-tree! 3)
-  (set-state! "B1" "BATCH_SCREENING")
+  (set-state! "B1" "BATCH_PROCESSING")
 
   (ready! "TX0")
   (is (= 1 (get-in (data-of "B1") [:counters :tx-ready])))
-  (is (= "BATCH_SCREENING" (state-of "B1"))
+  (is (= "BATCH_PROCESSING" (state-of "B1"))
       "the batch waits: one of three transactions is screened")
 
   (ready! "TX1")
   (is (= 2 (get-in (data-of "B1") [:counters :tx-ready])))
-  (is (= "BATCH_SCREENING" (state-of "B1")))
+  (is (= "BATCH_PROCESSING" (state-of "B1")))
 
   (ready! "TX2")
   (is (= 3 (get-in (data-of "B1") [:counters :tx-ready])))
-  (is (= "BATCH_PAYING" (state-of "B1"))
-      "the third screening satisfies the aggregate and the batch advances to paying"))
+  (is (= "BATCH_PROCESSING" (state-of "B1"))
+      "the third screening satisfies the aggregate: the batch decides to pay and waits for the payments")
+  (is (some #(= "AllTransactionsScreened" (:event_type %))
+            (db/in-tx [tx *ds*] (db/execute! tx ["SELECT event_type FROM event_log WHERE target_node_id = 'B1'"])))
+      "the decision was raised by the kernel from the rules"))
 
 (deftest counters-track-current-membership-not-cumulative-visits
   ;; Regression guard: a child that enters a counted state and later leaves it
   ;; must decrement. An increment-only counter would let a batch "reconcile"
   ;; with more accounted children than it has.
   (new-tree! 1)
-  (set-state! "B1" "BATCH_PAYING")
+  (set-state! "B1" "BATCH_PROCESSING")
   (ready! "TX0")
   (is (= 1 (get-in (data-of "B1") [:counters :tx-ready])))
 
@@ -295,10 +298,10 @@
   ;; screened brings it back to decide, and the declared rule, not handler code,
   ;; sends it back to wait. Nothing is rejected and nothing is ignored.
   (new-tree! 2)
-  (set-state! "B1" "BATCH_SCREENING")
+  (set-state! "B1" "BATCH_PROCESSING")
   (let [outcomes (ready! "TX0")]
     (is (every? #(= :transitioned (:outcome %)) outcomes) (pr-str (map :outcome outcomes)))
-    (is (= "BATCH_SCREENING" (state-of "B1")) "decided: still pending, so it waits again")
+    (is (= "BATCH_PROCESSING" (state-of "B1")) "decided: still pending, so it waits again")
     (is (= 1 (get-in (data-of "B1") [:counters :tx-ready])))
     (is (some #(= "ScreeningPending" (:event_type %))
               (db/in-tx [tx *ds*] (db/execute! tx ["SELECT event_type FROM event_log WHERE target_node_id = 'B1'"])))
@@ -352,7 +355,7 @@
     (add! "F1" "PB" "Batch")
     (add! "PB" "PT" "Transaction")
     (add! "PT" "PA" "Attempt")
-    (set-state! "PT" "TX_PAYING_ATTEMPTING")
+    (set-state! "PT" "TX_PAYING")
     (set-state! "PA" "ATTEMPT_DEBITED")
     (send! "PA" "AttemptSendInst")
     (let [e (first (filter #(= "rail.inst.send" (:effect-name %))
@@ -467,7 +470,7 @@
   (testing "no node transition without hierarchical context validation"
     (ready! "TX0")
     (is (= :rejected (:outcome (first (send! "TX0" "TransactionPayCommanded"))))
-        "TX0 is screened, but its batch is not paying"))
+        "TX0 is screened, but its batch has not started"))
 
   (testing "no effect without an owner node and an idempotency key"
     (let [e (first (db/in-tx [tx *ds*] (effect/by-owner tx "T" "F1")))]

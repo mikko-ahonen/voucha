@@ -79,8 +79,8 @@
     (db/in-tx [tx *ds*]
       (kernel/create-tree! tx {:tree-id "T" :artifact-id aid :root-node-id "F1"
                                :root-node-type "File"})
-      (doseq [[id typ parent state] [["B1" "Batch" "F1" "BATCH_PAYING"]
-                                     ["TX1" "Transaction" "B1" "TX_PAYING_ATTEMPTING"]
+      (doseq [[id typ parent state] [["B1" "Batch" "F1" "BATCH_PROCESSING"]
+                                     ["TX1" "Transaction" "B1" "TX_PAYING"]
                                      ["A1" "Attempt" "TX1" "ATTEMPT_NEW"]]]
         (node/insert! tx {:tree-id "T" :node-id id :parent-node-id parent
                           :node-type typ :local-state state
@@ -130,7 +130,7 @@
 
     (is (= :transitioned (:outcome @attempt)))
     (is (= "ATTEMPT_DEBITING" (state-of "A1")))
-    (is (= "TX_PAYING_ATTEMPTING" (state-of "TX1")) "the blocked settle rolled back"))
+    (is (= "TX_PAYING" (state-of "TX1")) "the blocked settle rolled back"))
 
   (testing "once the child has committed, the transaction settles"
     (kernel/drain! *ds* runtime)

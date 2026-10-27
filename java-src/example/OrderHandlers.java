@@ -69,8 +69,6 @@ public final class OrderHandlers {
     /**
      * The decision, taken by the kernel on entering ORDER_RESERVE_ITEMS from the
      * counters it keeps: every line settled and none unavailable means charge.
-     * Entering the ORDER_CHARGING composite enters its initial sub-state,
-     * ORDER_CHARGE_CALLING, which is what the plan names.
      */
     @Transition(nodeType = "Order", from = "ORDER_RESERVE_ITEMS", on = "AllItemsReserved", to = "ORDER_CHARGING",
                 effects = {"payment.charge"}, await = {"PaymentCharged"},
@@ -107,7 +105,7 @@ public final class OrderHandlers {
     }
 
     /** The same charge again, as a new intent: the attempt number is in its key. */
-    @Transition(nodeType = "Order", from = "ORDER_CHARGE_RETRY_WAIT", on = "ChargeRetry", to = "ORDER_CHARGE_CALLING",
+    @Transition(nodeType = "Order", from = "ORDER_CHARGE_RETRY_WAIT", on = "ChargeRetry", to = "ORDER_CHARGING",
                 effects = {"payment.charge"}, await = {"PaymentCharged"})
     public IPersistentMap chargeAgain(NodeContext ctx, Event event) {
         return chargeAttempt(ctx);
@@ -124,7 +122,7 @@ public final class OrderHandlers {
         request.put("amount", total);
         request.put("attempt", number(ctx.data("charge-attempts")));
         return ctx.plan()
-            .state("ORDER_CHARGE_CALLING")
+            .state("ORDER_CHARGING")
             .set("total", total)
             .call(EffectIntent.of("payment.charge", request))
             .await("PaymentCharged")
@@ -132,7 +130,7 @@ public final class OrderHandlers {
     }
 
     /** The provider could not charge: wait and retry, up to a bound, then give up. */
-    @Transition(nodeType = "Order", from = "ORDER_CHARGE_CALLING", on = "PaymentFailed", to = "ORDER_CHARGE_RETRY_WAIT",
+    @Transition(nodeType = "Order", from = "ORDER_CHARGING", on = "PaymentFailed", to = "ORDER_CHARGE_RETRY_WAIT",
                 emit = {"ChargeRetry", "ChargeGaveUp"})
     public IPersistentMap chargeFailed(NodeContext ctx, Event event) {
         long attempts = number(ctx.data("charge-attempts"));
@@ -158,9 +156,9 @@ public final class OrderHandlers {
     }
 
     /**
-     * An operator cancels the order while it is being charged. Declared once on
-     * the composite, so it applies whether a charge is in flight or the order is
-     * waiting to retry; a charge in flight is cancelled and flagged for review.
+     * An operator cancels the order while it is being charged, whether a charge
+     * is in flight or the order is waiting to retry; a charge in flight is
+     * cancelled and flagged for review.
      */
     @Transition(nodeType = "Order", from = "ORDER_CHARGING", on = "OrderCancelRequested", to = "ORDER_RELEASING",
                 effects = {"inventory.release"}, await = {"StockReleased"})
@@ -169,7 +167,13 @@ public final class OrderHandlers {
         return release(ctx, reason == null ? "cancelled by operator" : reason);
     }
 
-    @Transition(nodeType = "Order", from = "ORDER_CHARGE_CALLING", on = "PaymentCharged", to = "ORDER_SHIPPING",
+    @Transition(nodeType = "Order", from = "ORDER_CHARGE_RETRY_WAIT", on = "OrderCancelRequested", to = "ORDER_RELEASING",
+                effects = {"inventory.release"}, await = {"StockReleased"})
+    public IPersistentMap cancelRequestedWhileWaiting(NodeContext ctx, Event event) {
+        return cancelRequested(ctx, event);
+    }
+
+    @Transition(nodeType = "Order", from = "ORDER_CHARGING", on = "PaymentCharged", to = "ORDER_SHIPPING",
                 effects = {"shipping.dispatch"}, await = {"OrderShipped"})
     public IPersistentMap ship(NodeContext ctx, Event event) {
         Map<String, Object> request = new HashMap<>();

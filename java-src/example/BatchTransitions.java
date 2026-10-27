@@ -80,7 +80,7 @@ public final class BatchTransitions {
         request.put("amount", ctx.data("amount"));
         request.put("attempt", attempt);
         return ctx.plan()
-            .state("TX_SCREENING_CHECKING")   // the composite's initial sub-state
+            .state("TX_SCREENING")
             .call(EffectIntent.of("screening.check", request))
             .await("TransactionScreeningCleared")
             .timeoutAfter(Duration.ofMinutes(15), "TransactionScreeningTimedOut")
@@ -91,7 +91,7 @@ public final class BatchTransitions {
      * Design 39: the screening answer carries a durable external reference, which
      * enters node state before the transaction bubbles its readiness upward.
      */
-    @Transition(nodeType = "Transaction", from = "TX_SCREENING_CHECKING", on = "TransactionScreeningCleared",
+    @Transition(nodeType = "Transaction", from = "TX_SCREENING", on = "TransactionScreeningCleared",
                 to = "TX_SCREENED", emit = {"TransactionReady"})
     public IPersistentMap screened(NodeContext ctx, Event event) {
         return ctx.plan()

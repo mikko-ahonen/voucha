@@ -142,11 +142,11 @@ the parent back to the decision:
   :auto true
   :requires [{:constraint :counters-cover-children :counters [:tx-ready :tx-failed]}]
   :handler 'batch/start-paying}
- {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "ScreeningPending" :to "BATCH_SCREENING"
+ {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "ScreeningPending" :to "BATCH_PROCESSING"
   :auto true}
  ;; a child settling brings the batch back to decide; one settling while it is
  ;; already deciding makes it decide again
- {:node-type "Batch" :from "BATCH_SCREENING" :on "TransactionReady" :to "BATCH_SCREEN_TRANSACTIONS"}
+ {:node-type "Batch" :from "BATCH_PROCESSING" :on "TransactionReady" :to "BATCH_SCREEN_TRANSACTIONS"}
  {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "TransactionReady" :to "BATCH_SCREEN_TRANSACTIONS"}]
 ```
 
@@ -165,7 +165,7 @@ type, so diagrams draw the child machine inside that state.
 A transition may require things of its ancestors:
 
 ```clojure
-{:constraint :parent-state   :allowed ["BATCH_PAY_TRANSACTIONS" "BATCH_PAYING"]}   ; or :forbidden [...]
+{:constraint :parent-state   :allowed ["BATCH_PROCESSING" "BATCH_PAY_TRANSACTIONS"]}   ; or :forbidden [...]
 {:constraint :ancestor-state :node-type "File" :forbidden ["FILE_PERMANENT_FAILURE"]}
 {:constraint :counter        :counter :tx-failed :op :<= :value 5}
 {:constraint :counters-cover-children :counters [:tx-paid :tx-failed]}
@@ -248,35 +248,29 @@ retry cycle, so each cycle is a distinct intent:
 
 ## Retrying, and composite states
 
-A retry is a loop in the state machine, not a loop in code, and it is the natural place for a
-composite state. The example's screening:
-
-```clojure
-:states ["TX_NEW" "TX_VALIDATING" "TX_VALIDATED"
-         {:name "TX_SCREENING" :initial "TX_SCREENING_CHECKING"
-          :states ["TX_SCREENING_CHECKING" "TX_SCREENING_RETRY_WAIT"]}
-         "TX_SCREENED" ...]
-```
+A retry is a loop in the state machine, not a loop in code. The example's screening:
 
 ```
-TX_VALIDATED --TransactionScreeningStart--> TX_SCREENING          (enters TX_SCREENING_CHECKING)
-TX_SCREENING_CHECKING --TransactionScreeningFailed--> TX_SCREENING_RETRY_WAIT
-TX_SCREENING_RETRY_WAIT --TransactionScreeningRetry--> TX_SCREENING_CHECKING   (new screening.check)
-TX_SCREENING_RETRY_WAIT --TransactionScreeningGaveUp--> TX_FAILED
-TX_SCREENING --TransactionCancelled--> TX_FAILED                  (from either sub-state)
+TX_VALIDATED --TransactionScreeningStart--> TX_SCREENING          (screening.check)
+TX_SCREENING --TransactionScreeningFailed--> TX_SCREEN_RETRY_WAIT
+TX_SCREEN_RETRY_WAIT --TransactionScreeningRetry--> TX_SCREENING   (new screening.check)
+TX_SCREEN_RETRY_WAIT --TransactionScreeningGaveUp--> TX_FAILED
+TX_SCREENING --TransactionCancelled--> TX_FAILED
+TX_SCREEN_RETRY_WAIT --TransactionCancelled--> TX_FAILED
 ```
 
-A transition into the composite enters its initial sub-state, which is what the handler's plan
-names. The cancel is declared once, on the composite, and applies whether a check is in flight
-or the transaction is waiting to retry. A rule elsewhere that names `TX_SCREENING` admits both
-sub-states.
+When several states share transitions, a composite state declares them once. The `:states` of a
+node type may nest: `{:name "ORDER_CHARGING" :initial "ORDER_CHARGE_CALLING" :states
+["ORDER_CHARGE_CALLING" "ORDER_CHARGE_RETRY_WAIT"]}` is one entry among the plain state names. A
+transition into the composite enters its initial sub-state, which is what the handler's plan
+names; a transition declared from the composite applies in every sub-state unless a more specific
+one is declared; a rule elsewhere that names the composite admits every state under it. The
+runtime only ever sees the leaves.
 
 Start flat and add a composite when a pattern repeats: several states that share a transition,
-a sub-process with a clear beginning and end such as a retry cycle, or a group of states a rule
-elsewhere should name as one. Keep the nesting shallow and give each composite one purpose. If
-the composite needs to announce that it is finished, its last sub-state emits an event to the
-node, as the retry cycles do with their give-up event; there is no implicit completion of a
-composite.
+or a group of states a rule elsewhere should name as one. Keep the nesting shallow and give each
+composite one purpose. If the composite needs to announce that it is finished, its last sub-state
+emits an event to the node; there is no implicit completion of a composite.
 
 The deciding handler counts in the node data and emits one of the two events to its own node:
 
@@ -284,10 +278,10 @@ The deciding handler counts in the node data and emits one of the two events to 
 (defn screening-decide [ctx _ev]
   (let [n (get (data ctx) :screening-retries 0)]
     (if (< n max-retries)
-      (-> (plan/plan) (plan/state "TX_SCREENING_RETRY_WAIT")
+      (-> (plan/plan) (plan/state "TX_SCREEN_RETRY_WAIT")
           (plan/patch (list 'inc-in [:screening-retries] 1))
           (plan/emit-to (node-id ctx) "TransactionScreeningRetry"))
-      (-> (plan/plan) (plan/state "TX_SCREENING_RETRY_WAIT")
+      (-> (plan/plan) (plan/state "TX_SCREEN_RETRY_WAIT")
           (plan/emit-to (node-id ctx) "TransactionScreeningGaveUp")))))
 ```
 
@@ -433,9 +427,8 @@ public final class OrderProfile implements ProcessProfile {
 }
 ```
 
-`composite(name, initial, subStates...)` declares a composite state in the builder's state list;
-the order example's `ORDER_CHARGING` is one, holding the charge call and its retry wait, with the
-operator's cancel declared on it.
+`composite(name, initial, subStates...)` declares a composite state in the builder's state list,
+among the plain names given to `states(...)`.
 
 `EffectSpec.external(name)` and `EffectSpec.store(name, adapter)` default to version `v1`, an
 idempotency key of tree and node, and the retry-safe policy; `query(statusQuery)` and

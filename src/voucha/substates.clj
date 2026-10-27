@@ -2,7 +2,7 @@
   "Nested states, flattened by the compiler.
 
   A node type's :states may nest: an entry is either a state name or a composite
-  `{:name \"TX_SCREENING\" :initial \"TX_SCREENING_CHECKING\" :states [...]}` whose
+  `{:name \"ORDER_CHARGING\" :initial \"ORDER_CHARGE_CALLING\" :states [...]}` whose
   :states nest the same way. The runtime knows only leaves -- a node's state is
   always a leaf -- so the compiler flattens the definition first:
 

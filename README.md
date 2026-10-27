@@ -1,7 +1,5 @@
 <p align="center"><img src="docs/voucha-logo.png" alt="voucha" width="320"></p>
 
-# voucha - Transactional State Runtime 
-
 Hierarchical Transactional State Machines For Java and Clojure, on PostgreSQL
 
 ## What is it?
@@ -9,27 +7,27 @@ Hierarchical Transactional State Machines For Java and Clojure, on PostgreSQL
 Building reliable business processes that span several systems or services is difficult.
 Retry mechanisms and error handling are often hand-written, in each service, and they are hard
 to get right and thus error-prone. Operations and testing are often an afterthought, and
-often limited.
+thus have limited supports.
 
 Using transactional queues can solve some issues, but introduces new, complex distributed
-failure modes that are hard to diagnose.
+failure modes that are hard to diagnose and fix.
 
-voucha is an experiment in taking that burden out of application code. It keeps the
-process state, the record of every outbound call and the policy for resolving an unknown
-outcome in one transactional log, so that the application is reduced to small pure functions
-that decide what should happen next.
+**voucha** takes that burden out of application code. It keeps the process state, the record of 
+every outbound call and the policy for resolving an unknown outcome in one transactional log, so 
+that the application is reduced to small pure functions that decide what should happen next.
 
-voucha provides durable, verifiable execution of hierarchical state machines on PostgreSQL.
-It borrows the approach and algorithms from databases and the transaction processing monitors
-of the mainframe era, modernized. More details in the [introduction](docs/intro.md).
+**voucha** provides durable, verifiable execution of hierarchical state machines, implemented
+on top of PostgreSQL. It borrows the approach and algorithms from databases and the transaction 
+processing monitors of the mainframe era, modernized. More details in 
+the [introduction](docs/intro.md).
 
 You declare a process as nested state machines, whatever the nesting is in your domain: an
 order and its line items, a claim and its assessments, a payment file and its batches and
 transactions. You write a small pure function per transition, in Java or Clojure. voucha runs
-it: one event, one database transaction, one checkpoint. Calls to the outside world are recorded as intents inside
-that transaction and executed after it commits, and when a call's outcome is unknown, the policy
-you declared on the effect decides what happens next. Nothing in your code locks, retries,
-recovers, or audits.
+it: one event, one database transaction, one checkpoint. Calls to the outside world are recorded 
+as intents inside that transaction and executed after the transaction commits. When a call's outcome 
+is unknown, effect's declared policy is used to decide how it is handled. No hand-written locking, 
+retrying, recovery, or audits.
 
 The runtime core is under 3K lines of Clojure, with another 3K for supporting code and tooling.
 PostgreSQL provides the log, the queue and the locking.
@@ -37,7 +35,7 @@ PostgreSQL provides the log, the queue and the locking.
 ## Benefits
 
 - **You declare only the states and what happens on events.** A transition handler is a few lines
-  that return what should happen next. Locking, transactions, retries, idempotency keys, crash recovery and
+  that returns what should happen next. Locking, transactions, retries, idempotency keys, crash recovery and
   audit are provided by the runtime.
 - **The "what if the call fails halfway" code is gone.** For every call to another system you
   declare once whether a resend is safe, whether the other side can be asked, or whether an
@@ -121,23 +119,23 @@ Further reading: [lessons for hand-rolling a smaller state machine](docs/hand-ro
 
 ## The examples
 
-`voucha.example.order` is the one to read first: an order and its line items, two levels, four
-effects, written in Java (`java-src/example/OrderProfile.java` and `OrderHandlers.java`). Each
-line reserves its stock; when every line has settled, the order either charges the customer and
-ships, or releases what was reserved and is cancelled.
+`voucha.example.order`: an order processing example. It has two levels of state: order and its line items, four
+effects, in Java (`java-src/example/OrderProfile.java` and `OrderHandlers.java`). Each order line
+reserves the stock; when line has settled, the order either charges the customer and ships, or releases what 
+was reserved and is cancelled.
 
 <p align="center"><img src="docs/diagrams/order.svg" alt="The order example as a hierarchical state machine" width="700"></p>
 
 `voucha.profiles.file-batch-transaction` and `voucha.example.batch` are the full-size one, in
 Clojure: a SEPA credit-transfer file as a debtor bank processes it, four levels deep, with
 control-sum validation per batch, sanctions screening per transaction, and per payment attempt a
-debtor-account debit, a send over SCT Inst or SCT, and a reversal if the rail rejects. Every term
-in it is public ISO 20022 and EPC vocabulary. It is the fixture for most of the test suite.
+debtor-account debit, a send over SCT Inst or SCT, and a reversal if the rail rejects. Based on 
+ISO 20022 and EPC vocabulary. The example is used as the fixture for most of the test suite.
 
 Its state diagram, four levels of nested machines, is [docs/diagrams/sepa.svg](docs/diagrams/sepa.svg).
 
-Both diagrams are generated from the compiled definitions by `voucha graph --plantuml` and rendered
-with PlantUML; `--mermaid` produces the same diagram for renderers that prefer it.
+Diagrams have been generated from the compiled definitions using `voucha graph --plantuml` and rendered
+with PlantUML.
 
 ## Status
 
@@ -145,14 +143,15 @@ Experimental. The kernel, compiler, dispatchers, SDKs and tooling
 are implemented and have been comprehensively tested under crash, contention and fault injection,
 and the design is believed to be sound.
 
-It is an experiment, with a test suite and a simulator,
-and there is no operating history. Expect interfaces to change. The persistence model is PostgreSQL only.
-No release has been published to a Maven repository; depend on it as a git or local dependency.
+It is an experiment, with a test suite and a simulator. Expect interfaces to change. Only
+PostgreSQL is supported.  No release has been published to a Maven repository; depend on it as a git 
+or local dependency.
 
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
 
-## Contact
+## Contact and Consulting
 
-Available at mikko@voucha.net
+Email mikko@voucha.net if you are interested in running voucha in production, consulting related to it or in
+how to build reliable systems in general.

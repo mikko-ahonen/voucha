@@ -61,12 +61,10 @@ public final class OrderProfile implements ProcessProfile {
              // every line settled with some unavailable, or lines still pending. Its
              // auto transitions choose from the counters; ORDER_RESERVING is where the
              // items run, and each settling line brings the order back to decide.
-             .states("ORDER_NEW", "ORDER_VALIDATING", "ORDER_RESERVE_ITEMS", "ORDER_RESERVING")
-             // Charging is a composite state: entering it starts a charge, a failed
-             // charge waits and retries inside it, and an operator may cancel the
-             // order from anywhere inside it with one transition.
-             .composite("ORDER_CHARGING", "ORDER_CHARGE_CALLING", "ORDER_CHARGE_CALLING", "ORDER_CHARGE_RETRY_WAIT")
-             .states("ORDER_SHIPPING", "ORDER_RELEASING",
+             .states("ORDER_NEW", "ORDER_VALIDATING", "ORDER_RESERVE_ITEMS", "ORDER_RESERVING",
+                     // Charging: the call, and the wait before a failed charge is retried.
+                     "ORDER_CHARGING", "ORDER_CHARGE_RETRY_WAIT",
+                     "ORDER_SHIPPING", "ORDER_RELEASING",
                      "ORDER_COMPLETED", "ORDER_CANCELLED", "ORDER_REJECTED", "ORDER_SHIPPING_FAILED")
              .initialState("ORDER_NEW")
              .terminalStates("ORDER_COMPLETED", "ORDER_CANCELLED", "ORDER_REJECTED", "ORDER_SHIPPING_FAILED")

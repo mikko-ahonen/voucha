@@ -126,7 +126,7 @@
           read-set {:parent-state "FILE_PROCESS_BATCH" :outstanding-effects 0}]
       (tlog/append! tx {:transition-id "tr-1" :tree-id "T" :node-id "B1"
                         :artifact-id "artifact-1" :triggering-event-id "ev-1"
-                        :from-state "BATCH_PAYING" :to-state "BATCH_COMPLETED"
+                        :from-state "BATCH_PAY_TRANSACTIONS" :to-state "BATCH_COMPLETED"
                         :handler-name "release-and-credit" :context-read-set read-set
                         :state-patch p
                         :emitted-events [{:type "BatchSettled"}]
@@ -143,7 +143,7 @@
 (deftest transition-log-is-append-only-per-node
   (db/in-tx [tx *ds*]
     (seed-tree! tx)
-    (doseq [[i from to] [[1 "BATCH_NEW" "BATCH_VALIDATING"] [2 "BATCH_VALIDATING" "BATCH_SCREENING"]]]
+    (doseq [[i from to] [[1 "BATCH_NEW" "BATCH_VALIDATING"] [2 "BATCH_VALIDATING" "BATCH_SCREEN_TRANSACTIONS"]]]
       (tlog/append! tx {:transition-id (str "tr-" i) :tree-id "T" :node-id "B1"
                         :artifact-id "artifact-1" :triggering-event-id (str "ev-" i)
                         :from-state from :to-state to :handler-name "h"

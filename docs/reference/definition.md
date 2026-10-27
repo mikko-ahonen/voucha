@@ -73,8 +73,8 @@ A map from node type name to its specification.
 | `:child-states-allowed` | no | see below |
 | `:hosts` | no | `{"Batch" "FILE_PROCESS_BATCH"}`: the state in which this type's children of that type live; diagrams draw the child machine there |
 
-**Composite states.** An entry in `:states` may be a map `{:name "TX_SCREENING" :initial
-"TX_SCREENING_CHECKING" :states [...]}` whose `:states` nest the same way. A node is always in
+**Composite states.** An entry in `:states` may be a map `{:name "ORDER_CHARGING" :initial
+"ORDER_CHARGE_CALLING" :states [...]}` whose `:states` nest the same way. A node is always in
 a leaf state; the composite is a name for all the leaves under it:
 
 - A transition into a composite enters its `:initial`, recursively. The handler's plan names
@@ -171,8 +171,8 @@ A named progress view over one node type, shown by `voucha chain` and the admin 
   :steps [{:name "Validate" :active-states ["BATCH_NEW" "BATCH_VALIDATING"]
            :complete-states ["BATCH_PROCESSING" "BATCH_COMPLETED"]
            :failed-states ["BATCH_REJECTED"]}
-          {:name "Pay" :active-states ["BATCH_PAY_TRANSACTIONS" "BATCH_PAYING"] :complete-states ["BATCH_COMPLETED"]
-           :progress-counters [:tx-paid :tx-failed]}]}}
+          {:name "Process" :active-states ["BATCH_SCREEN_TRANSACTIONS" "BATCH_PROCESSING" "BATCH_PAY_TRANSACTIONS"]
+           :complete-states ["BATCH_COMPLETED"] :progress-counters [:tx-ready :tx-paid :tx-failed]}]}}
 ```
 
 A step is complete, active, failed or pending according to the node's state; `:progress-counters`

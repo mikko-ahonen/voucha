@@ -33,11 +33,11 @@ an embedded PostgreSQL per run, and `voucha init` generates a test that does the
 (deftest a-transaction-cannot-pay-before-its-batch-is-paying
   (-> (h/for-artifact *ds* definition {:handlers handlers})
       (h/given-tree [{:id "F1"  :type "File"        :state "FILE_PROCESS_BATCH"}
-                     {:id "B1"  :type "Batch"       :state "BATCH_SCREENING" :parent "F1"}
+                     {:id "B1"  :type "Batch"       :state "BATCH_NEW" :parent "F1"}
                      {:id "TX1" :type "Transaction" :state "TX_SCREENED"     :parent "B1"}
                      {:id "TX2" :type "Transaction" :state "TX_VALIDATING"   :parent "B1"}])
       (h/when-event "TX1" "TransactionPayCommanded")
-      (h/expect-rejected-transition #"parent is BATCH_SCREENING, must be one of")
+      (h/expect-rejected-transition #"parent is BATCH_NEW, must be one of")
       (h/expect-state "TX1" "TX_SCREENED")))
 ```
 

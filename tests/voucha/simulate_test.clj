@@ -50,11 +50,11 @@
         (is (:quiescent? r) (str "seed " seed " did not reach quiescence in " (:steps r) " steps"))))))
 
 (deftest a-handler-that-never-emits-its-retry-decision-is-caught-as-a-dead-tree
-  ;; The transition TX_SCREENING_RETRY_WAIT -> TX_SCREENING exists, so the compiler is
+  ;; The transition TX_SCREEN_RETRY_WAIT -> TX_SCREENING exists, so the compiler is
   ;; satisfied; but this handler lands in the wait state and emits nothing, so a
   ;; transiently failing screening strands the transaction. The simulator sees
   ;; the quiescent, unfinished tree.
-  (let [broken (assoc app/handlers 'tx/screening-decide (fn [_ctx _ev] (-> (plan/plan) (plan/state "TX_SCREENING_RETRY_WAIT"))))
+  (let [broken (assoc app/handlers 'tx/screening-decide (fn [_ctx _ev] (-> (plan/plan) (plan/state "TX_SCREEN_RETRY_WAIT"))))
         wl (small-workload 4 {:p-screening-transient 1.0})
         r (sim/explore (sim/world-for specs wl) app/handlers (sim/workload-script wl) (root wl) {})
         r* (sim/explore (sim/world-for specs wl) broken (sim/workload-script wl) (root wl) {})]

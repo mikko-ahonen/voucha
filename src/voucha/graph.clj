@@ -60,11 +60,12 @@
 ;;     it belong to the same node. Drawn as nested states, and a transition the
 ;;     author declared on the composite is drawn once, from the composite.
 ;;   * Containment: a parent node's children live while the parent is in some
-;;     state -- a file processes its batches in PROCESSING_BATCHES, a batch runs
-;;     its transactions throughout BATCH_PROCESSING. The child type's machine
-;;     is drawn inside that state, which is found from the definition: it is the
+;;     state -- a file processes its batches in FILE_PROCESS_BATCH, a batch runs
+;;     its transactions in BATCH_PROCESSING. The child type's machine is drawn
+;;     inside that state: the one the node type's :hosts declares, or else the
 ;;     innermost state containing every parent transition driven by an event
-;;     the child bubbles up.
+;;     the child bubbles up. A hosting state is a plain state of its own
+;;     machine, so the hosted machine's start and end are the only ones in it.
 ;;
 ;; A child's event that bubbles up is shown on the child's transition as ^Event
 ;; and appears again as the event of the parent transition it drives.
@@ -200,8 +201,8 @@
   "One node type's machine at indentation zero: its states with sub-states
   nested, and each contained type's machine inside the state that hosts it. The
   root type is wrapped in a container of its own; a hosted type is not, since
-  the hosting state already is one, and it gets start and end pseudo-states of
-  its own so they are not confused with the host's."
+  the hosting state already is one, and its start and end markers are the
+  hosted machine's."
   [specs nt depth wrap?]
   (let [{:keys [state-tree states terminal-states initial-state may-contain]} (get-in specs [:node-types nt])
         tree (or state-tree states)
@@ -218,19 +219,9 @@
                         may-contain)
         hosted (reduce (fn [m [host lines]] (if host (update m host (fnil conj []) lines) m)) {} placements)
         unhosted (keep (fn [[host lines]] (when-not host lines)) placements)
-        markers (if wrap?
-                  {:start "[*]" :end "[*]"}
-                  {:start (str nt "_start") :end (str nt "_end")})
-        pseudo (when-not wrap?
-                 (if (= *notation* :plantuml)
-                   [(str "state \" \" as " (:start markers) " <<start>>")
-                    (str "state \" \" as " (:end markers) " <<end>>")]
-                   ;; Mermaid has no named pseudo-states; its [*] is per container.
-                   []))
-        markers (if (and (not wrap?) (= *notation* :mermaid)) {:start "[*]" :end "[*]"} markers)
+        markers {:start "[*]" :end "[*]"}
         pad (if wrap? "  " "")
-        body (concat pseudo
-                     (tree-lines tree [] edges-at hosted label depth markers initial-state (set terminal-states) order pad)
+        body (concat (tree-lines tree [] edges-at hosted label depth markers initial-state (set terminal-states) order pad)
                      (mapcat #(indent pad %) unhosted))]
     (if wrap?
       (concat [(declare-state "" nt nt depth true)] body ["}"])
