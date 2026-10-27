@@ -83,6 +83,11 @@ a leaf state; the composite is a name for all the leaves under it:
 - Anywhere else a state is named, including terminal states, counters, child-state allowances,
   hierarchy rules and chain views, a composite stands for all of its leaves.
 
+This is the hierarchical state machine of statecharts: a sub-state inherits its parent's
+transitions and may override one, and the node is always in a leaf. What voucha does not have is
+entry and exit actions on states, or a handler that runs and then forwards the event to the
+parent; a transition has one handler, and the most specific declaration is the one that runs.
+
 The compiler flattens the definition before checking it, and keeps the tree on the node type as
 `:state-tree` for diagrams. A composite without an `:initial` among its states, or a name used
 twice, is a compile error.
