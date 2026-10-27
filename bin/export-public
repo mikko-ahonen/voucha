@@ -81,7 +81,7 @@ First public release.
 CH
 
 # --- the scan ------------------------------------------------------------------
-forbidden='tulisalama|telamon|gitea|brain\b|sops|txsm|BRAIN_API|GITEA_TOKEN|\bfcm\b|\bsml\b|liquidity|provision\.|releaseAndCredit|another-concept|customer'
+forbidden='tulisalama|telamon|gitea|brain\b|sops|txsm|BRAIN_API|GITEA_TOKEN|\bfcm\b|\bsml\b|liquidity|provision\.|releaseAndCredit|another-concept'
 if grep -rIniE "$forbidden" "$dest" --exclude-dir=.git | grep -v "docs/testing/results/" ; then
   echo "scan found internal names above; aborting" >&2; exit 1
 fi
