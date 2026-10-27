@@ -114,13 +114,18 @@ first process.
 
 Further reading: [lessons for hand-rolling a smaller state machine](docs/hand-rolled-state-machine.md).
 
-## The example
+## The examples
 
-`voucha.profiles.file-batch-transaction` and `voucha.example.batch` implement a SEPA
-credit-transfer file as a debtor bank processes it: a pain.001 file of batches of transactions,
-control-sum validation per batch, sanctions screening per transaction, and per payment attempt a
-debtor-account debit, a send over SCT Inst or SCT, and a reversal if the rail rejects. Every term
-in it is public ISO 20022 and EPC vocabulary. It is the fixture for most of the test suite.
+`voucha.example.order` is the one to read first: an order and its line items, two levels, four
+effects. Each line reserves its stock; when every line has settled, the order either charges the
+customer and ships, or releases what was reserved and is cancelled. The definition and the
+handlers fit in one file.
+
+`voucha.profiles.file-batch-transaction` and `voucha.example.batch` are the full-size one: a SEPA
+credit-transfer file as a debtor bank processes it, four levels deep, with control-sum validation
+per batch, sanctions screening per transaction, and per payment attempt a debtor-account debit, a
+send over SCT Inst or SCT, and a reversal if the rail rejects. Every term in it is public ISO
+20022 and EPC vocabulary. It is the fixture for most of the test suite.
 
 ## Status
 

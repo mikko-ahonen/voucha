@@ -199,6 +199,9 @@ bin/voucha send-event t1 F1 FileApproved --operator alice --reason "four-eyes ch
 
 ## Where to go next
 
+- `src/voucha/example/order.clj` is a complete small process, an order and its line items, with
+  the definition and the handlers in one file. Run it with `bin/voucha dev voucha.example.order/app`.
+
 - [Concepts](concepts.md) explains the model you have just used: trees, events, plans, effects,
   counters and artifacts.
 - [SDK guide](sdk-guide.md) covers each thing you will want to do in a handler, including calling
