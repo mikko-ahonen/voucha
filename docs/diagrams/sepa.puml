@@ -11,23 +11,11 @@ state "File" as File #F2F4F8 {
     state "BATCH_NEW" as BATCH_NEW #DDE9FF
     Batch_start --> BATCH_NEW
     state "BATCH_VALIDATING" as BATCH_VALIDATING #DDE9FF
+    state "BATCH_SCREEN_TRANSACTIONS" as BATCH_SCREEN_TRANSACTIONS #DDE9FF
     state "BATCH_PROCESSING" as BATCH_PROCESSING #DDE9FF {
-      [*] --> BATCH_SCREEN_TRANSACTIONS
-      state "BATCH_SCREEN_TRANSACTIONS" as BATCH_SCREEN_TRANSACTIONS #DDE9FF
+      [*] --> BATCH_SCREENING
       state "BATCH_SCREENING" as BATCH_SCREENING #DDE9FF
-      state "BATCH_PAY_TRANSACTIONS" as BATCH_PAY_TRANSACTIONS #DDE9FF
       state "BATCH_PAYING" as BATCH_PAYING #DDE9FF
-      BATCH_SCREEN_TRANSACTIONS --> BATCH_SCREEN_TRANSACTIONS : TransactionFailedSettled
-      BATCH_SCREEN_TRANSACTIONS --> BATCH_SCREEN_TRANSACTIONS : TransactionReady
-      BATCH_SCREEN_TRANSACTIONS --> BATCH_SCREENING : ScreeningPending (auto)
-      BATCH_SCREEN_TRANSACTIONS --> BATCH_PAY_TRANSACTIONS : AllTransactionsScreened (auto, guarded)
-      BATCH_SCREENING --> BATCH_SCREEN_TRANSACTIONS : TransactionFailedSettled
-      BATCH_SCREENING --> BATCH_SCREEN_TRANSACTIONS : TransactionReady
-      BATCH_PAY_TRANSACTIONS --> BATCH_PAY_TRANSACTIONS : TransactionFailedSettled
-      BATCH_PAY_TRANSACTIONS --> BATCH_PAY_TRANSACTIONS : TransactionPaid
-      BATCH_PAY_TRANSACTIONS --> BATCH_PAYING : PaymentsPending (auto)
-      BATCH_PAYING --> BATCH_PAY_TRANSACTIONS : TransactionFailedSettled
-      BATCH_PAYING --> BATCH_PAY_TRANSACTIONS : TransactionPaid
       state " " as Transaction_start <<start>>
       state " " as Transaction_end <<end>>
       state "TX_NEW" as TX_NEW #DDF3E1
@@ -91,13 +79,25 @@ state "File" as File #F2F4F8 {
       TX_PAYING_ATTEMPTING --> TX_COMPLETED : AttemptSucceeded ^TransactionPaid
       TX_PAYING_RETRY_WAIT --> TX_FAILED : TransactionGaveUp ^TransactionFailedSettled
     }
+    state "BATCH_PAY_TRANSACTIONS" as BATCH_PAY_TRANSACTIONS #DDE9FF
     state "BATCH_COMPLETED" as BATCH_COMPLETED #DDE9FF
     BATCH_COMPLETED --> Batch_end
     state "BATCH_REJECTED" as BATCH_REJECTED #DDE9FF
     BATCH_REJECTED --> Batch_end
     BATCH_NEW --> BATCH_VALIDATING : BatchStartCommanded (guarded)
-    BATCH_VALIDATING --> BATCH_PROCESSING : BatchValidated
+    BATCH_VALIDATING --> BATCH_SCREEN_TRANSACTIONS : BatchValidated
     BATCH_VALIDATING --> BATCH_REJECTED : BatchRejected ^BatchSettled
+    BATCH_SCREEN_TRANSACTIONS --> BATCH_SCREEN_TRANSACTIONS : TransactionFailedSettled
+    BATCH_SCREEN_TRANSACTIONS --> BATCH_SCREEN_TRANSACTIONS : TransactionReady
+    BATCH_SCREEN_TRANSACTIONS --> BATCH_PROCESSING : ScreeningPending (auto)
+    BATCH_SCREEN_TRANSACTIONS --> BATCH_PAY_TRANSACTIONS : AllTransactionsScreened (auto, guarded)
+    BATCH_SCREENING --> BATCH_SCREEN_TRANSACTIONS : TransactionFailedSettled
+    BATCH_SCREENING --> BATCH_SCREEN_TRANSACTIONS : TransactionReady
+    BATCH_PAYING --> BATCH_PAY_TRANSACTIONS : TransactionFailedSettled
+    BATCH_PAYING --> BATCH_PAY_TRANSACTIONS : TransactionPaid
+    BATCH_PAY_TRANSACTIONS --> BATCH_PAYING : PaymentsPending (auto)
+    BATCH_PAY_TRANSACTIONS --> BATCH_PAY_TRANSACTIONS : TransactionFailedSettled
+    BATCH_PAY_TRANSACTIONS --> BATCH_PAY_TRANSACTIONS : TransactionPaid
     BATCH_PAY_TRANSACTIONS --> BATCH_COMPLETED : AllTransactionsSettled ^BatchSettled (auto, guarded)
   }
   state "FILE_BATCHES_PROCESSED" as FILE_BATCHES_PROCESSED #F2F4F8

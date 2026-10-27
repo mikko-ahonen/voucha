@@ -52,10 +52,10 @@ public final class BatchTransitions {
      * no downward-command primitive).
      */
     @Transition(nodeType = "Batch", from = "BATCH_VALIDATING", on = "BatchValidated",
-                to = "BATCH_PROCESSING")
+                to = "BATCH_SCREEN_TRANSACTIONS")
     public IPersistentMap prepare(NodeContext ctx, Event event) {
         Object txns = ctx.data("transactions");
-        var plan = ctx.plan().state("BATCH_SCREEN_TRANSACTIONS");   // the composite's initial sub-state
+        var plan = ctx.plan().state("BATCH_SCREEN_TRANSACTIONS");
         List<Object> childIds = new ArrayList<>();
         for (Object t : (Iterable<?>) txns) {
             String id = (String) ((ILookup) t).valAt(kw("tx-id"));

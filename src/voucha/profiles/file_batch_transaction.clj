@@ -163,14 +163,14 @@
    "Batch"
    {:may-contain ["Transaction"]
     :initial-state "BATCH_NEW"
-    ;; BATCH_PROCESSING is a composite of two phases, each a decision state and
-    ;; a waiting state: screen every transaction, then pay the survivors. The
-    ;; decisions are auto transitions over the counters; every transaction's
-    ;; settle event returns the batch to the phase's decision state.
-    :states ["BATCH_NEW" "BATCH_VALIDATING"
-             {:name "BATCH_PROCESSING" :initial "BATCH_SCREEN_TRANSACTIONS"
-              :states ["BATCH_SCREEN_TRANSACTIONS" "BATCH_SCREENING" "BATCH_PAY_TRANSACTIONS" "BATCH_PAYING"]}
-             "BATCH_COMPLETED" "BATCH_REJECTED"]
+    ;; Two phases, screen every transaction then pay the survivors, each a
+    ;; decision state outside the composite and a waiting state inside it. The
+    ;; composite BATCH_PROCESSING is where the transactions live; the decisions
+    ;; are auto transitions over the counters, and every transaction's settle
+    ;; event leaves the composite for the phase's decision state.
+    :states ["BATCH_NEW" "BATCH_VALIDATING" "BATCH_SCREEN_TRANSACTIONS"
+             {:name "BATCH_PROCESSING" :initial "BATCH_SCREENING" :states ["BATCH_SCREENING" "BATCH_PAYING"]}
+             "BATCH_PAY_TRANSACTIONS" "BATCH_COMPLETED" "BATCH_REJECTED"]
     :terminal-states ["BATCH_COMPLETED" "BATCH_REJECTED"]
     :failure-state "BATCH_REJECTED"
     :may-emit-effects []
@@ -244,7 +244,7 @@
     :handler 'batch/start-validation
     :emit ["BatchValidated" "BatchRejected"]
     :requires [{:constraint :ancestor-state :node-type "File" :forbidden ["FILE_PERMANENT_FAILURE"]}]}
-   {:node-type "Batch" :from "BATCH_VALIDATING" :on "BatchValidated" :to "BATCH_PROCESSING"
+   {:node-type "Batch" :from "BATCH_VALIDATING" :on "BatchValidated" :to "BATCH_SCREEN_TRANSACTIONS"
     :handler 'batch/prepare}
    {:node-type "Batch" :from "BATCH_VALIDATING" :on "BatchRejected" :to "BATCH_REJECTED"
     :handler 'batch/rejected
@@ -255,7 +255,7 @@
     :auto true
     :requires [{:constraint :counters-cover-children :counters [:tx-ready :tx-failed]}]
     :handler 'batch/start-paying}
-   {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "ScreeningPending" :to "BATCH_SCREENING"
+   {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "ScreeningPending" :to "BATCH_PROCESSING"
     :auto true}
    {:node-type "Batch" :from "BATCH_SCREENING" :on "TransactionReady" :to "BATCH_SCREEN_TRANSACTIONS"}
    {:node-type "Batch" :from "BATCH_SCREENING" :on "TransactionFailedSettled" :to "BATCH_SCREEN_TRANSACTIONS"}
@@ -406,7 +406,7 @@
    {:node-type "Batch"
     :steps [{:name "Validate"
              :active-states ["BATCH_NEW" "BATCH_VALIDATING"]
-             :complete-states ["BATCH_PROCESSING" "BATCH_COMPLETED"]
+             :complete-states ["BATCH_SCREEN_TRANSACTIONS" "BATCH_PROCESSING" "BATCH_PAY_TRANSACTIONS" "BATCH_COMPLETED"]
              :failed-states ["BATCH_REJECTED"]}
             {:name "Screen"
              :active-states ["BATCH_SCREEN_TRANSACTIONS" "BATCH_SCREENING"]
