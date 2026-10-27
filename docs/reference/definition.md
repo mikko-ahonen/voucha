@@ -112,7 +112,8 @@ event) triple.
 | Key | Required | Meaning |
 |---|---|---|
 | `:node-type`, `:from`, `:on`, `:to` | yes | which node type, in which state, on which event, moves to which state |
-| `:handler` | if the transition creates effects or awaits an event | a symbol naming the handler in the handlers map; omitted, the kernel supplies one that only moves the node |
+| `:plan` | no | the handler as data, below; when present it runs, and `:effects`, `:await`, `:emit`, `:creates`, `:commands` and `:timeout` are derived from it |
+| `:handler` | if the transition creates effects or awaits an event and has no `:plan` | a symbol naming the handler in the handlers map, or, beside a `:plan`, the name its checkpoints record; omitted, the kernel supplies one that only moves the node |
 | `:auto` | no | `true` for a transition that fires on entering its from-state when its rules hold; see below |
 | `:effects` | no | effects the handler may create; each must be in the node type's `:may-emit-effects` |
 | `:await` | no | events the node expects next; each must be an outcome event of one of the transition's effects, or any declared event |
@@ -123,6 +124,39 @@ event) triple.
 | `:policies` | no | names from the top-level `:policies` map |
 
 A from-state may not be terminal. The to-state must be one of the node type's states.
+
+**Plans.** A transition's `:plan` is its handler as data: a vector of ops interpreted by the
+kernel, with expressions over the node's data and the event's payload. The target state is the
+transition's `:to`. The compiler validates a plan without running it and derives from it what
+a code handler would have had to declare.
+
+| Op | Meaning |
+|---|---|
+| `[:set path expr]`, `[:inc path expr]` | `assoc-in` and `inc-in` on node data |
+| `[:call effect {k expr}]`, `[:store effect {k expr}]` | create an effect with a request |
+| `[:await "Event"]` | await an effect outcome event |
+| `[:emit "Event" {k expr}]` | emit, routed upward by the routing rules |
+| `[:emit-to :self "Event" {k expr}]`, `[:emit-to expr "Event" {k expr}]` | emit to the node itself, or to a child by id |
+| `[:child expr "Type"]` | create a child by id |
+| `[:timeout ms "Event"]` | arm a timeout |
+| `[:each :x expr op...]` | ops for each element of a collection, bound as `[:var :x]` |
+| `[:let {:x expr} op...]` | bind values once |
+| `[:when expr op...]`, `[:if expr [op...] [op...]]` | plan-level branching |
+
+| Expression | Meaning |
+|---|---|
+| a string, number, boolean or nil | itself; a map is a map of expressions |
+| `[:data k & ks]`, `[:payload k & ks]` | a field of node data or of the event payload, nil when absent |
+| `[:node-id]`, `[:counter :name]` | the node's id; a kernel-maintained counter, 0 when absent |
+| `[:var :x]`, `[:get expr :k]`, `[:select expr [k...]]` | a binding; a field of a record; a sub-record |
+| `[:count expr]`, `[:sum expr :k]`, `[:map expr :k]` | over a collection |
+| `[:+ a b]`, `[:- a b]`, `[:str a ...]` | arithmetic; string concatenation |
+| `[:= a b]`, `[:< a b]`, `[:<= a b]`, `[:> a b]`, `[:>= a b]` | comparisons; an ordering on a non-number is false |
+| `[:and ...]`, `[:or ...]`, `[:not a]`, `[:nil? a]` | logic; `:or` yields the first truthy value, so it also serves as a default |
+| `[:opaque 'ns/sym expr...]` | a pure function registered in the handlers map under that symbol |
+
+Names of events, effects and child types are literals, never computed. A plan that only moves
+the node is `[]`. The SEPA example is written entirely as plans; see `voucha.profiles.file-batch-transaction`.
 
 ### Auto transitions
 
@@ -215,6 +249,8 @@ most cases the fixes to choose from.
 | `:terminal-parent-allows-nonterminal-child` | a terminal parent state permits a live child |
 | `:invalid-transition` | a transition from a terminal state |
 | `:ambiguous-ignore` | a state both ignores an event in `:ignores` and has a transition on it |
+| `:invalid-plan` | a plan with an unknown op or expression, a bad path, an unbound variable, or a branch that is not a vector of ops |
+| `:plan-mismatch` | a transition declares `:emit`, `:effects`, `:await`, `:creates` or `:commands` beside a plan that does something else |
 | `:illegal-child-type` | a transition's `:creates` names a type the node may not contain |
 | `:duplicate-transition`, `:ambiguous-event-route` | two transitions or two routes claim the same event |
 | `:missing-handler` | a transition names no handler |

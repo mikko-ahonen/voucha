@@ -16,6 +16,7 @@
             [voucha.db :as db]
             [voucha.dispatcher :as dispatcher]
             [voucha.example.batch :as app]
+            [voucha.handler :as handler]
             [voucha.fake :as fake]
             [voucha.kernel :as kernel]
             [voucha.metrics]
@@ -57,18 +58,29 @@
      :config {:dispatcher {:batch-size 25 :backoff-ms 30 :max-attempts 3}
               :event {:max-attempts 5}}})))
 
-(defn- install! []
-  (db/in-tx [tx *ds*]
-    (let [a (compiler/compile-definition fbt/definition)]
-      (artifact/insert! tx a) (:artifact-id a))))
+(defn- as-code
+  "The profile with the named transitions' plans dropped, so that a test can
+  register a code handler for them and see it run."
+  [& syms]
+  (update fbt/definition :transitions
+          (fn [ts] (mapv #(if ((set syms) (:handler %)) (dissoc % :plan) %) ts))))
 
-(defn- new-tree! []
-  (let [aid (install!)]
+(defn- install!
+  ([] (install! fbt/definition))
+  ([d]
+   (db/in-tx [tx *ds*]
+     (let [a (compiler/compile-definition d)]
+       (artifact/insert! tx a) (:artifact-id a)))))
+
+(defn- new-tree!
+  ([] (new-tree! fbt/definition))
+  ([d]
+  (let [aid (install! d)]
     (db/in-tx [tx *ds*]
       (kernel/create-tree! tx {:tree-id tree-id :artifact-id aid :root-node-id "F1"
                                :root-node-type "File"
                                :profile-name fbt/profile-name :profile-version fbt/profile-version}))
-    aid))
+    aid)))
 
 (defn- receive-file! [batches]
   (db/in-tx [tx *ds*]
@@ -229,7 +241,7 @@
   (let [r (rt)
         broken (assoc r :handlers (assoc app/handlers 'file/received
                                          (fn [_ _] (throw (RuntimeException. "killed mid-transition")))))]
-    (new-tree!)
+    (new-tree! (as-code 'file/received))
     (receive-file! [{:batch-id "B1" :transactions [{:tx-id "TX0" :amount 100 :payment-type "SCT"}]}])
     (kernel/drain! *ds* broken)
 
@@ -239,8 +251,11 @@
         "no outbox row")
 
     (testing "and a healthy runtime picks the event straight back up"
-      (kernel/drain! *ds* r)
-      (is (= "WRITING_RECEIVE_FILE" (state-of "F1"))))))
+      (let [specs (:specs (compiler/compile-definition fbt/definition))
+            healthy (assoc-in r [:handlers 'file/received]
+                              (handler/plan-fn (compiler/transition-for specs "File" "FILE_NEW" "FileReceived") {}))]
+        (kernel/drain! *ds* healthy)
+        (is (= "WRITING_RECEIVE_FILE" (state-of "F1")))))))
 
 ;; --- scale -------------------------------------------------------------------------------
 
@@ -312,7 +327,7 @@
 (deftest metrics-report-what-an-operator-must-act-on
   (let [store (fake/store-adapter [{:throw "store down"}])
         r (rt {:store-adapters {"file.writeReceive" store}})]
-    (new-tree!)
+    (new-tree! (as-code 'file/fail))   ; the last check registers a failing file/fail
     (receive-file! [{:batch-id "B1" :transactions [{:tx-id "TX0" :amount 100 :payment-type "SCT"}]}])
     (kernel/drain! *ds* r)          ; F1 -> WRITING_RECEIVE_FILE (store intent created)
     (dispatcher/run-once! *ds* r)   ; the write fails -> DISPATCH_FAILED

@@ -699,7 +699,7 @@ spec Liveness observes eAllDone {
 
 ;; --- running the checker ---------------------------------------------------------
 
-(defn- run! [dir & cmd]
+(defn- run-tool! [dir & cmd]
   (let [pb (doto (ProcessBuilder. ^java.util.List (vec cmd))
              (.directory (java.io.File. ^String dir))
              (.redirectErrorStream true))
@@ -712,10 +712,10 @@ spec Liveness observes eAllDone {
   `schedules` schedules. Returns {:ok? :bugs :out :trace}, the trace being the
   checker's readable trace of the first bug, when there is one."
   [dir name* {:keys [schedules] :or {schedules 1000}}]
-  (let [c (run! dir "p" "compile")]
+  (let [c (run-tool! dir "p" "compile")]
     (if-not (zero? (:exit c))
       {:ok? false :bugs nil :out (:out c) :error "p compile failed"}
-      (let [r (run! dir "p" "check" "-tc" "tcVoucha" "--schedules" (str schedules))
+      (let [r (run-tool! dir "p" "check" "-tc" "tcVoucha" "--schedules" (str schedules))
             bugs (some->> (re-find #"Found (\d+) bug" (:out r)) second parse-long)
             trace (java.io.File. ^String dir (str "PCheckerOutput/BugFinding/" name* "_0_0.txt"))]
         {:ok? (and (zero? (:exit r)) (= 0 bugs))

@@ -17,6 +17,7 @@
             [voucha.compiler :as compiler]
             [voucha.db :as db]
             [voucha.example.batch :as app]
+            [voucha.handler :as handler]
             [voucha.kernel :as kernel]
             [voucha.plan :as plan]
             [voucha.profiles.file-batch-transaction :as fbt]
@@ -59,10 +60,25 @@
       (artifact/insert! tx a)
       (:artifact-id a))))
 
+(defn- as-code
+  "The profile with the named transitions' plans dropped, so that a test can
+  register a code handler for them and see it run."
+  [& syms]
+  (update fbt/definition :transitions
+          (fn [ts] (mapv #(if ((set syms) (:handler %)) (dissoc % :plan) %) ts))))
+
+(defn- planned
+  "The profile's plan for a transition, as a function a test can wrap or replace."
+  [nt from on]
+  (let [specs (:specs (compiler/compile-definition fbt/definition))]
+    (handler/plan-fn (compiler/transition-for specs nt from on) {})))
+
 (defn- new-tree!
-  "A file with one batch and `n` transactions, all in their initial states."
-  [n]
-  (let [aid (install-artifact!)]
+  "A file with one batch and `n` transactions, all in their initial states;
+  with `d`, under that definition rather than the profile."
+  ([n] (new-tree! n nil))
+  ([n d]
+  (let [aid (if d (install-definition! d) (install-artifact!))]
     (db/in-tx [tx *ds*]
       (kernel/create-tree! tx {:tree-id "T" :artifact-id aid :root-node-id "F1"
                                :root-node-type "File"
@@ -72,7 +88,7 @@
       (doseq [i (range n)]
         (kernel/add-child! tx {:tree-id "T" :parent-node-id "B1"
                                :node-id (str "TX" i) :node-type "Transaction"})))
-    aid))
+    aid)))
 
 (defn- add!
   [parent-id node-id node-type]
@@ -364,22 +380,23 @@
       (is (= "external" (:effect-kind e))))))
 
 (deftest a-timeout-is-scheduled-and-disarmed-on-leaving-the-state
-  ;; No transition in the shipped profile arms a timeout, so we pin a handler that
-  ;; wraps the file's receive step in one. Entering the awaiting state schedules
+  ;; No transition in the shipped profile arms a timeout, so we pin a variant
+  ;; whose receive step's plan arms one. Entering the awaiting state schedules
   ;; the timeout; leaving it disarms whatever that state armed.
-  (new-tree! 0)
   (let [pending-timeouts (fn [] (:n (db/in-tx [tx *ds*]
                                       (db/execute-one!
                                        tx ["SELECT COUNT(*) AS n FROM timeout_schedule WHERE status='PENDING'"]))))
-        timed (assoc runtime :handlers
-                     (assoc handlers 'file/received
-                            (fn [ctx ev]
-                              (-> (app/file-received ctx ev)
-                                  (plan/timeout-after 900000 "ReceiveFileWriteFailed")))))]
+        timed (update fbt/definition :transitions
+                      (fn [ts] (mapv #(if (= 'file/received (:handler %))
+                                        (update % :plan conj [:timeout 900000 "ReceiveFileWriteFailed"])
+                                        %)
+                                     ts)))
+        aid (install-definition! timed)]
     (db/in-tx [tx *ds*]
+      (kernel/create-tree! tx {:tree-id "T" :artifact-id aid :root-node-id "F1" :root-node-type "File"})
       (kernel/submit-event! tx {:event-id "fr" :tree-id "T" :target-node-id "F1"
                                 :event-type "FileReceived" :payload {:name "f" :batches []}}))
-    (kernel/drain! *ds* timed)
+    (kernel/drain! *ds* runtime)
     (is (= "WRITING_RECEIVE_FILE" (state-of "F1")))
     (is (= 1 (pending-timeouts)))
 
@@ -406,7 +423,7 @@
 (deftest a-poison-event-is-retried-then-parked
   ;; Decision D7: bounded retry, then PARK. The node keeps its state; no
   ;; dead-letter table, no cascading failure into the tree.
-  (new-tree! 0)
+  (new-tree! 0 (as-code 'file/received))
   (let [exploding (assoc runtime :handlers
                          (assoc handlers 'file/received
                                 (fn [_ _] (throw (RuntimeException. "handler exploded")))))]
@@ -428,7 +445,7 @@
                                 :event-type "FileReceived" :payload {:batches []}
                                 :operator-id "ops@example.com"
                                 :operator-reason "restarted intake after fix"}))
-    (kernel/drain! *ds* runtime)
+    (kernel/drain! *ds* (assoc-in runtime [:handlers 'file/received] (planned "File" "FILE_NEW" "FileReceived")))
     (is (= "WRITING_RECEIVE_FILE" (state-of "F1")))
     (let [ev (db/in-tx [tx *ds*] (event/fetch tx "manual"))]
       (is (= "ops@example.com" (:operator-id ev)))
@@ -450,7 +467,12 @@
 ;; --- the invariant list (design 65) ------------------------------------------------
 
 (deftest core-invariants
-  (new-tree! 1)
+  ;; The file's start-batches step runs as a registered function here, so the
+  ;; last two checks can replace it with an illegal one.
+  (new-tree! 1 (as-code 'file/start-batches))
+  (let [runtime (assoc-in runtime [:handlers 'file/start-batches]
+                          (planned "File" "WRITING_RECEIVE_FILE" "ReceiveFileWritten"))
+        handlers (:handlers runtime)]
 
   (testing "no node transition without a triggering event"
     (let [before (db/in-tx [tx *ds*] (count (tlog/tree-history tx "T")))]
@@ -504,12 +526,12 @@
         (kernel/submit-event! tx {:event-id "illegal-state" :tree-id "T" :target-node-id "F1"
                                   :event-type "ReceiveFileWritten"}))
       (kernel/drain! *ds* bad)
-      (is (= "WRITING_RECEIVE_FILE" (state-of "F1"))))))
+      (is (= "WRITING_RECEIVE_FILE" (state-of "F1")))))))
 
 (deftest a-failed-transition-rolls-back-entirely
   ;; Atomicity: the effect intent, the emitted event, the checkpoint and the node
   ;; state either all land or none do.
-  (new-tree! 0)
+  (new-tree! 0 (as-code 'file/received))
   (let [bad (assoc runtime :handlers
                    (assoc handlers 'file/received
                           (fn [_ _] (-> (plan/plan)

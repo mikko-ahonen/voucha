@@ -46,7 +46,7 @@
   (let [java-transitions (into {} (map (juxt (juxt :node-type :from :on) identity)) (:transitions @scanned))]
     (update fbt/definition :transitions
             (fn [ts] (mapv (fn [t] (if-let [j (java-transitions ((juxt :node-type :from :on) t))]
-                                     (merge t j)
+                                     (merge (dissoc t :plan) j)
                                      t))
                            ts)))))
 

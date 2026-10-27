@@ -25,6 +25,7 @@
             [voucha.facts :as facts]
             [voucha.intercept :as intercept]
             [voucha.patch :as patch]
+            [voucha.handler :as handler]
             [voucha.plan :as plan]
             [voucha.repo.artifact :as artifact]
             [voucha.repo.effect :as effect]
@@ -405,17 +406,15 @@
   (or (true? (get-in ev [:payload :auto]))
       (= :ignore (:on-unsatisfied (compiler/routing-rule specs (:event-type ev) source-node-type)))))
 
-(def ^:private default-handler-name "kernel/move")
-
 (defn- handler-for
-  "The registered handler for a transition, or, for one that declares none and
-  therefore only moves the node, the kernel's own."
+  "What runs for a transition: its plan, its registered function, or, for one
+  that declares neither and therefore only moves the node, the kernel's own."
   [handlers t]
-  (if-let [h (:handler t)]
-    (or (get handlers h)
-        (throw (ex-info (format "No handler registered for %s" h)
-                        {:type ::missing-handler :handler h})))
-    (fn [_ctx _ev] (plan/state (plan/plan) (:to t)))))
+  (or (handler/resolve handlers t)
+      (when (:handler t)
+        (throw (ex-info (format "No handler registered for %s" (:handler t))
+                        {:type ::missing-handler :handler (:handler t)})))
+      (fn [_ctx _ev] (plan/state (plan/plan) (:to t)))))
 
 (defn- auto-event? [ev] (true? (get-in ev [:payload :auto])))
 
@@ -545,7 +544,7 @@
                                                             :event ev})
                     p0 (-> (handler ctx* ev*)
                            plan/validate!
-                           (assoc :handler (or (:handler t) (symbol default-handler-name))))
+                           (assoc :handler (handler/name-of t)))
                     ;; After-transition seam: may rewrite the plan before it is
                     ;; validated against the artifact, so a rewritten plan is still
                     ;; held to every artifact rule.

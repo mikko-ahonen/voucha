@@ -14,6 +14,7 @@
             [clojure.string :as str]
             [voucha.codec :as codec]
             [voucha.constraint :as constraint]
+            [voucha.handler :as handler]
             [voucha.substates :as substates]))
 
 ;; --- error accumulation ------------------------------------------------------
@@ -284,7 +285,7 @@
                                  (format "%s: event %s is not declared in :events." where on)))
                  ;; A transition that only moves the node needs no handler; the
                  ;; kernel supplies one. Effects and awaits must come from a plan.
-                 errors (if (or handler (not (or (seq (:effects t)) (seq (:await t))))) errors
+                 errors (if (or handler (:plan t) (not (or (seq (:effects t)) (seq (:await t))))) errors
                           (err errors :missing-handler
                                (format "%s: no :handler declared, but it creates effects or awaits an event." where)))
                  errors (reduce (fn [errors e]
@@ -631,16 +632,49 @@
 
 (declare validate-flat)
 
+(def ^:private derived-keys [:emit :effects :await :creates :commands])
+
+(defn- validate-plans
+  "A transition's plan must be well formed, and what it declares alongside the
+  plan must agree with what the plan does (docs/design/handler-ir.md)."
+  [d]
+  (reduce
+   (fn [errors {:keys [node-type from on] :as t}]
+     (if-not (:plan t)
+       errors
+       (let [where (format "transition %s.%s -on %s->" node-type from on)
+             problems (handler/check t)]
+         (if (seq problems)
+           (reduce (fn [errors m] (err errors :invalid-plan (format "%s: %s." where m))) errors problems)
+           (let [derived (handler/derive t)]
+             (reduce (fn [errors k]
+                       (if (and (contains? t k) (not= (vec (get t k)) (vec (get derived k []))))
+                         (err errors :plan-mismatch
+                              (format "%s: declares %s %s, but its plan does %s." where k (pr-str (get t k)) (pr-str (get derived k [])))
+                              [(format "drop %s from the transition; it is derived from the plan" k)])
+                         errors))
+                     errors derived-keys))))))
+   [] (:transitions d)))
+
+(defn- derive-plans
+  "Transitions with a plan carry what it does as the keys the rest of the
+  compiler, the diagrams and the model read."
+  [d]
+  (update d :transitions (fn [ts] (mapv #(if (:plan %) (merge % (handler/derive %)) %) ts))))
+
 (defn validate
   "Return a vector of compiler errors, empty when the definition is sound.
 
   Nested states are flattened first (see `voucha.substates`); every check below
-  sees leaves only."
+  sees leaves only. Plans are checked and their derived keys filled in first,
+  so a plan's effects and events are validated like a declaration's."
   [d]
-  (let [nesting-errors (substates/validate d)]
-    (if (seq nesting-errors)
-      nesting-errors
-      (validate-flat (substates/flatten-definition d)))))
+  (let [plan-errors (validate-plans d)
+        nesting-errors (substates/validate d)]
+    (cond
+      (seq plan-errors) plan-errors
+      (seq nesting-errors) nesting-errors
+      :else (validate-flat (substates/flatten-definition (derive-plans d))))))
 
 (defn- validate-flat
   [d]
@@ -698,7 +732,7 @@
     (when (seq errors)
       (throw (ex-info (str "Artifact does not compile:\n\n" (explain errors))
                       {:type ::compile-failed :errors errors}))))
-  (let [d (substates/flatten-definition d)
+  (let [d (substates/flatten-definition (derive-plans d))
         specs (expand d)
         artifact-id (codec/content-hash specs)]
     {:artifact-id artifact-id

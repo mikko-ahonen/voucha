@@ -10,6 +10,7 @@
             [voucha.example.batch :as app]
             [voucha.fake :as fake]
             [voucha.graph :as graph]
+            [voucha.handler :as handler]
             [voucha.harness :as h]
             [voucha.inspect :as inspect]
             [voucha.plan :as plan]
@@ -238,15 +239,28 @@
       (h/given-tree [{:id "F1" :type "File" :state "FILE_PROCESS_BATCH"}
                      {:id "B1" :type "Batch" :state "BATCH_NEW" :parent "F1"}])
       (h/when-event "B1" "BatchStartCommanded"))
-  (let [naughty (assoc app/handlers 'batch/start-validation
-                       (fn [_ctx _ev]
-                         (-> (plan/plan)
-                             (plan/state "BATCH_VALIDATING")
-                             (plan/patch (list 'assoc-in [:at] (str (System/nanoTime)))))))
-        r (db/in-tx [tx *ds*] (replay/verify-deterministic tx "test-tree" naughty))]
-    (is (false? (:ok? r)))
-    (is (= 1 (count (:divergences r))))
-    (is (= "batch/start-validation" (:handler (first (:divergences r)))))))
+  (let [naughty (fn [_ctx _ev]
+                  (-> (plan/plan)
+                      (plan/state "BATCH_VALIDATING")
+                      (plan/patch (list 'assoc-in [:at] (str (System/nanoTime))))))]
+    (testing "a plan is in the pinned artifact: no registry can make it diverge"
+      (let [r (db/in-tx [tx *ds*] (replay/verify-deterministic tx "test-tree" (assoc app/handlers 'batch/start-validation naughty)))]
+        (is (true? (:ok? r)))))
+    (testing "a code handler that changed since the run diverges"
+      (tdb/clean-db
+       (fn []
+         (let [specs (:specs (compiler/compile-definition fbt/definition))
+               honest (handler/plan-fn (compiler/transition-for specs "Batch" "BATCH_NEW" "BatchStartCommanded") {})
+               as-code (update fbt/definition :transitions
+                               (fn [ts] (mapv #(if (= 'batch/start-validation (:handler %)) (dissoc % :plan) %) ts)))]
+           (-> (h/for-artifact *ds* as-code {:handlers (assoc app/handlers 'batch/start-validation honest)})
+               (h/given-tree [{:id "F1" :type "File" :state "FILE_PROCESS_BATCH"}
+                              {:id "B1" :type "Batch" :state "BATCH_NEW" :parent "F1"}])
+               (h/when-event "B1" "BatchStartCommanded"))
+           (let [r (db/in-tx [tx *ds*] (replay/verify-deterministic tx "test-tree" (assoc app/handlers 'batch/start-validation naughty)))]
+             (is (false? (:ok? r)))
+             (is (= 1 (count (:divergences r))))
+             (is (= "batch/start-validation" (:handler (first (:divergences r))))))))))))
 
 (deftest investigation-replay-explains-a-past-transition
   (-> (harness)

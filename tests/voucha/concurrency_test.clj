@@ -20,6 +20,7 @@
             [voucha.compiler :as compiler]
             [voucha.db :as db]
             [voucha.example.batch :as app]
+            [voucha.handler :as handler]
             [voucha.kernel :as kernel]
             [voucha.profiles.file-batch-transaction :as fbt]
             [voucha.repo.artifact :as artifact]
@@ -32,11 +33,28 @@
 
 (def ^:private tree-id "T")
 
-(def ^:private runtime {:handlers app/handlers :event {:max-attempts 5}})
+(def ^:private specs (:specs (compiler/compile-definition fbt/definition)))
+
+(defn- planned
+  "The profile's plan for a transition, as a function a test can wrap."
+  [nt from on]
+  (handler/plan-fn (compiler/transition-for specs nt from on) {}))
+
+;; Two transitions run their plan as a registered function, so that a test can
+;; wrap it with a latch; the definition drops the plan for exactly those.
+(def ^:private wrapped #{'attempt/debit 'tx/start-validation})
+(def ^:private definition
+  (update fbt/definition :transitions (fn [ts] (mapv #(if (wrapped (:handler %)) (dissoc % :plan) %) ts))))
+
+(def ^:private runtime
+  {:handlers (assoc app/handlers
+                    'attempt/debit (planned "Attempt" "ATTEMPT_NEW" "AttemptCommanded")
+                    'tx/start-validation (planned "Transaction" "TX_NEW" "TransactionStartCommanded"))
+   :event {:max-attempts 5}})
 
 (defn- install! []
   (db/in-tx [tx *ds*]
-    (let [a (compiler/compile-definition fbt/definition)]
+    (let [a (compiler/compile-definition definition)]
       (artifact/insert! tx a)
       (:artifact-id a))))
 
@@ -100,7 +118,7 @@
                            ;; window in which the audit's race commits the parent move.
                            (deliver reached-handler true)
                            (deref release 10000 :timed-out)
-                           (app/attempt-debit ctx ev)))
+                           ((get-in runtime [:handlers 'attempt/debit]) ctx ev)))
         attempt (future (db/in-tx [tx *ds*] (kernel/process-event! tx paused "ev-dispatch")))]
 
     (is (deref reached-handler 10000 false)
@@ -143,7 +161,7 @@
                        (.countDown both-inside)
                        (when (.await both-inside 5 TimeUnit/SECONDS)
                          (swap! overlapped inc))
-                       (app/tx-start-validation ctx ev)))
+                       ((get-in runtime [:handlers 'tx/start-validation]) ctx ev)))
         outcomes (mapv deref
                        [(future (db/in-tx [tx *ds*] (kernel/process-event! tx rt "ev-0")))
                         (future (db/in-tx [tx *ds*] (kernel/process-event! tx rt "ev-1")))])]

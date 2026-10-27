@@ -14,6 +14,7 @@
             [voucha.compiler :as compiler]
             [voucha.db :as db]
             [voucha.example.batch :as app]
+            [voucha.handler :as handler]
             [voucha.kernel :as kernel]
             [voucha.plan :as plan]
             [voucha.profiles.file-batch-transaction :as fbt]
@@ -25,11 +26,23 @@
 (use-fixtures :once tdb/with-db)
 (use-fixtures :each tdb/clean-db)
 
-(def ^:private runtime {:handlers app/handlers :event {:max-attempts 3}})
+(def ^:private as-code
+  ;; The two transitions these tests replace run as registered functions, so
+  ;; that the handler under test, not the profile's plan, produces the plan.
+  (update fbt/definition :transitions
+          (fn [ts] (mapv #(if (#{'file/received 'file/start-batches} (:handler %)) (dissoc % :plan) %) ts))))
+
+(def ^:private specs (:specs (compiler/compile-definition fbt/definition)))
+
+(def ^:private runtime
+  {:handlers (assoc app/handlers
+                    'file/received (handler/plan-fn (compiler/transition-for specs "File" "FILE_NEW" "FileReceived") {})
+                    'file/start-batches (handler/plan-fn (compiler/transition-for specs "File" "WRITING_RECEIVE_FILE" "ReceiveFileWritten") {}))
+   :event {:max-attempts 3}})
 
 (defn- new-tree! []
   (let [aid (db/in-tx [tx *ds*]
-              (let [a (compiler/compile-definition fbt/definition)]
+              (let [a (compiler/compile-definition as-code)]
                 (artifact/insert! tx a) (:artifact-id a)))]
     (db/in-tx [tx *ds*]
       (kernel/create-tree! tx {:tree-id "T" :artifact-id aid :root-node-id "F1"
@@ -37,7 +50,7 @@
     aid))
 
 (defn- with-handler [sym f]
-  (assoc runtime :handlers (assoc app/handlers sym f)))
+  (assoc-in runtime [:handlers sym] f))
 
 (defn- send! [rt node-id event-type]
   (db/in-tx [tx *ds*]

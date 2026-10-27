@@ -212,19 +212,28 @@
   [;; ============================ File ==================================
    {:node-type "File" :from "FILE_NEW" :on "FileReceived" :to "WRITING_RECEIVE_FILE"
     :handler 'file/received
-    :effects ["file.writeReceive"] :await ["ReceiveFileWritten"]}
+    :plan [[:set [:batches] [:payload :batches]]
+           [:store "file.writeReceive" {:name [:payload :name] :batch-count [:count [:payload :batches]]}]
+           [:await "ReceiveFileWritten"]]}
    {:node-type "File" :from "WRITING_RECEIVE_FILE" :on "ReceiveFileWritten" :to "FILE_PROCESS_BATCHES"
     :handler 'file/start-batches
-    :creates ["Batch"] :commands ["BatchStartCommanded"]}
+    :plan [[:set [:children] [:map [:data :batches] :batch-id]]
+           [:each :b [:data :batches]
+            [:child [:get [:var :b] :batch-id] "Batch"]
+            [:emit-to [:get [:var :b] :batch-id] "BatchStartCommanded"
+             [:select [:var :b] [:transactions :control-sum :count]]]]]}
    {:node-type "File" :from "WRITING_RECEIVE_FILE" :on "ReceiveFileWriteFailed" :to "FILE_PERMANENT_FAILURE"
-    :handler 'file/fail}
+    :handler 'file/fail
+    :plan [[:set [:error] [:or [:payload :error] "file I/O failed"]]]}
    ;; The decision, taken on entry: every batch completed or rejected, or not yet.
    ;; A file with no batches satisfies the rule at once and never waits.
    {:node-type "File" :from "FILE_PROCESS_BATCHES" :on "AllBatchesProcessed" :to "FILE_BATCHES_PROCESSED"
     :auto true
     :requires [{:constraint :counters-cover-children :counters [:batches-completed :batches-rejected]}]
     :handler 'file/write-result
-    :effects ["file.writeResult"] :await ["ResultFileWritten"]}
+    :plan [[:store "file.writeResult" {:completed [:counter :batches-completed]
+                                       :rejected [:counter :batches-rejected]}]
+           [:await "ResultFileWritten"]]}
    {:node-type "File" :from "FILE_PROCESS_BATCHES" :on "BatchesPending" :to "FILE_PROCESS_BATCH"
     :auto true}
    ;; A batch settling brings the file back to decide; one settling while the
@@ -232,30 +241,45 @@
    {:node-type "File" :from "FILE_PROCESS_BATCH" :on "BatchSettled" :to "FILE_PROCESS_BATCHES"}
    {:node-type "File" :from "FILE_PROCESS_BATCHES" :on "BatchSettled" :to "FILE_PROCESS_BATCHES"}
    {:node-type "File" :from "FILE_BATCHES_PROCESSED" :on "ResultFileWritten" :to "FILE_COMPLETED"
-    :handler 'file/complete}
+    :handler 'file/complete
+    :plan []}
    {:node-type "File" :from "FILE_BATCHES_PROCESSED" :on "ResultFileWriteFailed" :to "FILE_PERMANENT_FAILURE"
-    :handler 'file/fail}
+    :handler 'file/fail
+    :plan [[:set [:error] [:or [:payload :error] "file I/O failed"]]]}
 
    ;; ============================ Batch =================================
    ;; The control sum and transaction count must agree with the records; a batch
    ;; that fails this is rejected as a whole, before any transaction exists.
    {:node-type "Batch" :from "BATCH_NEW" :on "BatchStartCommanded" :to "BATCH_VALIDATING"
     :handler 'batch/start-validation
-    :emit ["BatchValidated" "BatchRejected"]
-    :requires [{:constraint :ancestor-state :node-type "File" :forbidden ["FILE_PERMANENT_FAILURE"]}]}
+    :requires [{:constraint :ancestor-state :node-type "File" :forbidden ["FILE_PERMANENT_FAILURE"]}]
+    :plan [[:set [:transactions] [:payload :transactions]]
+           [:if [:and [:or [:nil? [:payload :control-sum]]
+                           [:= [:payload :control-sum] [:sum [:payload :transactions] :amount]]]
+                      [:or [:nil? [:payload :count]]
+                           [:= [:payload :count] [:count [:payload :transactions]]]]]
+            [[:emit-to :self "BatchValidated"]]
+            [[:emit-to :self "BatchRejected"]]]]}
    {:node-type "Batch" :from "BATCH_VALIDATING" :on "BatchValidated" :to "BATCH_SCREEN_TRANSACTIONS"
     :handler 'batch/prepare
-    :creates ["Transaction"] :commands ["TransactionStartCommanded"]}
+    :plan [[:set [:children] [:map [:data :transactions] :tx-id]]
+           [:each :t [:data :transactions]
+            [:child [:get [:var :t] :tx-id] "Transaction"]
+            [:emit-to [:get [:var :t] :tx-id] "TransactionStartCommanded" [:var :t]]]]}
    {:node-type "Batch" :from "BATCH_VALIDATING" :on "BatchRejected" :to "BATCH_REJECTED"
     :handler 'batch/rejected
-    :emit ["BatchSettled"]}
+    :plan [[:set [:outcome] "rejected"]
+           [:set [:error] "control sum or count does not match the records"]
+           [:emit "BatchSettled"]]}
    ;; Phase 1, screening. Decision: every transaction screened or rejected? Then
    ;; command the survivors to pay; otherwise wait, and decide again on each one.
    {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "AllTransactionsScreened" :to "BATCH_PAY_TRANSACTIONS"
     :auto true
     :requires [{:constraint :counters-cover-children :counters [:tx-ready :tx-failed]}]
     :handler 'batch/start-paying
-    :commands ["TransactionPayCommanded"]}
+    :plan [[:when [:not [:data :pay-commanded]]
+            [:set [:pay-commanded] true]
+            [:each :id [:data :children] [:emit-to [:var :id] "TransactionPayCommanded"]]]]}
    {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "ScreeningPending" :to "BATCH_PROCESSING"
     :auto true}
    ;; Phase 2, paying. Decision: every transaction paid or failed? Then the batch
@@ -264,7 +288,9 @@
     :auto true
     :requires [{:constraint :counters-cover-children :counters [:tx-paid :tx-failed]}]
     :handler 'batch/completed
-    :emit ["BatchSettled"]}
+    :plan [[:set [:paid] [:counter :tx-paid]]
+           [:set [:failed] [:counter :tx-failed]]
+           [:emit "BatchSettled"]]}
    {:node-type "Batch" :from "BATCH_PAY_TRANSACTIONS" :on "PaymentsPending" :to "BATCH_PROCESSING"
     :auto true}
    ;; A transaction's settle event names its phase and takes the batch to that
@@ -288,102 +314,142 @@
    ;; ========================= Transaction =============================
    {:node-type "Transaction" :from "TX_NEW" :on "TransactionStartCommanded" :to "TX_VALIDATING"
     :handler 'tx/start-validation
-    :emit ["TransactionValidated" "TransactionValidationFailed"]}
+    :plan [[:set [:amount] [:payload :amount]]
+           [:set [:payment-type] [:payload :payment-type]]
+           [:if [:> [:payload :amount] 0]
+            [[:emit-to :self "TransactionValidated"]]
+            [[:emit-to :self "TransactionValidationFailed"]]]]}
    {:node-type "Transaction" :from "TX_VALIDATING" :on "TransactionValidated" :to "TX_VALIDATED"
     :handler 'tx/validated
-    :emit ["TransactionScreeningStart"]}
+    :plan [[:emit-to :self "TransactionScreeningStart"]]}
    ;; A transaction that fails before it is paid is rejected: the batch's
    ;; screening phase counts it, not the paying phase.
    {:node-type "Transaction" :from "TX_VALIDATING" :on "TransactionValidationFailed" :to "TX_FAILED"
     :handler 'tx/reject
-    :emit ["TransactionRejected"]}
+    :plan [[:set [:error] [:or [:payload :reason] "validation or screening failed"]]
+           [:emit "TransactionRejected"]]}
    {:node-type "Transaction" :from "TX_VALIDATED" :on "TransactionScreeningStart" :to "TX_SCREENING"
     :handler 'tx/start-screening
-    :effects ["screening.check"] :await ["TransactionScreeningCleared"]}
+    :plan [[:call "screening.check" {:tx-id [:node-id] :amount [:data :amount]
+                                      :attempt [:or [:data :screening-retries] 0]}]
+           [:await "TransactionScreeningCleared"]]}
    {:node-type "Transaction" :from "TX_SCREENING" :on "TransactionScreeningCleared" :to "TX_SCREENED"
     :handler 'tx/screening-cleared
-    :emit ["TransactionReady"]}
+    :plan [[:emit "TransactionReady"]]}
    {:node-type "Transaction" :from "TX_SCREENING" :on "TransactionScreeningFailed" :to "TX_SCREEN_RETRY_WAIT"
     :handler 'tx/screening-decide
-    :emit ["TransactionScreeningRetry" "TransactionScreeningGaveUp"]}
+    :plan [[:if [:< [:or [:data :screening-retries] 0] 3]
+            [[:inc [:screening-retries] 1] [:emit-to :self "TransactionScreeningRetry"]]
+            [[:emit-to :self "TransactionScreeningGaveUp"]]]]}
    {:node-type "Transaction" :from "TX_SCREEN_RETRY_WAIT" :on "TransactionScreeningRetry" :to "TX_SCREENING"
     :handler 'tx/start-screening
-    :effects ["screening.check"] :await ["TransactionScreeningCleared"]}
+    :plan [[:call "screening.check" {:tx-id [:node-id] :amount [:data :amount]
+                                      :attempt [:or [:data :screening-retries] 0]}]
+           [:await "TransactionScreeningCleared"]]}
    {:node-type "Transaction" :from "TX_SCREEN_RETRY_WAIT" :on "TransactionScreeningGaveUp" :to "TX_FAILED"
     :handler 'tx/reject
-    :emit ["TransactionRejected"]}
+    :plan [[:set [:error] [:or [:payload :reason] "validation or screening failed"]]
+           [:emit "TransactionRejected"]]}
    ;; An operator may cancel a transaction while it is being screened, whether a
    ;; check is in flight or it is waiting to retry.
    {:node-type "Transaction" :from "TX_SCREENING" :on "TransactionCancelled" :to "TX_FAILED"
     :handler 'tx/reject
-    :emit ["TransactionRejected"]}
+    :plan [[:set [:error] [:or [:payload :reason] "validation or screening failed"]]
+           [:emit "TransactionRejected"]]}
    {:node-type "Transaction" :from "TX_SCREEN_RETRY_WAIT" :on "TransactionCancelled" :to "TX_FAILED"
     :handler 'tx/reject
-    :emit ["TransactionRejected"]}
+    :plan [[:set [:error] [:or [:payload :reason] "validation or screening failed"]]
+           [:emit "TransactionRejected"]]}
    ;; Pay: one Attempt per cycle, living in TX_PAYING; a rejected attempt is
    ;; retried up to a bound.
    {:node-type "Transaction" :from "TX_SCREENED" :on "TransactionPayCommanded" :to "TX_PAYING"
     :handler 'tx/start-paying
     :requires [under-processing-batch]
-    :creates ["Attempt"] :commands ["AttemptCommanded"]}
+    :plan [[:let {:aid [:str [:node-id] "-A" [:or [:data :attempts] 0]]}
+            [:child [:var :aid] "Attempt"]
+            [:emit-to [:var :aid] "AttemptCommanded" {:payment-type [:data :payment-type]
+                                                      :amount [:data :amount]}]]]}
 
    {:node-type "Transaction" :from "TX_PAYING" :on "AttemptSucceeded" :to "TX_COMPLETED"
     :handler 'tx/paid
-    :emit ["TransactionPaid"]}
+    :plan [[:emit "TransactionPaid"]]}
    {:node-type "Transaction" :from "TX_PAYING" :on "AttemptFailed" :to "TX_PAY_RETRY_WAIT"
     :handler 'tx/decide-retry
-    :emit ["TransactionRetry" "TransactionGaveUp"]}
+    :plan [[:if [:< [:or [:data :attempts] 0] 3]
+            [[:inc [:attempts] 1] [:emit-to :self "TransactionRetry"]]
+            [[:emit-to :self "TransactionGaveUp"]]]]}
    {:node-type "Transaction" :from "TX_PAY_RETRY_WAIT" :on "TransactionRetry" :to "TX_PAYING"
     :handler 'tx/start-paying
     :requires [under-processing-batch]
-    :creates ["Attempt"] :commands ["AttemptCommanded"]}
+    :plan [[:let {:aid [:str [:node-id] "-A" [:or [:data :attempts] 0]]}
+            [:child [:var :aid] "Attempt"]
+            [:emit-to [:var :aid] "AttemptCommanded" {:payment-type [:data :payment-type]
+                                                      :amount [:data :amount]}]]]}
    {:node-type "Transaction" :from "TX_PAY_RETRY_WAIT" :on "TransactionGaveUp" :to "TX_FAILED"
     :handler 'tx/fail
-    :emit ["TransactionFailedSettled"]}
+    :plan [[:set [:error] [:or [:payload :reason] "payment failed"]]
+           [:emit "TransactionFailedSettled"]]}
 
    ;; =========================== Attempt ===============================
    ;; Debit the debtor account first; the rail is chosen once the debit holds.
    {:node-type "Attempt" :from "ATTEMPT_NEW" :on "AttemptCommanded" :to "ATTEMPT_DEBITING"
     :handler 'attempt/debit
-    :effects ["account.debit"] :await ["AccountDebited"]
-    :requires [under-paying-transaction]}
+    :requires [under-paying-transaction]
+    :plan [[:set [:amount] [:payload :amount]]
+           [:set [:payment-type] [:payload :payment-type]]
+           [:call "account.debit" {:amount [:payload :amount] :attempt [:node-id]}]
+           [:await "AccountDebited"]]}
    {:node-type "Attempt" :from "ATTEMPT_DEBITING" :on "AccountDebited" :to "ATTEMPT_DEBITED"
     :handler 'attempt/debited
-    :emit ["AttemptSendInst" "AttemptSubmitSct"]}
+    :plan [[:if [:= [:data :payment-type] "SCT"]
+            [[:emit-to :self "AttemptSubmitSct"]]
+            [[:emit-to :self "AttemptSendInst"]]]]}
    ;; Nothing was debited, so there is nothing to reverse.
    {:node-type "Attempt" :from "ATTEMPT_DEBITING" :on "AccountDebitFailed" :to "ATTEMPT_FAILED"
     :handler 'attempt/failed
-    :emit ["AttemptFailed"]}
+    :plan [[:set [:error] [:or [:payload :error] [:data :error] "attempt failed"]]
+           [:emit "AttemptFailed"]]}
    ;; SCT Inst: asynchronous send, then wait for the scheme's answer.
    {:node-type "Attempt" :from "ATTEMPT_DEBITED" :on "AttemptSendInst" :to "ATTEMPT_INST_SENDING"
     :handler 'attempt/send-inst
-    :effects ["rail.inst.send"] :await ["InstPaymentSent"]}
+    :plan [[:call "rail.inst.send" {:amount [:data :amount] :attempt [:node-id]}]
+           [:await "InstPaymentSent"]]}
    {:node-type "Attempt" :from "ATTEMPT_INST_SENDING" :on "InstPaymentSent" :to "ATTEMPT_INST_WAITING"
-    :handler 'attempt/inst-sent}
+    :handler 'attempt/inst-sent
+    :plan []}
    {:node-type "Attempt" :from "ATTEMPT_INST_WAITING" :on "InstPaymentAccepted" :to "ATTEMPT_SUCCEEDED"
     :handler 'attempt/succeeded
-    :emit ["AttemptSucceeded"]}
+    :plan [[:set [:rail-ref] [:payload :rail-ref]]
+           [:emit "AttemptSucceeded"]]}
    {:node-type "Attempt" :from "ATTEMPT_INST_WAITING" :on "InstPaymentRejected" :to "ATTEMPT_REVERSING"
     :handler 'attempt/reverse
-    :effects ["account.reverse"] :await ["DebitReversed"]}
+    :plan [[:set [:error] [:or [:payload :error] "rail rejected the payment"]]
+           [:call "account.reverse" {:amount [:data :amount] :attempt [:node-id]}]
+           [:await "DebitReversed"]]}
    ;; SCT: synchronous submission.
    {:node-type "Attempt" :from "ATTEMPT_DEBITED" :on "AttemptSubmitSct" :to "ATTEMPT_SCT_SUBMITTING"
     :handler 'attempt/submit-sct
-    :effects ["rail.sct.submit"] :await ["SctPaymentAccepted"]}
+    :plan [[:call "rail.sct.submit" {:amount [:data :amount] :attempt [:node-id]}]
+           [:await "SctPaymentAccepted"]]}
    {:node-type "Attempt" :from "ATTEMPT_SCT_SUBMITTING" :on "SctPaymentAccepted" :to "ATTEMPT_SUCCEEDED"
     :handler 'attempt/succeeded
-    :emit ["AttemptSucceeded"]}
+    :plan [[:set [:rail-ref] [:payload :rail-ref]]
+           [:emit "AttemptSucceeded"]]}
    {:node-type "Attempt" :from "ATTEMPT_SCT_SUBMITTING" :on "SctPaymentRejected" :to "ATTEMPT_REVERSING"
     :handler 'attempt/reverse
-    :effects ["account.reverse"] :await ["DebitReversed"]}
+    :plan [[:set [:error] [:or [:payload :error] "rail rejected the payment"]]
+           [:call "account.reverse" {:amount [:data :amount] :attempt [:node-id]}]
+           [:await "DebitReversed"]]}
    ;; The reversal restores the account; a reversal that fails is recorded for
    ;; reconciliation out of band -- the attempt is over either way.
    {:node-type "Attempt" :from "ATTEMPT_REVERSING" :on "DebitReversed" :to "ATTEMPT_FAILED"
     :handler 'attempt/failed
-    :emit ["AttemptFailed"]}
+    :plan [[:set [:error] [:or [:payload :error] [:data :error] "attempt failed"]]
+           [:emit "AttemptFailed"]]}
    {:node-type "Attempt" :from "ATTEMPT_REVERSING" :on "DebitReversalFailed" :to "ATTEMPT_FAILED"
     :handler 'attempt/failed-unreversed
-    :emit ["AttemptFailed"]}])
+    :plan [[:set [:reversal-pending] true]
+           [:emit "AttemptFailed"]]}])
 
 (def routing
   [;; Transaction -> Batch

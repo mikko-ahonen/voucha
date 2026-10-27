@@ -149,7 +149,12 @@ Rationale: two modelling mistakes made while building the SEPA instant payment e
 the runtime (rejected events) rather than the compiler; both are detectable statically. This is the
 cheapest realization of the concept's "by construction" strategy, at the layer where it applies.
 
-## D15. Formal-model export from the artifact — *skeleton 2026-10-25*
+## D15. Formal-model export from the artifact — *implemented 2026-10-27 as `voucha model`*
+
+`voucha model` (`voucha.model-p`) generates the complete model: the kernel's semantics with the
+definition's tables, a driver and the specs, and `--check` runs the P checker. Handlers are
+abstracted to what the definition declares; making them exact is the plan in
+[handler-ir.md](handler-ir.md). Earlier status text follows.
 
 `voucha export-model` (`voucha.export-p`) generates, correct by construction from the artifact: one
 P machine per node type with its states and `on/goto` transitions (unhandled events `ignore`d, as
@@ -193,7 +198,7 @@ explores many. This is model checking of the application model as authored, comp
 (not a replacement for) the database-backed runtime tests, which remain the only evidence about the
 runtime itself.
 
-## D17. Declarative handler tier
+## D17. Declarative handler tier — *implemented 2026-10-27 as the plan IR, see [handler-ir.md](handler-ir.md)*
 
 Simple handlers may be authored as data rather than code: a plan template with payload/data
 bindings and a single branching construct (match on a bound value → alternative plans). The

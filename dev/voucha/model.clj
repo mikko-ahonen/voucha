@@ -23,6 +23,7 @@
             [voucha.constraint :as constraint]
             [voucha.facts :as facts]
             [voucha.patch :as patch]
+            [voucha.handler :as handler]
             [voucha.plan :as plan])
   (:import (java.time Instant)))
 
@@ -114,12 +115,14 @@
   (let [node (get-in m [:nodes node-id])
         chosen (decide-auto m node)
         pending? (some #(and (= node-id (:target-node-id %)) (true? (get-in % [:payload :auto]))) (:queue m))]
+    ;; The request is received in the same transaction as the events the
+    ;; transition emitted, so it carries the same :seq and its id decides the
+    ;; order among them, as (received_at, event_id) does in the kernel.
     (if (and chosen (not pending?))
-      (let [m (update m :seq inc)]
-        (update m :queue conj {:event-id (facts/next-id facts*) :target-node-id node-id
-                               :event-type (:on chosen)
-                               :payload {:auto true :source-node-id node-id :source-node-type (:node-type node)}
-                               :causation-id (:event-id ev) :seq (:seq m) :attempts 0}))
+      (update m :queue conj {:event-id (facts/next-id facts*) :target-node-id node-id
+                             :event-type (:on chosen)
+                             :payload {:auto true :source-node-id node-id :source-node-type (:node-type node)}
+                             :causation-id (:event-id ev) :seq (:seq m) :attempts 0})
       m)))
 
 ;; --- validation, mirroring validate-plan-against-artifact! ----------------------------------
@@ -266,13 +269,13 @@
                    {:outcome :ignored :node-id (:node-id target) :blocked-by failures}
                    {:outcome :rejected :blocked-by failures})]
               (try
-                (let [handler (if-let [h (:handler t)]
-                                (or (get handlers h) (throw (ex-info "missing handler" {:type :missing-handler})))
-                                (fn [_ _] (plan/state (plan/plan) (:to t))))
+                (let [handler (or (handler/resolve handlers t)
+                                  (when (:handler t) (throw (ex-info "missing handler" {:type :missing-handler})))
+                                  (fn [_ _] (plan/state (plan/plan) (:to t))))
                       facts* (facts/facts (Instant/now) (:event-id ev))
                       p (-> (handler (assoc ctx :facts facts* :event ev) ev)
                             plan/validate!
-                            (assoc :handler (or (:handler t) 'kernel/move)))
+                            (assoc :handler (handler/name-of t)))
                       _ (validate-plan! m target t p)
                       _ (when-not (parent-allows? specs parent (:node-type target) (:state p))
                           (throw (ex-info "child state not allowed" {:type :child-state-not-allowed})))]

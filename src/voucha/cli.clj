@@ -25,6 +25,7 @@
             [voucha.config :as config]
             [voucha.db :as db]
             [voucha.graph :as graph]
+            [voucha.handler :as handler]
             [voucha.inspect :as inspect]
             [voucha.invariants :as invariants]
             [voucha.kernel :as kernel]
@@ -192,8 +193,13 @@
     (when-not serve!
       (throw (ex-info "dev mode needs the :dev alias: clojure -M:dev -m voucha.cli dev <ns/app-var>"
                       {:type ::dev-alias-missing})))
-    (serve! (cond-> {:app (load-var app-sym)}
-              --port (assoc :port (parse-long --port))))))
+    (let [app (load-var app-sym)]
+      (when-let [cs (seq (handler/conflicts (:definition app) (:handlers app)))]
+        (binding [*out* *err*]
+          (println "warning: functions registered for transitions that carry a plan are not called:"
+                   (str/join ", " cs))))
+      (serve! (cond-> {:app app}
+                --port (assoc :port (parse-long --port)))))))
 
 (defn cmd-verify
   [[tree-id definition-sym]]

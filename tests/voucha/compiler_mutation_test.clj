@@ -19,10 +19,11 @@
     #(update-transition % (fn [t] (= "FileReceived" (:on t))) (fn [t] (assoc t :on "Nobody")))
     :unknown-event]
    ["a transition emitting an undeclared event"
-    #(update-transition % (fn [t] (= 'tx/paid (:handler t))) (fn [t] (assoc t :emit ["Nobody"])))
+    #(update-transition % (fn [t] (= 'tx/paid (:handler t))) (fn [t] (assoc t :plan [[:emit "Nobody"]])))
     :unknown-event]
    ["a transition that creates an effect without a handler to decide it"
-    #(update-transition % (fn [t] (= 'file/received (:handler t))) (fn [t] (dissoc t :handler)))
+    #(update-transition % (fn [t] (= 'file/received (:handler t)))
+                        (fn [t] (-> t (dissoc :handler :plan) (assoc :effects ["file.writeReceive"] :await ["ReceiveFileWritten"]))))
     :missing-handler]
    ["a transition out of a terminal state"
     #(update % :transitions conj {:node-type "Attempt" :from "ATTEMPT_FAILED" :on "AttemptFailed"
@@ -32,10 +33,10 @@
     #(update % :transitions conj (first (filter (fn [t] (= 'file/received (:handler t))) (:transitions %))))
     :duplicate-transition]
    ["an effect emitted by a node type not permitted to"
-    #(update-transition % (fn [t] (= 'file/received (:handler t))) (fn [t] (assoc t :effects ["rail.inst.send"])))
+    #(update-transition % (fn [t] (= 'file/received (:handler t))) (fn [t] (assoc t :plan [[:call "rail.inst.send"]])))
     :effect-not-permitted]
    ["an unknown effect"
-    #(update-transition % (fn [t] (= 'file/received (:handler t))) (fn [t] (assoc t :effects ["ghost.effect"])))
+    #(update-transition % (fn [t] (= 'file/received (:handler t))) (fn [t] (assoc t :plan [[:call "ghost.effect"]])))
     :unknown-effect]
    ["an effect with no version"
     #(update-in % [:effects "screening.check"] dissoc :version)

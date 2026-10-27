@@ -1,0 +1,178 @@
+# Handlers as data: the plan IR, and the P model over it
+
+Plan, 2026-10-27. Realises D17 and completes D15. Clojure first; the Java extractor is a later
+phase. Phase A implemented 2026-10-27: `voucha.handler`, `:plan` on transitions, compiler
+validation and derivation, dispatch in kernel, model and replay, the SEPA example as plans.
+
+## 1. Goal
+
+Formal verification of the event handlers, not of the platform. A handler today is a pure
+function from context and event to a plan, confined at runtime to what the artifact permits,
+but written in a general-purpose language that no verifier reads and that the generated P model
+can only over-approximate. The step is to write handlers in a small language that is part of
+the artifact, executed by the kernel, and translated exactly into the model. Then the thing
+that runs is the thing that is checked.
+
+The language is not new: it is the plan API as data, with expressions over the node's data and
+the event's payload, and plan-level branching. Everything the two examples' handlers do fits in
+it (section 3). What does not fit stays a code handler, or an opaque pure function the model
+treats as both outcomes.
+
+## 2. The IR
+
+A transition carries `:plan`, a vector of ops, instead of (or in addition to) `:handler`. The
+target state is the transition's `:to`, not repeated in the plan.
+
+Ops:
+
+| Op | Meaning |
+|---|---|
+| `[:set path expr]` | `assoc-in` on node data |
+| `[:inc path expr]` | `inc-in` on node data |
+| `[:call effect {k expr}]`, `[:store effect {k expr}]` | create an effect with a request |
+| `[:await "Event"]` | await an effect outcome event |
+| `[:emit "Event" {k expr}]` | emit, routed upward by the routing rules |
+| `[:emit-to :self "Event" {k expr}]` | emit to the node itself |
+| `[:emit-to expr "Event" {k expr}]` | emit to a child by id |
+| `[:child expr "Type"]` | create a child by id |
+| `[:each :x expr op...]` | ops for each element of a collection, bound as `[:var :x]` |
+| `[:let {:x expr} op...]` | bind a value once |
+| `[:when expr op...]`, `[:if expr [op...] [op...]]` | plan-level branching |
+
+Expressions:
+
+| Expr | Meaning |
+|---|---|
+| literal | string, integer, boolean, nil |
+| `[:data k & ks]`, `[:payload k & ks]` | a field of node data or event payload |
+| `[:node-id]`, `[:counter :name]` | the node's id; a kernel-maintained counter |
+| `[:var :x]`, `[:get expr :k]`, `[:select expr [k...]]` | a binding; a field of a record; a sub-record |
+| `[:count expr]`, `[:sum expr :k]`, `[:map expr :k]` | over collections |
+| `[:+ a b]`, `[:- a b]`, `[:str a b ...]` | arithmetic, string concatenation |
+| `[:= a b]`, `[:< a b]`, `[:<= a b]`, `[:> a b]`, `[:>= a b]` | comparisons |
+| `[:and ...]`, `[:or ...]`, `[:not a]`, `[:nil? a]` | logic; `:or` also serves as default |
+| `[:opaque 'ns/sym expr...]` | a registered pure function; the model explores every result |
+
+Names of events, effects, states and child types are literals, never computed, so the compiler
+sees every event a plan can emit and every effect it can create without evaluating anything.
+Expression-level `:if` is deliberately absent for the same reason; branching is at plan level.
+
+Schemas make the IR typed, which the model needs and the compiler uses: `:data` on a node type
+and `:payloads` per event, with types `:int`, `:string`, `:bool`, `[:list record]` and nested
+records. Example:
+
+```clojure
+"Transaction" {:data {:amount :int :payment-type :string :screening-retries :int :attempts :int
+                      :error :string}}
+:payloads {"TransactionStartCommanded" {:tx-id :string :amount :int :payment-type :string}}
+```
+
+## 3. The examples, in IR
+
+Every SEPA handler is covered; three are shown. The control-sum check:
+
+```clojure
+{:node-type "Batch" :from "BATCH_NEW" :on "BatchStartCommanded" :to "BATCH_VALIDATING"
+ :plan [[:set [:transactions] [:payload :transactions]]
+        [:if [:and [:or [:nil? [:payload :control-sum]]
+                        [:= [:payload :control-sum] [:sum [:payload :transactions] :amount]]]
+                   [:or [:nil? [:payload :count]]
+                        [:= [:payload :count] [:count [:payload :transactions]]]]]
+          [[:emit-to :self "BatchValidated"]]
+          [[:emit-to :self "BatchRejected"]]]]}
+```
+
+Children from a payload collection, each commanded with a projection of its record:
+
+```clojure
+:plan [[:set [:children] [:map [:data :batches] :batch-id]]
+       [:each :b [:data :batches]
+        [:child [:get [:var :b] :batch-id] "Batch"]
+        [:emit-to [:get [:var :b] :batch-id] "BatchStartCommanded"
+         [:select [:var :b] [:transactions :control-sum :count]]]]]
+```
+
+A bounded retry:
+
+```clojure
+:plan [[:if [:< [:or [:data :attempts] 0] 3]
+         [[:inc [:attempts] 1] [:emit-to :self "TransactionRetry"]]
+         [[:emit-to :self "TransactionGaveUp"]]]]
+```
+
+What remains outside the IR in the SEPA example: nothing. The order example is Java and keeps
+its code handlers until the Java phase; it is the regression case for code handlers.
+
+## 4. Execution
+
+`voucha.handler` interprets a plan: reads come from the context the kernel already builds, so
+the interpreter sees exactly what a code handler sees; writes accumulate into a `voucha.plan`
+plan, which then goes through the same validation and persistence as today. Patches apply in
+order, as now. The kernel, the reference model and the simulator all dispatch on the transition:
+`:plan` runs the interpreter, `:handler` runs the registered function, both allowed on one
+transition only if they agree (a migration aid, checked by replay). Opaque functions are
+registered like handlers and must be pure.
+
+Consequence: the handler is in the artifact, so a change to handler logic changes the artifact
+id, is pinned per tree, and is replayed under the rules that governed it. Today handler code
+changes are invisible to pinning.
+
+## 5. Compiler
+
+The compiler validates a plan without evaluating it: known ops and expressions only; effects
+permitted for the node type; awaited events producible by the plan's effects; emitted events
+declared and, for `:emit`, routed; child types contained; `:emit-to :self` events handled by
+the `:to` state or one reachable from it; paths and fields consistent with the schemas when
+schemas are given; `:each` only over list-typed expressions. It derives from the plan what the
+declaration keys carry today, `:emit`, `:effects`, `:await`, `:creates`, `:commands`, for the
+diagrams, the routing checks and the model, and reports a mismatch if they are also declared.
+
+Totality follows from the form: a plan has no exceptions and no missing branch. The runtime
+checks that would still fire are type errors on data that violates a schema, which the kernel
+reports as a failed event, as it does for any handler error.
+
+## 6. The P model over the IR
+
+The generator (`voucha.model-p`) gains, per node type, a named tuple for its data from `:data`,
+and per event a tuple for its payload from `:payloads`, carried on the queued event. Each
+`:plan` becomes a P function on the kernel machine that reads the node's pre-transition data
+and the payload, and applies the ops directly: writes to the node's data, children created,
+events enqueued, effects added. Translation is one-to-one: `:each` is a loop, `:if` a branch,
+`:sum` a loop, `:opaque` a `choose` over the declared result type.
+
+The driver takes the first event's payload from an EDN file, the same `--payload` the
+simulator takes, so the tree's shape comes from the data as it does in production and the
+`--children` option applies only to transitions still on code handlers. For those, and only
+those, the current abstraction stays: one of the declared emits, every child commanded.
+
+Effect outcome payloads are unknown to the model; their fields take the schema's default values,
+which is enough because handlers only store them. A plan that branches on an outcome field is
+flagged by the compiler as needing an `:opaque`, so the model explores both branches.
+
+With that, the model is exact for IR handlers: liveness and the business properties carry over
+to the code, because the code is the IR.
+
+## 7. Phases
+
+- **A. IR and interpreter.** `voucha.handler`; `:plan` on transitions; compiler validation and
+  derivation; kernel, model and simulator dispatch; schemas. Port every SEPA handler; the
+  registry in `voucha.example.batch` becomes empty. All existing tests, the conformance tests
+  and the simulator pass unchanged, which is the proof that the interpreter does what the code
+  did. Tests for the interpreter on each op and for every compiler rejection.
+- **B. The model over IR.** Typed data and payloads in P; handler functions; the payload-driven
+  driver; the abstraction kept only for code handlers. The SEPA model checks clean with exact
+  handlers, and the two fault-injection tests keep finding their bugs.
+- **C. Later, out of this plan.** A Java extractor from the annotated-method subset into the
+  same IR; SMT contracts over a plan; a TLA+ backend for exhaustive bounded checking.
+
+## 8. Risks and the answers to them
+
+- *Expressiveness.* The IR is kept to what the examples need; growing it into a language is
+  what D17 warned against. Anything else is a code handler or an opaque function, both
+  visible to the model as "any outcome".
+- *Integers only.* Amounts are integers in minor units, as in the ISO 20022 files themselves.
+- *Absent fields.* `[:data k]` of an absent field is nil, as in Clojure; `:or` gives defaults,
+  and comparisons with nil are false. Schemas make absence a compile-time question for the
+  model.
+- *Two ways to write a handler.* Code handlers remain supported and tested, so a project can
+  move one handler at a time; replay compares the two when both are present.

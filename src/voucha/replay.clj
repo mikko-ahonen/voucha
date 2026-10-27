@@ -16,6 +16,7 @@
             [voucha.constraint :as constraint]
             [voucha.facts :as facts]
             [voucha.patch :as patch]
+            [voucha.handler :as handler]
             [voucha.plan :as plan]
             [voucha.repo.artifact :as artifact]
             [voucha.repo.event :as event]
@@ -110,13 +111,14 @@
               :when (not (kernel-handlers (:handler-name entry)))
               :let [ev (event/fetch conn (:triggering-event-id entry))
                     handler-sym (symbol (:handler-name entry))
-                    handler (get handlers handler-sym)]
+                    t (when ev
+                        (first (filter #(and (= (:from-state entry) (:from %))
+                                             (= (:event-type ev) (:on %))
+                                             (= handler-sym (handler/name-of %)))
+                                       (:transitions specs))))
+                    handler (when t (handler/resolve handlers t))]
               :when (and ev handler)
-              :let [t (first (filter #(and (= (:from-state entry) (:from %))
-                                           (= (:event-type ev) (:on %))
-                                           (= handler-sym (:handler %)))
-                                     (:transitions specs)))
-                    ctx (replay-context entry node-id (:node-type t) (:context-read-set entry))
+              :let [ctx (replay-context entry node-id (:node-type t) (:context-read-set entry))
                     facts* (facts/facts (:created-at entry) (:triggering-event-id entry))
                     replayed (try (plan/validate! (handler (assoc ctx :facts facts* :event ev) ev))
                                   (catch Exception e {:error (ex-message e)}))

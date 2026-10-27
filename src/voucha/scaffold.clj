@@ -66,7 +66,12 @@
    :node-types {}
    :transitions []})
 
-(def definition (profile/derive-definition fbt/definition domain))
+(def definition
+  \"The profile with the domain layered over it. The one transition this project
+  implements in code drops the profile's plan for it; every other transition
+  keeps running the profile's plan.\"
+  (update (profile/derive-definition fbt/definition domain) :transitions
+          (fn [ts] (mapv (fn [t] (if (= 'file/received (:handler t)) (dissoc t :plan) t)) ts))))
 
 (def app
   \"What `voucha dev` and `voucha verify` need: a definition, the handlers that

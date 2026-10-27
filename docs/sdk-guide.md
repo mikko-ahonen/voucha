@@ -47,6 +47,35 @@ Handlers are registered under the symbol the definition names:
 
 Every transition in the definition must have a handler, or the kernel refuses the event.
 
+## Handlers as data
+
+The handler above can be written on the transition itself, as a plan:
+
+```clojure
+{:node-type "Transaction" :from "TX_VALIDATED" :on "TransactionScreeningStart" :to "TX_SCREENING"
+ :handler 'tx/start-screening
+ :plan [[:call "screening.check" {:tx-id [:node-id] :amount [:data :amount]}]
+        [:await "TransactionScreeningCleared"]]}
+```
+
+A plan is the plan API as data: the same ops, with expressions over the node's data and the
+event's payload in place of code, and `:when`, `:if`, `:each` and `:let` for branching, loops
+over a payload collection and bindings. The target state is the transition's `:to`. The symbol
+beside it is only the name its checkpoints record; nothing needs to be registered. The full
+vocabulary is in the [definition reference](reference/definition.md#transitions).
+
+Three things follow from a handler being data. The compiler checks it without running it:
+every event it can emit, every effect it can create, every child type it can create, and
+reports a plan that could do something the definition forbids. The plan is in the artifact, so
+a change to handler logic changes the artifact id, is pinned per tree, and replays under its
+own rules. And the model checker sees exactly what the handler does, rather than every way a
+code handler might behave.
+
+Write plans by default. Where logic does not fit, call a registered pure function with
+`[:opaque 'my/predicate ...]`, which the model treats as any outcome, or keep a code handler
+for that transition. The SEPA example is written entirely as plans; the order example, in
+Java, is written as code.
+
 ## What a plan can say
 
 | Call | Effect |

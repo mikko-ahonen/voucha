@@ -7,7 +7,6 @@
             [voucha.compiler :as compiler]
             [voucha.example.batch :as app]
             [voucha.example.order :as order]
-            [voucha.plan :as plan]
             [voucha.profiles.file-batch-transaction :as fbt]
             [voucha.simulate :as sim]
             [voucha.workload :as w]))
@@ -20,6 +19,11 @@
                           opts)))
 
 (defn- root [wl] (:root-node-id (first (:files wl))))
+
+(defn- with-plan
+  "The definition with one transition's plan replaced."
+  [d handler-sym plan]
+  (update d :transitions (fn [ts] (mapv #(if (= handler-sym (:handler %)) (assoc % :plan plan) %) ts))))
 
 (deftest every-interleaving-of-a-two-rail-file-completes-with-the-expected-states
   (let [wl (small-workload 1 {})
@@ -55,10 +59,10 @@
   ;; satisfied; but this handler lands in the wait state and emits nothing, so a
   ;; transiently failing screening strands the transaction. The simulator sees
   ;; the quiescent, unfinished tree.
-  (let [broken (assoc app/handlers 'tx/screening-decide (fn [_ctx _ev] (-> (plan/plan) (plan/state "TX_SCREEN_RETRY_WAIT"))))
+  (let [broken (:specs (compiler/compile-definition (with-plan fbt/definition 'tx/screening-decide [])))
         wl (small-workload 4 {:p-screening-transient 1.0})
         r (sim/explore (sim/world-for specs wl) app/handlers (sim/workload-script wl) (root wl) {})
-        r* (sim/explore (sim/world-for specs wl) broken (sim/workload-script wl) (root wl) {})]
+        r* (sim/explore (sim/world-for broken wl) app/handlers (sim/workload-script wl) (root wl) {})]
     (is (empty? (:violations r)) "the real handler retries and the file completes")
     (is (some #(= :I11 (:property %)) (:violations r*)) "the broken handler leaves a dead tree")
     (is (some #(re-find #"TransactionScreeningFailed" (str (:path %))) (:violations r*))
@@ -69,13 +73,12 @@
   ;; commands them twice leaves a second TransactionPayCommanded for a node
   ;; already paying, which the kernel refuses: the simulator reports the
   ;; rejection, with the path to it, where a database run would only log it.
-  (let [twice (assoc app/handlers 'batch/start-paying
-                     (fn [ctx ev]
-                       (let [p ((get app/handlers 'batch/start-paying) ctx ev)
-                             children (get-in ctx [:node :local-data :children])]
-                         (reduce (fn [p id] (plan/emit-to p id "TransactionPayCommanded" {})) p children))))
+  (let [twice (:specs (compiler/compile-definition
+                       (with-plan fbt/definition 'batch/start-paying
+                         [[:each :id [:data :children] [:emit-to [:var :id] "TransactionPayCommanded"]]
+                          [:each :id [:data :children] [:emit-to [:var :id] "TransactionPayCommanded"]]])))
         wl (small-workload 5 {})
-        r (sim/explore (sim/world-for specs wl) twice (sim/workload-script wl) (root wl) {})]
+        r (sim/explore (sim/world-for twice wl) app/handlers (sim/workload-script wl) (root wl) {})]
     (is (some #(= :rejected (:property %)) (:violations r)) (pr-str (take 2 (:violations r))))
     (is (some #(re-find #"no transition from TX_(PAYING|PAY_RETRY_WAIT|COMPLETED) on TransactionPayCommanded" (:detail %)) (:violations r)))))
 

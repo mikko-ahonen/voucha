@@ -100,6 +100,13 @@
   and `--check` to run the P checker on it. Handlers are abstracted to what the definition
   declares they may do; `:creates` and `:commands` on a transition declare the children a
   handler creates and the commands it sends them. Replaces the `export-model` skeleton.
+- Handlers as data (`voucha.handler`, D17): a transition's `:plan` is its handler as a vector
+  of ops with expressions over node data and payload, interpreted by the kernel; the compiler
+  validates it without running it and derives `:effects`, `:await`, `:emit`, `:creates`,
+  `:commands` and `:timeout` from it. The SEPA example's handlers are all plans; its registry
+  is empty. A registered function under a planned transition's symbol is not called. The
+  reference model now orders an auto request among the events of the same step by id, as the
+  kernel does.
 - `:ignores` on a node type: events a state drops as ignored instead of rejecting, as a failed
   transaction does with the batch's pay command. The Java builder has `ignores(...)`.
 - `voucha simulate`: the simulator as a command. One tree from its root's first event, every
