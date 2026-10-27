@@ -119,23 +119,13 @@ Further reading: [lessons for hand-rolling a smaller state machine](docs/hand-ro
 
 ## The examples
 
-`voucha.example.order`: an order processing example. It has two levels of state: order and its line items, four
-effects, in Java (`java-src/example/OrderProfile.java` and `OrderHandlers.java`). Each order line
-reserves the stock; when line has settled, the order either charges the customer and ships, or releases what 
-was reserved and is cancelled.
+| Example | Language | What it is |
+|---|---|---|
+| [Order](docs/examples/order.md) | Java | An order and its line items: two levels, four effects, a decision state, a bounded retry. The one to read first. |
+| [SEPA instant payment](docs/examples/sepa.md) | Clojure, handlers as data | A pain.001 file through validation, screening and settlement over two rails: four levels, retries at two levels, uncertain outcomes. The fixture for most of the test suite. |
 
-<p align="center"><img src="docs/diagrams/order.svg" alt="The order example as a hierarchical state machine" width="700"></p>
-
-`voucha.profiles.file-batch-transaction` and `voucha.example.batch` are the full-size one, in
-Clojure: a SEPA credit-transfer file as a debtor bank processes it, four levels deep, with
-control-sum validation per batch, sanctions screening per transaction, and per payment attempt a
-debtor-account debit, a send over SCT Inst or SCT, and a reversal if the rail rejects. Based on 
-ISO 20022 and EPC vocabulary. The example is used as the fixture for most of the test suite.
-
-Its state diagram, four levels of nested machines, is [docs/diagrams/sepa.svg](docs/diagrams/sepa.svg).
-
-Diagrams have been generated from the compiled definitions using `voucha graph --plantuml` and rendered
-with PlantUML.
+Each page has the state diagram, generated from the compiled definition, and the commands to run
+the example, simulate every interleaving of it, and model-check it.
 
 ## Status
 
