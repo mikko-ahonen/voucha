@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/voucha-logo.png" alt="voucha" width="160"></p>
+<p align="center"><img src="docs/voucha-logo.png" alt="voucha" width="320"></p>
 
 # voucha - Transactional State Runtime
 
