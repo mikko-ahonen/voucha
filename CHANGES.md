@@ -85,8 +85,7 @@
   (`File -> Batch -> Transaction -> Attempt`): control-sum validation per batch, sanctions screening
   per transaction, and per attempt a debtor-account debit, a send over SCT Inst (asynchronous,
   status inquiry on an unknown outcome) or SCT (synchronous), and a reversal of the debit on
-  rejection. The institution-specific mechanisms the earlier example carried (bulk provisioning,
-  liquidity reservation, the FCM provider, the IP/SML rails) are gone, along with the Payment level.
+  rejection.
 - Compiler liveness checks (D14): a non-terminal state that can reach no terminal state, or an
   effect outcome no reachable transition consumes, is a compile error.
 - Simulation executor (`voucha.simulate`, D16): explores interleavings of events and effect
@@ -97,9 +96,12 @@
 - `voucha model`: a complete P model of a definition, generated from the artifact -- the
   kernel's semantics (event order per node, routing, counters, hierarchy rules, auto
   transitions, effect outcomes) with the definition's tables -- plus a driver and the specs,
-  and `--check` to run the P checker on it. Handlers are abstracted to what the definition
-  declares they may do; `:creates` and `:commands` on a transition declare the children a
-  handler creates and the commands it sends them. Replaces the `export-model` skeleton.
+  and `--check` to run the P checker on it. A transition whose handler is a plan is translated
+  exactly, over node data and payloads held as dynamic values, and the driver sends the first
+  event with the payload the run gives (`--payload`), so the tree takes its shape from the
+  data. A transition on a code handler is abstracted to what the definition declares it may
+  do; `:creates` and `:commands` declare the children such a handler creates and the commands
+  it sends them. Replaces the `export-model` skeleton.
 - Handlers as data (`voucha.handler`, D17): a transition's `:plan` is its handler as a vector
   of ops with expressions over node data and payload, interpreted by the kernel; the compiler
   validates it without running it and derives `:effects`, `:await`, `:emit`, `:creates`,

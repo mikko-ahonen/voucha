@@ -300,28 +300,33 @@
           (when (seq (:violations r)) (System/exit 1)))))))
 
 (defn cmd-model
-  "voucha model <ns/app-var> --root <Type> --event <Event> [--children Batch=2,Transaction=2]
-     [--out <dir>] [--max-repeat N] [--drop] [--check [--schedules N]]
+  "voucha model <ns/app-var> --root <Type> <id> --event <Event> [--payload <edn|file>]
+     [--children Batch=2,Transaction=2] [--out <dir>] [--max-repeat N] [--drop] [--check [--schedules N]]
 
   Write a complete P model of the definition: the kernel's semantics with the
-  definition's tables, a driver that creates one root of <Type> and sends it
-  <Event>, and the specs. `--children` says how many children a creating
-  transition makes of each type (default 1). `--drop` lets effects be lost.
-  With `--check`, compile and run the P checker (`p` on the PATH) over the
-  schedules and report; exit 1 on a bug, with the checker's trace."
+  definition's tables, every transition that is a plan translated exactly, a
+  driver that creates the root <id> of <Type> and sends it <Event> with the
+  payload, and the specs. `--children` says how many children a transition on
+  a code handler creates of each type (default 1). `--drop` lets effects be
+  lost. With `--check`, compile and run the P checker (`p` on the PATH) over
+  the schedules and report; exit 1 on a bug, with the checker's trace."
   [[app-sym & args]]
   (let [opts (parse-flags args)
         root-type (get opts "--root")
+        root-id (let [[_ _ id] (drop-while #(not= "--root" %) args)]
+                  (when (and id (not (str/starts-with? id "--"))) id))
         event (get opts "--event")]
-    (when-not (and app-sym root-type event)
-      (throw (ex-info (str "usage: voucha model <ns/app-var> --root <Type> --event <Event> "
+    (when-not (and app-sym root-type root-id event)
+      (throw (ex-info (str "usage: voucha model <ns/app-var> --root <Type> <id> --event <Event> [--payload <edn|file>] "
                            "[--children T=n,...] [--out <dir>] [--max-repeat N] [--drop] [--check [--schedules N]]")
                       {:type ::usage})))
     (let [artifact (compiler/compile-definition (load-definition app-sym))
           children (into {} (for [kv (str/split (or (get opts "--children") "") #",") :when (seq kv)
                                   :let [[t n] (str/split kv #"=")]]
                               [t (or (some-> n parse-long) 1)]))
-          config {:root-type root-type :first-event event :children children
+          config {:root-type root-type :root-id root-id :first-event event
+                  :first-payload (or (read-payload (get opts "--payload")) {})
+                  :children children
                   :max-repeat (or (some-> (get opts "--max-repeat") parse-long) 3)
                   :allow-drop (boolean (get opts "--drop"))}
           name* (model-p/project-name (:specs artifact))

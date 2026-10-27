@@ -11,8 +11,13 @@
             [voucha.profiles.file-batch-transaction :as fbt]))
 
 (def ^:private sepa (compiler/compile-definition fbt/definition))
-(def ^:private sepa-config {:root-type "File" :first-event "FileReceived"
-                            :children {"Batch" 1 "Transaction" 2 "Attempt" 1} :max-repeat 3 :allow-drop false})
+(def ^:private sepa-file
+  {:name "f.pain"
+   :batches [{:batch-id "B1" :control-sum 300 :count 2
+              :transactions [{:tx-id "B1-T1" :amount 100 :payment-type "INST"}
+                             {:tx-id "B1-T2" :amount 200 :payment-type "SCT"}]}]})
+(def ^:private sepa-config {:root-type "File" :root-id "F1" :first-event "FileReceived" :first-payload sepa-file
+                            :children {} :max-repeat 3 :allow-drop false})
 
 (defn- p-installed? []
   (some #(.canExecute (io/file % "p")) (str/split (System/getenv "PATH") #":")))
@@ -33,14 +38,21 @@
       (is (re-find #"cm \+= \(0, E_TransactionStartCommanded\);" kernel) "and commands them")
       (is (re-find #"em \+= \(1, E_TransactionGaveUp\);" kernel) "the give-up event is the last alternative")
       (is (str/includes? kernel "isAuto = true") "auto transitions are marked"))
+    (testing "plans are translated, not abstracted"
+      (is (str/includes? kernel "hasPlan = true"))
+      (is (str/includes? kernel "SumField(Get(payload, \"transactions\"), \"amount\")") "the control-sum check")
+      (is (str/includes? kernel "NewNode(NT_Transaction, node, ToStr(Get(v_t, \"tx-id\")));") "children from the records")
+      (is (str/includes? kernel "if (Lt(Or2(Get(d0, \"attempts\"), 0), 3))") "the bounded retry")
+      (is (str/includes? kernel "EnqueueTo(ToStr(v_id), E_TransactionPayCommanded, node, EmptyMap());") "commands to each child"))
     (testing "the tables the kernel enforces"
       (is (str/includes? kernel "ignores += (sizeof(ignores), (ntype = NT_Transaction, nstate = S_Transaction_TX_FAILED, evt = E_TransactionPayCommanded));"))
       (is (str/includes? kernel "routes += (sizeof(routes), (evt = E_BatchSettled, fromType = NT_Batch, toType = NT_File, ignoreUnsat = true));"))
       (is (str/includes? kernel "cname = \"tx-ready\""))
       (is (str/includes? kernel "allowed += (sizeof(allowed), (ntype = NT_File, pstate = S_File_FILE_COMPLETED, childType = NT_Batch")))
-    (testing "the driver is the run configuration"
-      (is (str/includes? driver "cc[NT_Transaction] = 2;"))
-      (is (str/includes? driver "rootType = NT_File, firstEvent = E_FileReceived"))
+    (testing "the driver is the run configuration, payload included"
+      (is (str/includes? driver "rootType = NT_File, rootId = \"F1\", firstEvent = E_FileReceived"))
+      (is (str/includes? driver "[\"control-sum\"] = 300;"))
+      (is (str/includes? driver "[\"tx-id\"] = \"B1-T2\";"))
       (is (str/includes? driver "maxRepeat = 3, allowDrop = false")))
     (is (= files (model-p/generate sepa sepa-config)) "deterministic")
     (is (str/includes? kernel (:artifact-id sepa)) "stamped with the artifact it came from")))
@@ -54,7 +66,8 @@
     (println "  [skip] P toolchain not on PATH; the model is generated but not checked")
     (let [dir (str "tmp/model-test/order-" (System/nanoTime))
           artifact (compiler/compile-definition order/definition)
-          files (model-p/generate artifact {:root-type "Order" :first-event "OrderPlaced"
+          files (model-p/generate artifact {:root-type "Order" :root-id "O1" :first-event "OrderPlaced"
+                                            :first-payload {:customer "C-9" :items [{:item-id "L1" :qty 1 :price 5}]}
                                             :children {"Item" 2} :max-repeat 2 :allow-drop false})]
       (model-p/write! dir files)
       (let [r (model-p/check! dir (model-p/project-name (:specs artifact)) {:schedules 100})]
@@ -73,4 +86,4 @@
       (let [r (model-p/check! dir (model-p/project-name (:specs flawed)) {:schedules 300})]
         (is (false? (:ok? r)))
         (is (pos? (or (:bugs r) 0)))
-        (is (re-find #"rejected: Transaction \d+ has no transition from TX_FAILED on TransactionPayCommanded" (str (:trace r))))))))
+        (is (re-find #"rejected: Transaction \S+ has no transition from TX_FAILED on TransactionPayCommanded" (str (:trace r))))))))

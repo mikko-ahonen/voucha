@@ -3,6 +3,10 @@
 Plan, 2026-10-27. Realises D17 and completes D15. Clojure first; the Java extractor is a later
 phase. Phase A implemented 2026-10-27: `voucha.handler`, `:plan` on transitions, compiler
 validation and derivation, dispatch in kernel, model and replay, the SEPA example as plans.
+Phase B implemented 2026-10-27: the P model translates plans exactly over dynamic values
+(section 6 chose typed tuples from schemas; dynamic `map[string, any]` values proved simpler and
+need no schemas, so schemas are deferred to the contracts phase), the driver takes the first
+event's payload, and the abstraction remains for code handlers only.
 
 ## 1. Goal
 

@@ -53,8 +53,7 @@ counters.
   policy: a send whose outcome is unknown is asked about, never resent.
 - **Hierarchy rules.** A transaction pays only under a processing batch; an attempt runs only
   under a paying transaction; a failed transaction ignores a late pay command.
-- **Terminology.** ISO 20022 and EPC vocabulary throughout; the previous customer-specific
-  rails and provisioning steps were removed for the public example.
+- **Terminology.** ISO 20022 and EPC vocabulary throughout.
 
 ## Try it
 
@@ -71,6 +70,5 @@ Every interleaving of a small file, in memory, and the P model of the definition
 
 ```bash
 bin/voucha simulate voucha.example.batch/app --root File F1 --event FileReceived --payload file.edn
-bin/voucha model voucha.example.batch/app --root File --event FileReceived \
-    --children Batch=1,Transaction=2 --check
+bin/voucha model voucha.example.batch/app --root File F1 --event FileReceived --payload file.edn --check
 ```

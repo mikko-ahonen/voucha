@@ -11,22 +11,26 @@
   transitions with their guards, counters, `:child-states-allowed`, `:ignores`,
   routing and effect specs.
 
-  Handlers are code and are not in the artifact, so the model takes what the
-  definition declares a handler may do, and lets the checker try every way of
-  doing it: a transition moves to its `:to`, creates every effect it declares,
-  creates the children its `:creates` names (as many as the run's
-  `--children` says), sends its `:commands` to those children (or to every
-  child, when it creates none), and emits one of its `:emit` events, routed
-  upward when a routing rule says so and to the node itself otherwise. A
-  transition fired more than `max-repeat` times on one node emits only the last
-  of its alternatives, which bounds retry loops; declare the give-up event last.
+  A transition that carries a `:plan` (docs/design/handler-ir.md) is translated
+  exactly: its ops become a P function over the node's data and the event's
+  payload, both held as dynamic values (`map[string, any]`), so the model does
+  what the handler does. A transition on a code handler is abstracted to what
+  the definition declares it may do, and the checker tries every way of doing
+  it: it moves to its `:to`, creates every effect it declares, creates the
+  children its `:creates` names (as many as the run's `--children` says), sends
+  its `:commands` to those children (or to every child, when it creates none),
+  and emits one of its `:emit` events; fired more than `max-repeat` times on
+  one node it emits only the last alternative, which bounds retry loops.
+
+  The driver creates the root and sends it the first event with the payload the
+  run gives, so the tree takes its shape from the data, as in production.
 
   What the checker reports as bugs: an event the kernel would reject (no
   transition, a hierarchy rule that fails and is not declared ignorable, a child
-  state the parent forbids); a node that moves after reaching a terminal state;
-  a tree in which nothing can move while the root is not terminal. With
-  `allow-drop`, an effect may also be lost, which an effect or transition
-  timeout recovers from and anything else does not."
+  state the parent forbids, an emit to a node that does not exist); a node that
+  moves after reaching a terminal state; a tree in which nothing can move while
+  the root is not terminal. With `allow-drop`, an effect may also be lost, which
+  an effect or transition timeout recovers from and anything else does not."
   (:require [clojure.string :as str]))
 
 ;; --- identifiers ----------------------------------------------------------------
@@ -80,16 +84,16 @@
                      (long (or (:value c) 0))
                      (p-bool (= :subtree (:scope c))))])))
 
-(defn- transition-lines [specs eidx {:keys [node-type from on to auto effects emit creates commands requires timeout]}]
+(defn- transition-lines [specs eidx {:keys [node-type from on to auto effects emit creates commands requires timeout plan]}]
   (concat (seq-lines "el" "int" (map eidx effects))
           (seq-lines "em" "tEvent" (map event-id emit))
           (seq-lines "sp" "tNodeType" (map type-id creates))
           (seq-lines "cm" "tEvent" (map event-id commands))
           ["gl = default(seq[tGuard]);"]
           (mapcat #(guard-lines specs node-type %) requires)
-          [(format "trs += (sizeof(trs), (ntype = %s, src = %s, evt = %s, dst = %s, isAuto = %s, effects = el, emits = em, spawns = sp, cmds = cm, guards = gl, timeoutEvt = %s));"
+          [(format "trs += (sizeof(trs), (ntype = %s, src = %s, evt = %s, dst = %s, isAuto = %s, hasPlan = %s, effects = el, emits = em, spawns = sp, cmds = cm, guards = gl, timeoutEvt = %s));"
                    (type-id node-type) (state-id node-type from) (event-id on) (state-id node-type to)
-                   (p-bool auto) (if-let [e (:event timeout)] (event-id e) "E_NONE"))]))
+                   (p-bool auto) (p-bool (some? plan)) (if-let [e (:event timeout)] (event-id e) "E_NONE"))]))
 
 (defn- load-tables [specs]
   (let [eidx (effect-index specs)
@@ -137,6 +141,209 @@
          (name-fun "StateName" "tState" states)
          (name-fun "EventName" "tEvent" (map (fn [e] [(event-id e) e]) events)))))
 
+;; --- plans: the IR translated to P ---------------------------------------------------
+
+(def ^:private max-map-arity 12)
+
+(defn- map-call
+  "A `MapN(k, v, ...)` call building a dynamic map from key-expression pairs."
+  [pairs]
+  (when (> (count pairs) max-map-arity)
+    (throw (ex-info (str "a map in a plan may have at most " max-map-arity " keys") {:type ::unsupported})))
+  (if (empty? pairs)
+    "EmptyMap()"
+    (format "Map%d(%s)" (count pairs) (str/join ", " (mapcat (fn [[k v]] [(p-str (name k)) v]) pairs)))))
+
+(declare expr->p)
+
+(defn- get-chain [base ks] (reduce (fn [acc k] (format "Get(%s, %s)" acc (p-str (name k)))) base ks))
+
+(def ^:private bool-ops #{:= :< :<= :> :>= :and :not :nil? :opaque})
+
+(defn- cond->p
+  "An expression in a condition: a bool."
+  [x]
+  (if (and (vector? x) (bool-ops (first x)))
+    (expr->p x)
+    (format "Truthy(%s)" (expr->p x))))
+
+(defn- expr->p
+  "A plan expression as a P expression. Values are dynamic (`any`); the
+  comparison and logic forms yield `bool`, the arithmetic forms `int`."
+  [x]
+  (cond
+    (vector? x)
+    (let [[op & args] x
+          a (fn [i] (expr->p (nth args i)))]
+      (case op
+        :data (get-chain "d0" args)
+        :payload (get-chain "payload" args)
+        :node-id "node"
+        :counter (format "CounterValue(node, %s)" (p-str (name (first args))))
+        :var (str "v_" (ident (name (first args))))
+        :get (format "Get(%s, %s)" (a 0) (p-str (name (second args))))
+        :select (let [e (a 0)] (map-call (map (fn [k] [k (format "Get(%s, %s)" e (p-str (name k)))]) (second args))))
+        :count (format "Count(%s)" (a 0))
+        :sum (format "SumField(%s, %s)" (a 0) (p-str (name (second args))))
+        :map (format "MapField(%s, %s)" (a 0) (p-str (name (second args))))
+        :+ (format "(ToInt(%s) + ToInt(%s))" (a 0) (a 1))
+        :- (format "(ToInt(%s) - ToInt(%s))" (a 0) (a 1))
+        :str (format "format(%s, %s)" (p-str (apply str (map #(str "{" % "}") (range (count args)))))
+                     (str/join ", " (map expr->p args)))
+        := (format "(%s == %s)" (a 0) (a 1))
+        :< (format "Lt(%s, %s)" (a 0) (a 1))
+        :<= (format "Le(%s, %s)" (a 0) (a 1))
+        :> (format "Gt(%s, %s)" (a 0) (a 1))
+        :>= (format "Ge(%s, %s)" (a 0) (a 1))
+        :and (str "(" (str/join " && " (map cond->p args)) ")")
+        :or (reduce (fn [acc e] (format "Or2(%s, %s)" e acc)) (expr->p (last args)) (map expr->p (reverse (butlast args))))
+        :not (format "(!%s)" (cond->p (first args)))
+        :nil? (format "(%s == null)" (a 0))
+        :opaque "$"
+        (throw (ex-info (str "unknown expression " op) {:type ::unsupported :expr x}))))
+    (map? x) (map-call (map (fn [[k v]] [k (expr->p v)]) x))
+    (string? x) (p-str x)
+    (nil? x) "null"
+    (boolean? x) (p-bool x)
+    (number? x) (str (long x))
+    :else (throw (ex-info (str "literal not modelled: " (pr-str x)) {:type ::unsupported}))))
+
+(defn- payload->p
+  "A payload expression as a typed map: a map literal or a :select build one;
+  any other expression is a dynamic value cast to a map."
+  [m]
+  (cond
+    (nil? m) "EmptyMap()"
+    (map? m) (expr->p m)
+    (and (vector? m) (= :select (first m))) (expr->p m)
+    :else (format "ToMap(%s)" (expr->p m))))
+
+(defn- ops->p
+  "Statements for a plan's ops. `temps` collects the locals the function needs."
+  [ops eidx temps pad]
+  (str/join
+   (for [[kind & args :as op] ops]
+     (case kind
+       :set (let [[path e] args]
+              (case (count path)
+                1 (format "%snodeData[node] = SetIn1(nodeData[node], %s, %s);\n" pad (p-str (name (first path))) (expr->p e))
+                2 (format "%snodeData[node] = SetIn2(nodeData[node], %s, %s, %s);\n" pad (p-str (name (first path))) (p-str (name (second path))) (expr->p e))
+                (throw (ex-info "a :set path deeper than two keys is not modelled" {:type ::unsupported :op op}))))
+       :inc (let [[path e] args]
+              (when (not= 1 (count path)) (throw (ex-info "an :inc path deeper than one key is not modelled" {:type ::unsupported :op op})))
+              (format "%snodeData[node] = SetIn1(nodeData[node], %s, ToInt(Get(nodeData[node], %s)) + ToInt(%s));\n"
+                      pad (p-str (name (first path))) (p-str (name (first path))) (expr->p e)))
+       (:call :store) (format "%sAddEffect(node, %d, ti);\n" pad (eidx (first args)))
+       :await (format "%s// awaits %s\n" pad (first args))
+       :timeout (format "%s// arms a timeout: %s, in the transition's table\n" pad (second args))
+       :emit (format "%sEmit(node, %s, %s);\n" pad (event-id (first args)) (payload->p (second args)))
+       :emit-to (let [[target event payload] args]
+                  (if (= :self target)
+                    (format "%sEnqueue(node, %s, false, node, nodeType[node], %s);\n" pad (event-id event) (payload->p payload))
+                    (format "%sEnqueueTo(ToStr(%s), %s, node, %s);\n" pad (expr->p target) (event-id event) (payload->p payload))))
+       :child (format "%sNewNode(%s, node, ToStr(%s));\n" pad (type-id (second args)) (expr->p (first args)))
+       :each (let [[sym coll & body] args
+                   n (count (swap! temps conj (str "v_" (ident (name sym)))))
+                   s (str "s_" n) i (str "i_" n)]
+               (swap! temps conj s i)
+               (str (format "%s%s = ToSeq(%s);\n%s%s = 0;\n%swhile (%s < sizeof(%s)) {\n" pad s (expr->p coll) pad i pad i s)
+                    (format "%s  v_%s = %s[%s];\n" pad (ident (name sym)) s i)
+                    (ops->p (vec body) eidx temps (str pad "  "))
+                    (format "%s  %s = %s + 1;\n%s}\n" pad i i pad)))
+       :let (let [[bindings & body] args]
+              (str (str/join (for [[sym e] bindings]
+                               (do (swap! temps conj (str "v_" (ident (name sym))))
+                                   (format "%sv_%s = %s;\n" pad (ident (name sym)) (expr->p e)))))
+                   (ops->p (vec body) eidx temps pad)))
+       :when (let [[c & body] args]
+               (str (format "%sif (%s) {\n" pad (cond->p c))
+                    (ops->p (vec body) eidx temps (str pad "  "))
+                    (format "%s}\n" pad)))
+       :if (let [[c then else] args]
+             (str (format "%sif (%s) {\n" pad (cond->p c))
+                  (ops->p then eidx temps (str pad "  "))
+                  (format "%s} else {\n" pad)
+                  (ops->p else eidx temps (str pad "  "))
+                  (format "%s}\n" pad)))
+       (throw (ex-info (str "unknown op " kind) {:type ::unsupported :op op}))))))
+
+(defn- plan-fun
+  "A P function for one planned transition, index `ti`."
+  [eidx ti t]
+  (let [temps (atom [])
+        body (ops->p (:plan t) eidx temps "    ")
+        decls (for [v (distinct @temps)]
+                (format "    var %s: %s;\n" v (cond (str/starts-with? v "s_") "seq[any]" (str/starts-with? v "i_") "int" :else "any")))]
+    (str (format "  // %s.%s -on %s-> %s\n" (:node-type t) (:from t) (:on t) (:to t))
+         (format "  fun Plan_%d(node: string, payload: map[string, any], ti: int) {\n" ti)
+         "    var d0: map[string, any];\n"
+         (str/join decls)
+         "    d0 = nodeData[node];\n"
+         body
+         "  }\n")))
+
+(defn- plan-funs [specs]
+  (let [eidx (effect-index specs)
+        planned (keep-indexed (fn [i t] (when (:plan t) [i t])) (:transitions specs))]
+    (str (str/join "\n" (map (fn [[i t]] (plan-fun eidx i t)) planned))
+         "\n  fun RunPlan(ti: int, node: string, payload: map[string, any]) {\n"
+         (str/join (map (fn [[i _]] (format "    if (ti == %d) { Plan_%d(node, payload, ti); return; }\n" i i)) planned))
+         "    assert false, format(\"no plan for transition {0}\", ti);\n  }\n")))
+
+(defn- helpers-source []
+  (str "
+// --- dynamic values: node data and payloads are maps of any, as in the kernel ---
+
+fun EmptyMap(): map[string, any] { var m: map[string, any]; return m; }
+fun Get(m: any, k: string): any {
+  var mm: map[string, any];
+  if (m == null) return null;
+  mm = m as map[string, any];
+  if (k in mm) return mm[k];
+  return null;
+}
+fun Truthy(v: any): bool {
+  if (v == null) return false;
+  if (v == false) return false;
+  return true;
+}
+fun Or2(a: any, b: any): any { if (Truthy(a)) return a; return b; }
+fun ToInt(v: any): int { if (v == null) return 0; return v as int; }
+fun ToStr(v: any): string { if (v == null) return \"\"; return format(\"{0}\", v); }
+fun ToSeq(v: any): seq[any] { var e: seq[any]; if (v == null) return e; return v as seq[any]; }
+fun ToMap(v: any): map[string, any] { var e: map[string, any]; if (v == null) return e; return v as map[string, any]; }
+fun Count(v: any): int { return sizeof(ToSeq(v)); }
+fun Lt(a: any, b: any): bool { if (a == null || b == null) return false; return (a as int) < (b as int); }
+fun Le(a: any, b: any): bool { if (a == null || b == null) return false; return (a as int) <= (b as int); }
+fun Gt(a: any, b: any): bool { if (a == null || b == null) return false; return (a as int) > (b as int); }
+fun Ge(a: any, b: any): bool { if (a == null || b == null) return false; return (a as int) >= (b as int); }
+fun SumField(v: any, k: string): int {
+  var s: seq[any]; var i: int; var t: int;
+  s = ToSeq(v); i = 0; t = 0;
+  while (i < sizeof(s)) { t = t + ToInt(Get(s[i], k)); i = i + 1; }
+  return t;
+}
+fun MapField(v: any, k: string): seq[any] {
+  var s: seq[any]; var r: seq[any]; var i: int;
+  s = ToSeq(v); i = 0;
+  while (i < sizeof(s)) { r += (sizeof(r), Get(s[i], k)); i = i + 1; }
+  return r;
+}
+fun SetIn1(m: map[string, any], k: string, v: any): map[string, any] { m[k] = v; return m; }
+fun SetIn2(m: map[string, any], k1: string, k2: string, v: any): map[string, any] {
+  var inner: map[string, any];
+  if (k1 in m && m[k1] != null) { inner = m[k1] as map[string, any]; }
+  inner[k2] = v;
+  m[k1] = inner;
+  return m;
+}
+"
+       (str/join (for [n (range 1 (inc max-map-arity))]
+                   (str "fun Map" n "(" (str/join ", " (for [i (range n)] (format "k%d: string, v%d: any" i i))) "): map[string, any] {\n"
+                        "  var m: map[string, any];\n"
+                        (str/join (for [i (range n)] (format "  m[k%d] = v%d;\n" i i)))
+                        "  return m;\n}\n")))))
+
 ;; --- the runtime: the reference model, in P -------------------------------------------
 
 (def ^:private preamble "
@@ -145,7 +352,7 @@ enum tEffectStatus { ES_CREATED, ES_DISPATCHED, ES_COMPLETED, ES_FAILED, ES_CANC
 
 type tGuard = (ckind: tConstraintKind, ntype: tNodeType, allowed: seq[tState], forbidden: seq[tState],
                cname: string, cop: string, cvalue: int, cnames: seq[string], subtree: bool);
-type tTransition = (ntype: tNodeType, src: tState, evt: tEvent, dst: tState, isAuto: bool,
+type tTransition = (ntype: tNodeType, src: tState, evt: tEvent, dst: tState, isAuto: bool, hasPlan: bool,
                     effects: seq[int], emits: seq[tEvent], spawns: seq[tNodeType], cmds: seq[tEvent],
                     guards: seq[tGuard], timeoutEvt: tEvent);
 type tCounter = (ntype: tNodeType, cname: string, childType: tNodeType, states: seq[tState]);
@@ -153,13 +360,14 @@ type tAllowed = (ntype: tNodeType, pstate: tState, childType: tNodeType, states:
 type tIgnore = (ntype: tNodeType, nstate: tState, evt: tEvent);
 type tRoute = (evt: tEvent, fromType: tNodeType, toType: tNodeType, ignoreUnsat: bool);
 type tEffectSpec = (ename: string, dispatchEvent: tEvent, completionEvent: tEvent, failureEvent: tEvent, timeoutEvt: tEvent);
-type tQueued = (qid: int, target: int, evt: tEvent, isAuto: bool, source: int, sourceType: tNodeType);
-type tEffect = (eid: int, owner: int, especRef: int, status: tEffectStatus, timeoutEvt: tEvent);
-type tConfig = (rootType: tNodeType, firstEvent: tEvent, childCount: map[tNodeType, int], maxRepeat: int, allowDrop: bool);
+type tQueued = (qid: int, target: string, evt: tEvent, isAuto: bool, source: string, sourceType: tNodeType, payload: map[string, any]);
+type tEffect = (eid: int, owner: string, especRef: int, status: tEffectStatus, timeoutEvt: tEvent);
+type tConfig = (rootType: tNodeType, rootId: string, firstEvent: tEvent, firstPayload: map[string, any],
+                childCount: map[tNodeType, int], maxRepeat: int, allowDrop: bool);
 
 event eStep;
 event eAllDone;
-event eTransitioned: (node: int, nstate: tState, isTerminal: bool);
+event eTransitioned: (node: string, nstate: tState, isTerminal: bool);
 ")
 
 (def ^:private kernel-head "
@@ -174,25 +382,25 @@ machine Kernel {
   var initialOf: map[tNodeType, tState];
   var terminal: map[tState, bool];
 
-  var nodeType: map[int, tNodeType];
-  var nodeState: map[int, tState];
-  var nodeParent: map[int, int];
-  var nodeIds: seq[int];
-  var nextNode: int;
+  var nodeType: map[string, tNodeType];
+  var nodeState: map[string, tState];
+  var nodeParent: map[string, string];
+  var nodeData: map[string, map[string, any]];
+  var nodeIds: seq[string];
+  var created: seq[string];
   var queue: seq[tQueued];
   var nextQ: int;
   var effects: seq[tEffect];
-  var fired: map[int, int];
-  var root: int;
+  var fired: map[string, int];
+  var root: string;
 
   start state Init {
     entry (c: tConfig) {
       cfg = c;
       LoadTables();
-      nextNode = 1;
       nextQ = 1;
-      root = NewNode(cfg.rootType, -1);
-      Enqueue(root, cfg.firstEvent, false, -1, NT_NONE);
+      root = NewNode(cfg.rootType, \"\", cfg.rootId);
+      Enqueue(root, cfg.firstEvent, false, \"\", NT_NONE, cfg.firstPayload);
       send this, eStep;
       goto Running;
     }
@@ -279,26 +487,24 @@ machine Kernel {
                              TypeName(nt), q.target, StateName(st), EventName(q.evt));
       }
     }
-    Apply(q.target, ti);
+    Apply(q.target, ti, q.payload);
   }
 
-  fun Apply(node: int, ti: int) {
+  fun Apply(node: string, ti: int, payload: map[string, any]) {
     var t: tTransition;
-    var parent: int;
-    var created: seq[int];
-    var cmdTargets: seq[int];
+    var parent: string;
+    var cmdTargets: seq[string];
     var i: int;
     var j: int;
-    var k: int;
     var n: int;
-    var c: int;
+    var c: string;
     var ev: tEvent;
     var isTerm: bool;
-    var key: int;
+    var key: string;
     var e: tEffect;
     t = trs[ti];
     parent = nodeParent[node];
-    key = node * 1000 + ti;
+    key = format(\"{0}#{1}\", node, ti);
     if (!(key in fired)) { fired[key] = 0; }
     fired[key] = fired[key] + 1;
     assert ParentAllows(parent, nodeType[node], t.dst),
@@ -318,73 +524,84 @@ machine Kernel {
         i = i + 1;
       }
     }
-    // children the handler creates: as many of each type as the run says
-    i = 0;
-    while (i < sizeof(t.spawns)) {
-      n = 1;
-      if (t.spawns[i] in cfg.childCount) { n = cfg.childCount[t.spawns[i]]; }
-      j = 0;
-      while (j < n) {
-        c = NewNode(t.spawns[i], node);
-        created += (sizeof(created), c);
-        j = j + 1;
+    created = default(seq[string]);
+    if (t.hasPlan) {
+      // the handler is data: run it
+      RunPlan(ti, node, payload);
+    } else {
+      // the handler is code: everything the definition says it may do
+      i = 0;
+      while (i < sizeof(t.spawns)) {
+        n = 1;
+        if (t.spawns[i] in cfg.childCount) { n = cfg.childCount[t.spawns[i]]; }
+        j = 0;
+        while (j < n) {
+          c = NewNode(t.spawns[i], node, format(\"{0}-{1}{2}\", node, TypeName(t.spawns[i]), j));
+          j = j + 1;
+        }
+        i = i + 1;
       }
-      i = i + 1;
-    }
-    // commands: to the children just created, or else to every child
-    if (sizeof(created) > 0) { cmdTargets = created; } else { cmdTargets = ChildrenOf(node); }
-    i = 0;
-    while (i < sizeof(t.cmds)) {
-      j = 0;
-      while (j < sizeof(cmdTargets)) {
-        Enqueue(cmdTargets[j], t.cmds[i], false, node, nodeType[node]);
-        j = j + 1;
+      if (sizeof(created) > 0) { cmdTargets = created; } else { cmdTargets = ChildrenOf(node); }
+      i = 0;
+      while (i < sizeof(t.cmds)) {
+        j = 0;
+        while (j < sizeof(cmdTargets)) {
+          Enqueue(cmdTargets[j], t.cmds[i], false, node, nodeType[node], EmptyMap());
+          j = j + 1;
+        }
+        i = i + 1;
       }
-      i = i + 1;
-    }
-    // effects the transition creates
-    i = 0;
-    while (i < sizeof(t.effects)) {
-      ev = especs[t.effects[i]].timeoutEvt;
-      if (ev == E_NONE) { ev = t.timeoutEvt; }
-      effects += (sizeof(effects), (eid = sizeof(effects), owner = node, especRef = t.effects[i], status = ES_CREATED, timeoutEvt = ev));
-      i = i + 1;
-    }
-    // one of the events the handler may emit; after maxRepeat firings, the last
-    if (sizeof(t.emits) > 0) {
-      if (fired[key] > cfg.maxRepeat) { ev = t.emits[sizeof(t.emits) - 1]; }
-      else { ev = choose(t.emits); }
-      Emit(node, ev);
+      i = 0;
+      while (i < sizeof(t.effects)) { AddEffect(node, t.effects[i], ti); i = i + 1; }
+      if (sizeof(t.emits) > 0) {
+        if (fired[key] > cfg.maxRepeat) { ev = t.emits[sizeof(t.emits) - 1]; }
+        else { ev = choose(t.emits); }
+        Emit(node, ev, EmptyMap());
+      }
     }
     FireAuto(node);
     i = 0;
     while (i < sizeof(created)) { FireAuto(created[i]); i = i + 1; }
   }
 
+  fun AddEffect(node: string, especRef: int, ti: int) {
+    var ev: tEvent;
+    ev = especs[especRef].timeoutEvt;
+    if (ev == E_NONE) { ev = trs[ti].timeoutEvt; }
+    effects += (sizeof(effects), (eid = sizeof(effects), owner = node, especRef = especRef, status = ES_CREATED, timeoutEvt = ev));
+  }
+
   // An emitted event goes up to the nearest ancestor its routing rule names, or
   // to the node itself when no rule routes it.
-  fun Emit(node: int, ev: tEvent) {
+  fun Emit(node: string, ev: tEvent, payload: map[string, any]) {
     var r: int;
-    var target: int;
+    var target: string;
     r = RouteFor(ev, nodeType[node]);
-    if (r < 0) { Enqueue(node, ev, false, node, nodeType[node]); return; }
+    if (r < 0) { Enqueue(node, ev, false, node, nodeType[node], payload); return; }
     target = Ancestor(node, routes[r].toType);
-    if (target < 0) {
+    if (target == \"\") {
       assert routes[r].ignoreUnsat, format(\"{0} from {1} {2} has no {3} ancestor to go to\",
                                            EventName(ev), TypeName(nodeType[node]), node, TypeName(routes[r].toType));
       return;
     }
-    Enqueue(target, ev, false, node, nodeType[node]);
+    Enqueue(target, ev, false, node, nodeType[node], payload);
   }
 
-  fun Enqueue(target: int, ev: tEvent, isAuto: bool, source: int, sourceType: tNodeType) {
-    queue += (sizeof(queue), (qid = nextQ, target = target, evt = ev, isAuto = isAuto, source = source, sourceType = sourceType));
+  // A command to a node by id: the node must exist, as the kernel's plan validation requires.
+  fun EnqueueTo(target: string, ev: tEvent, source: string, payload: map[string, any]) {
+    assert target in nodeType, format(\"{0} {1} emits {2} to {3}, which does not exist\",
+                                      TypeName(nodeType[source]), source, EventName(ev), target);
+    Enqueue(target, ev, false, source, nodeType[source], payload);
+  }
+
+  fun Enqueue(target: string, ev: tEvent, isAuto: bool, source: string, sourceType: tNodeType, payload: map[string, any]) {
+    queue += (sizeof(queue), (qid = nextQ, target = target, evt = ev, isAuto = isAuto, source = source, sourceType = sourceType, payload = payload));
     nextQ = nextQ + 1;
   }
 
   // A state's auto transitions fire on entry: one request to decide, kept
   // pending per node, re-decided when it is processed.
-  fun FireAuto(node: int) {
+  fun FireAuto(node: string) {
     var ti: int;
     var i: int;
     ti = DecideAuto(node);
@@ -394,10 +611,10 @@ machine Kernel {
       if (queue[i].target == node && queue[i].isAuto) { return; }
       i = i + 1;
     }
-    Enqueue(node, trs[ti].evt, true, node, nodeType[node]);
+    Enqueue(node, trs[ti].evt, true, node, nodeType[node], EmptyMap());
   }
 
-  fun DecideAuto(node: int): int {
+  fun DecideAuto(node: string): int {
     var i: int;
     i = 0;
     while (i < sizeof(trs)) {
@@ -446,7 +663,7 @@ machine Kernel {
 
   // --- hierarchy rules ---
 
-  fun GuardsHold(ti: int, node: int): bool {
+  fun GuardsHold(ti: int, node: string): bool {
     var i: int;
     i = 0;
     while (i < sizeof(trs[ti].guards)) {
@@ -456,15 +673,15 @@ machine Kernel {
     return true;
   }
 
-  fun GuardHolds(g: tGuard, node: int): bool {
-    var other: int;
+  fun GuardHolds(g: tGuard, node: string): bool {
+    var other: string;
     var st: tState;
     var v: int;
     var total: int;
     var i: int;
     if (g.ckind == CK_PARENT_STATE || g.ckind == CK_ANCESTOR_STATE) {
       if (g.ckind == CK_PARENT_STATE) { other = nodeParent[node]; } else { other = Ancestor(node, g.ntype); }
-      if (other < 0) { return false; }
+      if (other == \"\") { return false; }
       st = nodeState[other];
       if (sizeof(g.allowed) > 0 && !(st in g.allowed)) { return false; }
       if (sizeof(g.forbidden) > 0 && (st in g.forbidden)) { return false; }
@@ -493,11 +710,11 @@ machine Kernel {
   }
 
   // Counters are current membership: how many children sit in the counted states.
-  fun CounterValue(node: int, cname: string): int {
+  fun CounterValue(node: string, cname: string): int {
     var i: int;
     var j: int;
     var v: int;
-    var kids: seq[int];
+    var kids: seq[string];
     v = 0;
     i = 0;
     while (i < sizeof(counters)) {
@@ -514,9 +731,9 @@ machine Kernel {
     return v;
   }
 
-  fun ParentAllows(parent: int, childType: tNodeType, childState: tState): bool {
+  fun ParentAllows(parent: string, childType: tNodeType, childState: tState): bool {
     var i: int;
-    if (parent < 0) { return true; }
+    if (parent == \"\") { return true; }
     i = 0;
     while (i < sizeof(allowed)) {
       if (allowed[i].ntype == nodeType[parent] && allowed[i].pstate == nodeState[parent] && allowed[i].childType == childType) {
@@ -527,7 +744,7 @@ machine Kernel {
     return true;
   }
 
-  fun LiveEffects(node: int, subtree: bool): int {
+  fun LiveEffects(node: string, subtree: bool): int {
     var i: int;
     var n: int;
     n = 0;
@@ -542,20 +759,20 @@ machine Kernel {
 
   // --- the tree ---
 
-  fun NewNode(nt: tNodeType, parent: int): int {
-    var id: int;
-    id = nextNode;
-    nextNode = nextNode + 1;
+  fun NewNode(nt: tNodeType, parent: string, id: string): string {
+    assert !(id in nodeType), format(\"node id {0} created twice\", id);
     nodeType[id] = nt;
     nodeState[id] = initialOf[nt];
     nodeParent[id] = parent;
+    nodeData[id] = EmptyMap();
     nodeIds += (sizeof(nodeIds), id);
+    created += (sizeof(created), id);
     return id;
   }
 
-  fun ChildrenOf(node: int): seq[int] {
+  fun ChildrenOf(node: string): seq[string] {
     var i: int;
-    var kids: seq[int];
+    var kids: seq[string];
     i = 0;
     while (i < sizeof(nodeIds)) {
       if (nodeParent[nodeIds[i]] == node) { kids += (sizeof(kids), nodeIds[i]); }
@@ -564,20 +781,20 @@ machine Kernel {
     return kids;
   }
 
-  fun Ancestor(node: int, nt: tNodeType): int {
-    var a: int;
+  fun Ancestor(node: string, nt: tNodeType): string {
+    var a: string;
     a = nodeParent[node];
-    while (a >= 0) {
+    while (a != \"\") {
       if (nodeType[a] == nt) { return a; }
       a = nodeParent[a];
     }
-    return -1;
+    return \"\";
   }
 
-  fun Descends(node: int, ancestor: int): bool {
-    var a: int;
+  fun Descends(node: string, ancestor: string): bool {
+    var a: string;
     a = nodeParent[node];
-    while (a >= 0) {
+    while (a != \"\") {
       if (a == ancestor) { return true; }
       a = nodeParent[a];
     }
@@ -594,20 +811,20 @@ machine Kernel {
     if (outcome == 0) {
       e.status = ES_DISPATCHED;
       effects[i] = e;
-      Enqueue(e.owner, es.dispatchEvent, false, -1, NT_NONE);
+      Enqueue(e.owner, es.dispatchEvent, false, \"\", NT_NONE, EmptyMap());
     } else if (outcome == 1) {
       e.status = ES_COMPLETED;
       effects[i] = e;
-      if (es.completionEvent != E_NONE) { Enqueue(e.owner, es.completionEvent, false, -1, NT_NONE); }
+      if (es.completionEvent != E_NONE) { Enqueue(e.owner, es.completionEvent, false, \"\", NT_NONE, EmptyMap()); }
     } else if (outcome == 2) {
       e.status = ES_FAILED;
       effects[i] = e;
-      Enqueue(e.owner, es.failureEvent, false, -1, NT_NONE);
+      Enqueue(e.owner, es.failureEvent, false, \"\", NT_NONE, EmptyMap());
     } else {
       // lost: no answer ever comes; a declared timeout is the only way on
       e.status = ES_LOST;
       effects[i] = e;
-      if (e.timeoutEvt != E_NONE) { Enqueue(e.owner, e.timeoutEvt, false, -1, NT_NONE); }
+      if (e.timeoutEvt != E_NONE) { Enqueue(e.owner, e.timeoutEvt, false, \"\", NT_NONE, EmptyMap()); }
     }
   }
 
@@ -615,7 +832,7 @@ machine Kernel {
 
   fun CheckInvariants() {
     var i: int;
-    var n: int;
+    var n: string;
     i = 0;
     while (i < sizeof(nodeIds)) {
       n = nodeIds[i];
@@ -630,9 +847,9 @@ machine Kernel {
 (def ^:private specs-source "
 // A node that reached a terminal state never moves again.
 spec TerminalOnce observes eTransitioned {
-  var done: map[int, bool];
+  var done: map[string, bool];
   start state Watching {
-    on eTransitioned do (m: (node: int, nstate: tState, isTerminal: bool)) {
+    on eTransitioned do (m: (node: string, nstate: tState, isTerminal: bool)) {
       assert !(m.node in done), format(\"node {0} moved to {1} after reaching a terminal state\", m.node, StateName(m.nstate));
       if (m.isTerminal) { done[m.node] = true; }
     }
@@ -647,13 +864,48 @@ spec Liveness observes eAllDone {
 }
 ")
 
-(defn- driver-source [{:keys [root-type first-event children max-repeat allow-drop]}]
-  (str "machine Driver {\n  start state Init {\n    entry {\n      var cc: map[tNodeType, int];\n"
-       (str/join (for [[nt n] (sort-by key children)] (format "      cc[%s] = %d;\n" (type-id nt) (long n))))
-       (format "      new Kernel((rootType = %s, firstEvent = %s, childCount = cc, maxRepeat = %d, allowDrop = %s));\n"
-               (type-id root-type) (event-id first-event) (long (or max-repeat 3)) (p-bool allow-drop))
-       "    }\n  }\n}\n\n"
-       "test tcVoucha [main=Driver]: assert TerminalOnce, Liveness in { Driver, Kernel };\n"))
+;; --- the driver: the first event's payload as P data ---------------------------------
+
+(defn- value-lines
+  "Statements building an EDN value as a dynamic P value. Returns
+  [expression declarations statements]; maps and vectors get a variable each."
+  [v counter]
+  (cond
+    (map? v)
+    (let [n (swap! counter inc) var* (str "m" n)
+          parts (map (fn [[k x]] [(p-str (name k)) (value-lines x counter)]) v)]
+      [var*
+       (concat [(format "var %s: map[string, any];" var*)] (mapcat (fn [[_ [_ d _]]] d) parts))
+       (concat (mapcat (fn [[_ [_ _ s]]] s) parts)
+               [(format "%s = default(map[string, any]);" var*)]
+               (map (fn [[k [e _ _]]] (format "%s[%s] = %s;" var* k e)) parts))])
+    (sequential? v)
+    (let [n (swap! counter inc) var* (str "s" n)
+          parts (map #(value-lines % counter) v)]
+      [var*
+       (concat [(format "var %s: seq[any];" var*)] (mapcat second parts))
+       (concat (mapcat #(nth % 2) parts)
+               [(format "%s = default(seq[any]);" var*)]
+               (map-indexed (fn [i [e _ _]] (format "%s += (%d, %s);" var* i e)) parts))])
+    (string? v) [(p-str v) [] []]
+    (keyword? v) [(p-str (name v)) [] []]
+    (nil? v) ["null" [] []]
+    (boolean? v) [(p-bool v) [] []]
+    (number? v) [(str (long v)) [] []]
+    :else (throw (ex-info (str "payload value not modelled: " (pr-str v)) {:type ::unsupported}))))
+
+(defn- driver-source [{:keys [root-type root-id first-event first-payload children max-repeat allow-drop]}]
+  (let [counter (atom 0)
+        [pexpr decls stmts] (value-lines (or first-payload {}) counter)
+        pexpr (if (map? first-payload) pexpr "EmptyMap()")]
+    (str "machine Driver {\n  start state Init {\n    entry {\n      var cc: map[tNodeType, int];\n"
+         (str/join (map #(str "      " % "\n") decls))
+         (str/join (map #(str "      " % "\n") stmts))
+         (str/join (for [[nt n] (sort-by key children)] (format "      cc[%s] = %d;\n" (type-id nt) (long n))))
+         (format "      new Kernel((rootType = %s, rootId = %s, firstEvent = %s, firstPayload = %s, childCount = cc, maxRepeat = %d, allowDrop = %s));\n"
+                 (type-id root-type) (p-str root-id) (event-id first-event) pexpr (long (or max-repeat 3)) (p-bool allow-drop))
+         "    }\n  }\n}\n\n"
+         "test tcVoucha [main=Driver]: assert TerminalOnce, Liveness in { Driver, Kernel };\n")))
 
 ;; --- the project ------------------------------------------------------------------
 
@@ -662,14 +914,16 @@ spec Liveness observes eAllDone {
 
 (defn generate
   "The P project for an artifact and a run configuration
-  `{:root-type :first-event :children {type n} :max-repeat :allow-drop}`:
-  a map of relative file path to contents. Deterministic for its inputs."
+  `{:root-type :root-id :first-event :first-payload :children {type n}
+  :max-repeat :allow-drop}`: a map of relative file path to contents.
+  Deterministic for its inputs."
   [{:keys [artifact-id specs]} {:keys [root-type first-event] :as config}]
   (when-not (get-in specs [:node-types root-type])
     (throw (ex-info (str "unknown root node type " root-type) {:type ::bad-config})))
   (when-not (contains? (set (:events specs)) first-event)
     (throw (ex-info (str "unknown event " first-event) {:type ::bad-config})))
   (let [name* (project-name specs)
+        config (update config :root-id #(or % "root"))
         header (str "// Generated by voucha from artifact " artifact-id "\n"
                     "// Profile: " (get-in specs [:manifest :profile :name]) " "
                     (get-in specs [:manifest :profile :version]) ". Regenerate on every change.\n\n")]
@@ -677,8 +931,10 @@ spec Liveness observes eAllDone {
      (str "<Project>\n  <ProjectName>" name* "</ProjectName>\n  <InputFiles>\n"
           "    <PFile>./PSrc/</PFile>\n    <PFile>./PSpec/</PFile>\n    <PFile>./PTst/</PFile>\n"
           "  </InputFiles>\n  <OutputDir>./PGenerated/</OutputDir>\n  <Target>PChecker</Target>\n</Project>\n")
-     "PSrc/Definition.p" (str header (enums-and-names specs) preamble)
+     "PSrc/Definition.p" (str header (enums-and-names specs) preamble (helpers-source))
      "PSrc/Kernel.p" (str header kernel-head
+                          "\n  // --- the handlers that are plans ---\n"
+                          (plan-funs specs)
                           "\n  // --- the definition's tables ---\n  fun LoadTables() {\n"
                           "    var sl: seq[tState];\n    var fl: seq[tState];\n    var cl: seq[string];\n"
                           "    var el: seq[int];\n    var em: seq[tEvent];\n    var sp: seq[tNodeType];\n"

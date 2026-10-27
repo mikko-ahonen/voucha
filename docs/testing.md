@@ -147,8 +147,8 @@ so a failing run is reproducible from its seed alone.
 checker and, with `--check`, runs it:
 
 ```
-voucha model voucha.example.batch/app --root File --event FileReceived \
-    --children Batch=2,Transaction=2 --check --schedules 2000
+voucha model voucha.example.batch/app --root File F1 --event FileReceived \
+    --payload file.edn --check --schedules 2000
 ```
 
 The model is the simulator's semantics written in P: one machine holds the tree, the queue and
@@ -157,14 +157,16 @@ event in per-node receipt order or any outcome of any live effect, so that the c
 the interleavings. The definition's tables are generated into it: states, transitions with their
 hierarchy rules, counters, `:child-states-allowed`, `:ignores`, routing and effect specs.
 
-Handlers are code, which the model cannot run, so it takes what the definition says a handler
-may do and lets the checker try every way of doing it: a transition moves to its `:to`, creates
-the effects it declares, creates the children its `:creates` names, as many as `--children`
-says, sends its `:commands` to them (or to every child, when it creates none), and emits one of
-its `:emit` events. A transition fired more than `--max-repeat` times on one node emits only the
-last of its alternatives, which bounds retry loops; declare the give-up event last. Two
-transition keys exist for this: `:creates` and `:commands`, or `creates` and `commands` on the
-Java annotation.
+A transition whose handler is a plan is translated exactly: its ops become a P function over
+the node's data and the event's payload, so the model does what the handler does and the tree
+takes its shape from the payload the run gives, as in production. A transition on a code
+handler, which the model cannot run, is abstracted to what the definition says it may do, and
+the checker tries every way of doing it: it moves to its `:to`, creates the effects it declares,
+creates the children its `:creates` names, as many as `--children` says, sends its `:commands`
+to them (or to every child, when it creates none), and emits one of its `:emit` events. Fired
+more than `--max-repeat` times on one node it emits only the last of its alternatives, which
+bounds retry loops; declare the give-up event last. `:creates` and `:commands` are derived from
+a plan and declared, or `creates` and `commands` on the Java annotation, for a code handler.
 
 The checker reports as bugs: an event the kernel would reject, a node that moves after reaching
 a terminal state, a child in a state its parent forbids, and a tree in which nothing can move
@@ -173,10 +175,10 @@ recovers from; without timeouts it finds every wait that depends on an answer. T
 the first bug is printed, and the checker's own files, including a replayable schedule, are
 under the model directory's `PCheckerOutput/BugFinding`.
 
-This checks the design, not the handlers: a handler that does less than the definition allows
-may be fine where the model finds a bug, and a handler that does something the definition does
-not declare is a bug the model cannot see. The simulator above runs the real handlers; the two
-complement each other.
+For plans this checks the application as written. For code handlers it checks the design: a
+handler that does less than the definition allows may be fine where the model finds a bug, and
+one that does something the definition does not declare is a bug the model cannot see. The
+simulator above runs the real handlers either way; the two complement each other.
 
 ## The invariant oracle
 
