@@ -1,151 +1,307 @@
-# SDK Guide
+# SDK guide
 
-Write a process in Clojure or Java. Either way you produce the same artifact, and the kernel cannot
-tell which you used.
+How to write a process, task by task. Clojure first; the Java section at the end shows the same
+things in Java. Every example here is drawn from the bundled SEPA example in
+`voucha.example.batch` and `voucha.profiles.file-batch-transaction`, which is the best place to
+look for a complete, working process.
 
-## The rule
+## The shape of a handler
 
-A transition handler receives context and an event, and returns a **plan**. A plan says what should
-happen. It never makes it happen.
+A handler receives a context and an event and returns a plan.
 
 ```clojure
-(defn submit [ctx event]
+(ns my.handlers
+  (:require [voucha.plan :as plan]))
+
+(defn- node-id [ctx] (get-in ctx [:node :node-id]))
+(defn- data    [ctx] (get-in ctx [:node :local-data]))
+(defn- payload [ev k] (get-in ev [:payload k]))
+
+(defn start-screening [ctx _ev]
   (-> (plan/plan)
-      (plan/state "SUBMISSION_PENDING")
-      (plan/call "mainframe.submitBatch" {:batch-id (get-in ctx [:node :node-id])})
-      (plan/await* "MainframeBatchAcknowledged")
-      (plan/timeout-after (* 15 60 1000) "MainframeBatchTimedOut")))
+      (plan/state "TX_SCREENING")
+      (plan/call "screening.check" {:tx-id (node-id ctx) :amount (:amount (data ctx))})
+      (plan/await* "TransactionScreeningCleared")))
 ```
 
-`plan/call` does not call the mainframe. It creates a durable effect intent that the kernel persists
-and a dispatcher executes after the transaction commits.
+The context holds:
 
-## Commands
-
-| Command | Meaning |
+| Key | Contents |
 |---|---|
-| `state` | target local state |
-| `patch` | mutate runtime-owned node data |
-| `emit` | create an internal event |
-| `call` | create an external effect intent |
-| `store` | create a database/storage effect intent |
-| `child` | create a child node |
-| `await*` | declare the expected next event |
-| `timeout-after` | arm a timeout policy |
+| `[:node :node-id]`, `[:node :node-type]`, `[:node :local-state]` | the node this event is addressed to |
+| `[:node :local-data]` | its data, including `:counters` and `:child-count` maintained by the kernel |
+| `[:parent ...]` | the parent node, same shape, when the transition's rules read it |
+| `[:ancestors "File"]` | ancestors by node type, when the rules read them |
+| `[:facts]` | the transaction time and an id generator, both deterministic |
 
-## Patches
+The event holds `:event-type`, `:payload`, `:event-id`, and `:operator-id` and
+`:operator-reason` when a person submitted it.
 
-Patches are s-expressions over a closed vocabulary. Arguments are literals — a function cannot be
-smuggled in, because a function cannot be replayed.
+Handlers are registered under the symbol the definition names:
+
+```clojure
+(def handlers
+  {'tx/start-screening start-screening
+   ...})
+```
+
+Every transition in the definition must have a handler, or the kernel refuses the event.
+
+## What a plan can say
+
+| Call | Effect |
+|---|---|
+| `(plan/state s)` | the node's new state; required |
+| `(plan/patch op ...)` | change the node data |
+| `(plan/emit event)` | send an event upward to the parent that handles it |
+| `(plan/emit-to node-id event payload)` | send an event to a specific node, usually a child or the node itself |
+| `(plan/call effect request)` | request an external effect |
+| `(plan/store effect request)` | request a store effect |
+| `(plan/child node-id node-type)` | create a child |
+| `(plan/await* event)` | declare which event this node now expects |
+| `(plan/timeout-after ms event)` | deliver `event` to this node if it is still in the new state after `ms` |
+
+Patches are a closed vocabulary with literal arguments, so they can be stored and replayed:
 
 ```clojure
 (plan/patch p
-  (list 'assoc-in [:mainframe-request-id] request-id)
-  (list 'inc-in   [:retry-count] 1)
-  (list 'conj-in  [:errors] {:code "E17"})
+  (list 'assoc-in  [:amount] 100)
+  (list 'inc-in    [:attempts] 1)
+  (list 'conj-in   [:errors] {:code "AC04"})
   (list 'dissoc-in [:scratch]))
 ```
 
-## Determinism
+## Rules for handlers
 
-A handler may not read a clock, generate a random number, touch a database, call a service, start a
-thread, or read the environment. When it needs one of those:
+A handler must be deterministic. It may not read a clock, generate a random number, read a
+database, call a service, read the environment or start a thread. The reason is replay: the
+platform proves a handler is still correct by running it again on its recorded input, and that
+only works if the output depends on nothing else.
 
-| Instead of | Ask |
+| Instead of | Use |
 |---|---|
 | `(Instant/now)` | `(facts/transaction-time (:facts ctx))` |
 | `(random-uuid)` | `(facts/next-id (:facts ctx))` |
-| a database read | pass it in the event payload, or model a store effect |
-| an HTTP call | `plan/call` |
+| reading the database | put it in the event payload, or model a store effect |
+| calling a service | `plan/call` |
 
-Both facts are derived from values fixed at commit time, so replaying the event reproduces them
-exactly. `voucha.lint` reports forbidden constructs; deterministic replay is the authoritative check.
+`voucha.lint` scans a namespace for the forbidden constructs. Deterministic replay, run by
+`voucha verify` or in a test, is the authoritative check.
 
-## Reading the hierarchy
+## Starting a child and telling it what to do
 
-Constraints declare what a transition reads, and the kernel loads only that. A handler sees the result:
-
-```clojure
-(get-in ctx [:node :local-data :counters :tx-enriched])  ; aggregate counter
-(get-in ctx [:parent :local-state])                      ; parent state
-```
-
-Counters are maintained by the kernel. Do not increment them yourself.
-
-## Defining a process
-
-A definition is data: node types with their states, terminal states and counters; transitions;
-effects; events; routing; chain views. The compiler validates it and emits a content-addressed
-artifact.
-
-Compiler errors are specific. A terminal parent state that permits a non-terminal child produces:
-
-```
-[terminal-parent-allows-nonterminal-child] Batch.COMPLETED is terminal, but allows
-child Transaction state(s) POSTING, which are not terminal.
-
-Either:
-  - disallow Batch.COMPLETED while children are POSTING
-  - mark POSTING as terminal under this parent state
-  - define a cancellation/completion aggregation rule
-```
-
-## Java
-
-The Java SDK is an authoring surface over the same core. `@Transition` annotations are read once at
-compile time into the same transition specs; `Plan.build()` returns the same data.
-
-```java
-@Transition(nodeType = "Batch", from = "ENRICHMENT_STORED", on = "BatchReadyForSubmission",
-            to = "SUBMISSION_PENDING",
-            effects = {"mainframe.submitBatch"}, await = {"MainframeBatchAcknowledged"})
-public IPersistentMap submit(NodeContext ctx, Event event) {
-    return ctx.plan()
-        .state("SUBMISSION_PENDING")
-        .call(Mainframe.submitBatch(ctx.nodeId(), (String) ctx.data("enrichment-ref")))
-        .await(MainframeBatchAcknowledged.class)
-        .timeoutAfter(Duration.ofMinutes(15), "MainframeBatchTimedOut")
-        .build();
-}
-```
-
-Compile with `clojure -T:build javac`, then scan:
+A parent creates children in its plan and commands them in the same plan. The child does not
+exist when the plan is written, but the kernel creates it before delivering the event.
 
 ```clojure
-(jsdk/scan example.BatchTransitions)  ; => {:transitions [..] :handlers {..}}
+(defn batch-prepare [ctx _ev]
+  (let [txns (:transactions (data ctx))]
+    (reduce (fn [p {:keys [tx-id] :as t}]
+              (-> p
+                  (plan/child tx-id "Transaction")
+                  (plan/emit-to tx-id "TransactionStartCommanded" t)))
+            (-> (plan/plan)
+                (plan/state "BATCH_PREPARING")
+                (plan/patch (list 'assoc-in [:children] (mapv :tx-id txns))))
+            txns)))
 ```
 
-## Testing
+Recording the children's ids in the parent's data is a convention, not a requirement. It lets
+a later transition fan a command out to every child, as the example does when it tells every
+screened transaction to pay.
 
-The harness builds a tree in whatever state you need, sends an event, and asserts. It derives parent
-counters from the tree you describe, so a test cannot pass against counters the kernel would never
-have produced.
+## Waiting for children
+
+Declare counters on the parent's node type:
 
 ```clojure
-(-> (h/for-artifact ds definition {:handlers handlers})
-    (h/given-tree [{:id "F1" :type "File" :state "BATCHES_CREATED"}
-                   {:id "B1" :type "Batch" :state "VALIDATING" :parent "F1"}
-                   {:id "TX1" :type "Transaction" :state "ENRICHED" :parent "B1"}])
-    (h/when-event "TX1" "TransactionReadyForPosting")
-    (h/expect-rejected-transition #"parent is VALIDATING, must be one of")
-    (h/expect-state "TX1" "ENRICHED"))
+"Batch" {:counters {:tx-ready  {:child-type "Transaction" :when-child-enters ["TX_SCREENED"]}
+                    :tx-paid   {:child-type "Transaction" :when-child-enters ["TX_COMPLETED"]}
+                    :tx-failed {:child-type "Transaction" :when-child-enters ["TX_FAILED"]}}}
 ```
 
-Fake adapters are scripted, including how they misbehave:
+Have the child bubble an event when it reaches the state the parent cares about:
 
 ```clojure
-(fake/effect-adapter [{:throw "socket timeout after send"}]     ; dispatch outcomes
-                     {:outcome :acknowledged :external-request-id "MF-9"})  ; status query
+(defn screening-cleared [_ctx _ev]
+  (-> (plan/plan) (plan/state "TX_SCREENED") (plan/emit "TransactionReady")))
 ```
 
-For crashing, pausing, blocking, or rewriting a transition or effect at a named seam — and for the
-production-side hooks (audit telemetry, effect-request transforms, authorization policy) that ride the
-same mechanism — see the **[Testing Guide](testing-guide.md)**.
+Route the event upward and guard the parent's transition with an aggregation rule:
+
+```clojure
+:routing [{:event "TransactionReady" :from-node-type "Transaction" :to-node-type "Batch"
+           :scope :upward :on-unsatisfied :ignore}]
+
+:transitions [{:node-type "Batch" :from "BATCH_PREPARING" :on "TransactionReady" :to "BATCH_PAYING"
+               :handler 'batch/start-paying
+               :requires [{:constraint :counters-cover-children :counters [:tx-ready :tx-failed]}]}]
+```
+
+Each child's event is ignored until the counters cover every child; the last one moves the
+batch. The handler then reads the counters it needs from `[:node :local-data :counters]`. Never
+increment a counter yourself.
+
+A phase a node enters with nothing left to wait for must move itself on. An empty batch, or a
+batch whose every transaction already failed, will never receive a child's event, so the
+example's handler emits an event to its own node in that case. The simulator finds this class of
+bug; the compiler cannot.
+
+## Guarding a transition with the hierarchy
+
+A transition may require things of its ancestors:
+
+```clojure
+{:constraint :parent-state   :allowed ["BATCH_PAYING"]}                 ; or :forbidden [...]
+{:constraint :ancestor-state :node-type "File" :forbidden ["FILE_PERMANENT_FAILURE"]}
+{:constraint :counter        :counter :tx-failed :op :<= :value 5}
+{:constraint :counters-cover-children :counters [:tx-paid :tx-failed]}
+{:constraint :no-outstanding-effects  :scope :node}                     ; or :subtree
+```
+
+The kernel loads and locks exactly the ancestors a transition's rules mention, so a parent cannot
+move between the check and the commit. When a rule fails, the event is rejected with every
+failing rule named, and `voucha why` shows the same text.
+
+## Calling an external system
+
+Declare the effect:
+
+```clojure
+"rail.sct.submit"
+{:version "v1" :kind :external
+ :idempotency-key [:tree-id :node-id] :correlation-key :node-id
+ :uncertainty-policy :query :status-query "rail.sct.status"
+ :completion-event "SctPaymentAccepted"
+ :failure-event    "SctPaymentRejected"}
+```
+
+Permit the node type to emit it, request it from a transition that declares it, and consume
+every outcome event from the state the transition lands in or a state reachable from it. The
+compiler checks all three.
+
+```clojure
+"Attempt" {:may-emit-effects ["rail.sct.submit" ...]}
+
+{:node-type "Attempt" :from "ATTEMPT_DEBITED" :on "AttemptSubmitSct" :to "ATTEMPT_SCT_SUBMITTING"
+ :handler 'attempt/submit-sct
+ :effects ["rail.sct.submit"] :await ["SctPaymentAccepted"]}
+{:node-type "Attempt" :from "ATTEMPT_SCT_SUBMITTING" :on "SctPaymentAccepted" :to "ATTEMPT_SUCCEEDED" ...}
+{:node-type "Attempt" :from "ATTEMPT_SCT_SUBMITTING" :on "SctPaymentRejected" :to "ATTEMPT_REVERSING" ...}
+```
+
+Put everything the adapter will need into the request. The adapter is handed the intent as it
+was written, not the node's data at dispatch time:
+
+```clojure
+(defn submit-sct [ctx _ev]
+  (-> (plan/plan)
+      (plan/state "ATTEMPT_SCT_SUBMITTING")
+      (plan/call "rail.sct.submit" {:amount (:amount (data ctx)) :attempt (node-id ctx)})
+      (plan/await* "SctPaymentAccepted")))
+```
+
+The outcome arrives as the completion or failure event, with the adapter's payload as the
+event payload. Record what you need from it in the node:
+
+```clojure
+(defn succeeded [_ctx ev]
+  (-> (plan/plan) (plan/state "ATTEMPT_SUCCEEDED")
+      (plan/patch (list 'assoc-in [:rail-ref] (payload ev :rail-ref)))
+      (plan/emit "AttemptSucceeded")))
+```
+
+## Choosing the uncertainty policy
+
+The policy answers one question: if the call throws after the request has left, what is safe?
+
+- **`:retry-safe`** when the other side deduplicates on your idempotency key, or the call is
+  naturally idempotent. The runtime resends under the same key after a backoff.
+- **`:query`** when a resend could do the work twice, as with a payment. The runtime calls the
+  adapter's `query-status` instead. You must name a `:status-query` operation. If the other side
+  cannot say yet, the effect waits in `DISPATCHED` and is asked again later.
+- **`:manual`** when neither is safe. The effect is parked with `requires-operator` set, and an
+  operator delivers the outcome once they have found out.
+
+The idempotency key names fields of the effect's context and request. `[:tree-id :node-id]` means
+one intent per node. Add a request field when a node legitimately re-issues the same effect in a
+retry cycle, so each cycle is a distinct intent:
+
+```clojure
+:idempotency-key [:tree-id :node-id :attempt]
+;; and in the handler:
+(plan/call "screening.check" {... :attempt (get (data ctx) :screening-retries 0)})
+```
+
+## Retrying
+
+A retry is a loop in the state machine, not a loop in code. The example's screening retry:
+
+```
+TX_SCREENING --TransactionScreeningFailed--> TX_SCREENING_RETRY_WAIT
+TX_SCREENING_RETRY_WAIT --TransactionScreeningRetry--> TX_SCREENING       (new screening.check)
+TX_SCREENING_RETRY_WAIT --TransactionScreeningGaveUp--> TX_FAILED
+```
+
+The deciding handler counts in the node data and emits one of the two events to its own node:
+
+```clojure
+(defn screening-decide [ctx _ev]
+  (let [n (get (data ctx) :screening-retries 0)]
+    (if (< n max-retries)
+      (-> (plan/plan) (plan/state "TX_SCREENING_RETRY_WAIT")
+          (plan/patch (list 'inc-in [:screening-retries] 1))
+          (plan/emit-to (node-id ctx) "TransactionScreeningRetry"))
+      (-> (plan/plan) (plan/state "TX_SCREENING_RETRY_WAIT")
+          (plan/emit-to (node-id ctx) "TransactionScreeningGaveUp")))))
+```
+
+Because the wait state and both ways out are declared, `voucha why` can explain a transaction
+parked there, and the compiler guarantees the loop can end.
+
+## Compensating
+
+There is no compensation mechanism, because a compensating action is just another effect. The
+example debits the debtor account before sending, and reverses the debit if the rail rejects:
+
+```
+ATTEMPT_SCT_SUBMITTING --SctPaymentRejected--> ATTEMPT_REVERSING   (account.reverse)
+ATTEMPT_REVERSING --DebitReversed--> ATTEMPT_FAILED
+ATTEMPT_REVERSING --DebitReversalFailed--> ATTEMPT_FAILED          (flagged for reconciliation)
+```
+
+Note the second failure transition. A reversal that fails must still end the attempt, or the
+tree is dead; the handler records that the debit needs reconciling and moves on.
+
+## Timeouts
+
+A transition can arm a timeout that fires if the node is still in the new state after a delay:
+
+```clojure
+(plan/timeout-after (* 15 60 1000) "ScreeningTimedOut")
+```
+
+Leaving the state disarms it. For an effect that was acknowledged and then never completed,
+declare a completion timeout on the effect itself, with `:completion-timeout-ms` and a
+`:timeout-event`; that one is not disarmed by the node moving on.
 
 ## Writing an adapter
 
-An adapter reports an outcome; it never touches node state. The outcome decides how far the effect
-moves through its lifecycle.
+An adapter implements `voucha.adapter/EffectAdapter`, and reports an outcome. It never touches
+node state.
+
+```clojure
+(reify adapter/EffectAdapter
+  (dispatch [_ effect]
+    (let [resp (http/post url {:body (:request-payload effect)
+                               :headers {"Idempotency-Key" (:idempotency-key effect)}})]
+      (case (:status resp)
+        200 {:outcome :completed :payload (:body resp)}
+        422 {:outcome :failed :payload {:error (:body resp)}}
+        (throw (ex-info "unknown outcome" {:status (:status resp)})))))
+  (query-status [_ effect]
+    ...))
+```
 
 | Return | Meaning | Effect status |
 |---|---|---|
@@ -153,22 +309,97 @@ moves through its lifecycle.
 | `{:outcome :acknowledged :external-request-id id}` | accepted, not finished | `ACKNOWLEDGED` |
 | `{:outcome :dispatched}` | sent; nothing came back | `DISPATCHED` |
 | `{:outcome :failed}` | a definite refusal | `FAILED` |
-| *throws* | **unknown** — it may or may not have landed | per uncertainty policy |
+| throws | unknown; it may or may not have landed | per uncertainty policy |
 
-That last row is the one to get right. Throw when the request left your process and you cannot say
-what happened to it — a socket timeout, a 5xx, a lost connection. Return `:failed` only when the other
-side gave you a definite answer. The two are not interchangeable: `:failed` fails the node, while an
-unknown outcome is resolved by the effect's declared policy.
+The last two rows are the ones to get right. Return `:failed` only when the other side gave a
+definite answer, such as a 4xx. Throw when the request left and you cannot say what happened,
+such as a timeout or a 5xx. They are not interchangeable: `:failed` drives the failure event,
+while an unknown outcome is resolved by the policy.
 
-For an asynchronous system, deliver the later outcome back through the dispatcher:
+For a system that answers later, on another channel, deliver the answer through the dispatcher:
 
 ```clojure
 (dispatcher/deliver-callback! ds {:tree-id tree-id
-                                  :correlation-key attempt-id      ; or :external-request-id
-                                  :effect-name "ledger.postInstruction"
+                                  :correlation-key attempt-id        ; or :external-request-id
+                                  :effect-name "rail.inst.send"
                                   :outcome :completed
-                                  :payload {:posting-id "L1"}})
+                                  :payload {:rail-ref "INST-0001"}})
 ```
 
-`voucha.example.integrations` has a worked REST service and a message broker with a queue processor
-that does exactly this.
+A store adapter implements `StoreAdapter` and returns `{:target .. :record-key .. :payload ..}`;
+the kernel records the write under a unique key so a repeat is a no-op.
+
+`voucha.example.integrations` has a REST service and a message broker with a queue consumer,
+both behaving the way real ones do, including the parts that make integration hard.
+
+## Assembling a runtime
+
+```clojure
+(def rt (runtime/runtime {:handlers        my.handlers/handlers
+                          :effect-adapters {"rail.sct.submit" (sct-adapter ...)
+                                            "screening.check" (screening-adapter ...)}
+                          :store-adapters  {"file.writeReceive" (file-store ...)}
+                          :config          (config/load-config)}))
+
+(def stop (runtime/start-workers! ds rt))   ; a kernel loop and a dispatcher loop
+```
+
+Workers claim work through the database, so you can run as many as you like against one
+PostgreSQL. Compile and store the definition once with `voucha compile`, create a tree with
+`kernel/create-tree!`, and submit events with `kernel/submit-event!` or the admin API.
+
+## Authorization
+
+Two levels, because of the determinism boundary. At the edge, before an event is persisted,
+`voucha.auth` resolves who the caller is and freezes their claims onto the event. Inside the
+transition, `voucha.policy` evaluates a deterministic guard over those frozen claims. A
+transition names its policies:
+
+```clojure
+:policies {"approver-only" {:version "v1" :guard "actor-in-role" :params {:role "approver"}}}
+{:node-type "File" :from "FILE_AWAITING_APPROVAL" :on "FileApproved" ... :policies ["approver-only"]}
+```
+
+and the application registers the guard with `policy/register!` and installs the enforcer with
+`policy/install-enforcer!`. A denial is recorded on the event; a grant leaves its evidence in
+the checkpoint, so it replays like any other rule.
+
+## Java
+
+The Java SDK is an authoring surface over the same core. An annotated method becomes the same
+transition spec, and `Plan.build()` returns the same plan data, so the kernel cannot tell which
+language wrote a handler.
+
+```java
+@Transition(nodeType = "Transaction", from = "TX_VALIDATED", on = "TransactionScreeningStart",
+            to = "TX_SCREENING",
+            effects = {"screening.check"}, await = {"TransactionScreeningCleared"})
+public IPersistentMap screen(NodeContext ctx, Event event) {
+    Map<String, Object> request = new HashMap<>();
+    request.put("tx-id", ctx.nodeId());
+    request.put("amount", ctx.data("amount"));
+    return ctx.plan()
+        .state("TX_SCREENING")
+        .call(EffectIntent.of("screening.check", request))
+        .await("TransactionScreeningCleared")
+        .timeoutAfter(Duration.ofMinutes(15), "TransactionScreeningTimedOut")
+        .build();
+}
+```
+
+`NodeContext` gives `nodeId()`, `nodeType()`, `localState()`, `data(key)`, `counter(name)`,
+`childCount()` and `parentState()`. `Plan` has `state`, `set`, `setIn`, `remove`, `increment`,
+`append`, `emit`, `call`, `store`, `child`, `await` and `timeoutAfter`. The annotation carries
+the handler, effects, awaits and emits; hierarchy rules stay in the definition, which the
+annotated transitions are laid over.
+
+Compile with `clojure -T:build javac`, then scan the class and merge the result into your
+definition and handlers:
+
+```clojure
+(let [{:keys [transitions handlers]} (jsdk/scan example.BatchTransitions)]
+  ...)
+```
+
+`java-src/example/BatchTransitions.java` and `tests/voucha/java_sdk_test.clj` show the whole
+round trip.

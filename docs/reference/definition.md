@@ -1,0 +1,193 @@
+# Definition format
+
+A definition is a Clojure map. `voucha.compiler/compile-definition` turns it into an artifact;
+`voucha.compiler/validate` returns the errors without compiling, and `voucha.compiler/explain`
+formats them. The bundled example in `voucha.profiles.file-batch-transaction` is a complete
+definition.
+
+```clojure
+{:profile     {:name "file-batch-transaction" :version "v3"}
+ :events      #{"FileReceived" ...}
+ :effects     {"screening.check" {...} ...}
+ :node-types  {"File" {...} "Batch" {...} ...}
+ :transitions [{...} ...]
+ :routing     [{...} ...]
+ :chain-views {"BatchChain" {...}}
+ :policies    {"approver-only" {...}}}        ; optional
+```
+
+## `:profile`
+
+`:name` and `:version` identify the definition in the artifact's manifest and on every tree
+created from it. The artifact id is a hash of the whole definition, so two definitions that
+differ in anything have different ids whatever their version says.
+
+## `:events`
+
+A set of event type names. Every event a transition consumes, emits or awaits, and every effect
+outcome event, must be here. Nothing else about an event is declared; its payload is whatever
+the sender puts there.
+
+## `:effects`
+
+A map from effect name to its specification.
+
+| Key | Required | Meaning |
+|---|---|---|
+| `:version` | yes | a string; the effect's version travels with every intent |
+| `:kind` | yes | `:external` (an adapter call) or `:store` (a store adapter write) |
+| `:adapter` | store only | the store adapter's name |
+| `:idempotency-key` | yes | a vector of fields making an intent unique; see below |
+| `:correlation-key` | yes | the field a callback can name to find the effect, usually `:node-id` |
+| `:uncertainty-policy` | yes | `:retry-safe`, `:query` or `:manual` |
+| `:status-query` | query only | the operation the adapter's `query-status` performs |
+| `:dispatch-event` | no | delivered when the adapter reports `:dispatched` |
+| `:ack-event` | no | delivered when the adapter reports `:acknowledged` |
+| `:completion-event` | no | delivered when the adapter reports `:completed` |
+| `:failure-event` | no | delivered when the adapter reports `:failed` |
+| `:completion-timeout-ms` | with `:timeout-event` | how long an acknowledged or dispatched effect may stay unfinished |
+| `:timeout-event` | with `:completion-timeout-ms` | delivered when that elapses |
+
+An idempotency key names fields of the effect's context, `:tree-id` and `:node-id`, and fields
+of the request the handler passed to `plan/call`. `[:tree-id :node-id]` is one intent per node;
+`[:tree-id :node-id :attempt]` lets a node re-issue the effect once per retry cycle while a
+replayed transition, which carries the same request, still finds the intent it already created.
+
+Every outcome event an effect declares must be consumed by a transition from the state the
+creating transition lands in, or a state reachable from it. Otherwise that outcome would strand
+the node, and the compiler says so.
+
+## `:node-types`
+
+A map from node type name to its specification.
+
+| Key | Required | Meaning |
+|---|---|---|
+| `:states` | yes | every state, as strings |
+| `:initial-state` | yes | the state a new node starts in |
+| `:terminal-states` | yes | states a node never leaves |
+| `:failure-state` | yes | one of the terminal states, named as the failure outcome |
+| `:may-contain` | yes | child node types; `[]` for a leaf |
+| `:may-emit-effects` | yes | effects a transition of this type may create; `[]` for none |
+| `:counters` | no | see below |
+| `:child-states-allowed` | no | see below |
+
+**Counters.** `{:tx-paid {:child-type "Transaction" :when-child-enters ["TX_COMPLETED"]}}`
+declares a counter the kernel keeps on every node of this type: the number of `Transaction`
+children currently in one of the listed states. A child leaving a counted state decrements. A
+handler reads them at `[:node :local-data :counters :tx-paid]`; it never writes them.
+
+**Child states allowed.** `{"BATCH_COMPLETED" {"Transaction" ["TX_COMPLETED" "TX_FAILED"]}}`
+declares which states a child may be in while the parent is in the given state. A terminal
+parent state may only allow terminal child states. The invariant oracle checks this rule against
+the store; the compiler checks it against the definition.
+
+## `:transitions`
+
+A vector of transition maps. Exactly one transition may claim each (node type, from-state,
+event) triple.
+
+| Key | Required | Meaning |
+|---|---|---|
+| `:node-type`, `:from`, `:on`, `:to` | yes | which node type, in which state, on which event, moves to which state |
+| `:handler` | yes | a symbol naming the handler in the handlers map |
+| `:effects` | no | effects the handler may create; each must be in the node type's `:may-emit-effects` |
+| `:await` | no | events the node expects next; each must be an outcome event of one of the transition's effects, or any declared event |
+| `:emit` | no | events the handler may emit |
+| `:requires` | no | hierarchy rules, below |
+| `:policies` | no | names from the top-level `:policies` map |
+
+A from-state may not be terminal. The to-state must be one of the node type's states.
+
+### Rules (`:requires`)
+
+| Rule | Meaning |
+|---|---|
+| `{:constraint :parent-state :allowed [...]}` | the parent must be in one of these states |
+| `{:constraint :parent-state :forbidden [...]}` | and must not be in one of these |
+| `{:constraint :ancestor-state :node-type "File" :allowed [...]}` or `:forbidden` | the same for the nearest ancestor of that type |
+| `{:constraint :counter :counter :tx-failed :op :<= :value 5}` | a counter on this node compared with a value; `:op` is one of `:=`, `:<`, `:<=`, `:>`, `:>=` |
+| `{:constraint :counters-cover-children :counters [:tx-paid :tx-failed]}` | the named counters on this node sum to its child count |
+| `{:constraint :no-outstanding-effects :scope :node}` or `:subtree` | no live effect owned by this node, or by any node under it |
+
+A rule that fails rejects the event, unless the event reached this node by upward routing with
+`:on-unsatisfied :ignore`, in which case the event is ignored. Every failing rule is reported,
+and `voucha why` shows the same text.
+
+## `:routing`
+
+How an event a child emits without a target reaches its parent.
+
+```clojure
+{:event "TransactionPaid" :from-node-type "Transaction" :to-node-type "Batch"
+ :scope :upward :on-unsatisfied :ignore}
+```
+
+`:on-unsatisfied :ignore` means a rule failure on the parent's transition is not an error: the
+parent is not ready yet, and a later child's event will satisfy it. Without it the event would be
+rejected. The compiler rejects an event with more than one route from the same node type.
+
+## `:chain-views`
+
+A named progress view over one node type, shown by `voucha chain` and the admin API.
+
+```clojure
+{"BatchChain"
+ {:node-type "Batch"
+  :steps [{:name "Validate" :active-states ["BATCH_NEW" "BATCH_VALIDATING"]
+           :complete-states ["BATCH_PREPARING" "BATCH_PAYING" "BATCH_COMPLETED"]
+           :failed-states ["BATCH_REJECTED"]}
+          {:name "Pay" :active-states ["BATCH_PAYING"] :complete-states ["BATCH_COMPLETED"]
+           :progress-counters [:tx-paid :tx-failed]}]}}
+```
+
+A step is complete, active, failed or pending according to the node's state; `:progress-counters`
+adds the named counters and the child count to an active step.
+
+## `:policies`
+
+Authorization guards a transition may name. `{"approver-only" {:version "v1" :guard "actor-in-role"
+:params {:role "approver"}}}` declares a guard the application registers with
+`voucha.policy/register!`. The guard's name and version are pinned into the artifact; an
+unregistered pinned version fails closed.
+
+## Layering a domain on a profile
+
+`voucha.profile/derive-definition` merges a domain map over a profile definition: events are
+unioned; a node type's `:states`, `:terminal-states`, `:may-contain` and `:may-emit-effects`
+are extended; its `:counters` and `:child-states-allowed` are merged; transitions, effects,
+routing and chain views are added. A domain can add a state and the transitions into and out of
+it without restating the profile's lifecycle. `voucha init` generates a project in this shape.
+
+## Compiler errors
+
+Each error has a code, a message naming the node type, state, transition or effect, and in
+most cases the fixes to choose from.
+
+| Code | Means |
+|---|---|
+| `:unknown-node-type` | a `:may-contain`, counter, transition, rule or routing names a node type that is not defined |
+| `:unknown-state` | a state is used that the node type does not declare, or a node type declares no states |
+| `:unknown-event` | an event is consumed, emitted or awaited that `:events` does not declare |
+| `:unknown-effect`, `:invalid-effect` | an effect is named that `:effects` does not declare, or its spec is malformed |
+| `:missing-initial-state`, `:missing-failure-state` | the node type lacks one, or names one outside its states |
+| `:missing-counter` | a rule reads a counter the node type does not declare |
+| `:missing-aggregation-rule` | a `:counters-cover-children` rule names states no counter covers |
+| `:invalid-constraint` | a rule of unknown type or with an unknown operator |
+| `:invalid-parent-child-state` | `:child-states-allowed` names an unknown state or node type |
+| `:terminal-parent-allows-nonterminal-child` | a terminal parent state permits a live child |
+| `:invalid-transition` | a transition from a terminal state |
+| `:duplicate-transition`, `:ambiguous-event-route` | two transitions or two routes claim the same event |
+| `:missing-handler` | a transition names no handler |
+| `:effect-not-permitted` | a transition creates an effect its node type may not emit |
+| `:invalid-effect-completion-mapping` | a transition awaits an event none of its effects can produce |
+| `:missing-effect-version`, `:missing-idempotency-key`, `:missing-correlation-key`, `:missing-uncertainty-policy`, `:missing-status-query`, `:store-effect-missing-adapter` | an effect spec lacks a required key |
+| `:invalid-timeout-policy` | a timeout with no event, no duration, or an undeclared event |
+| `:unreachable-state` | no transition leads to the state |
+| `:dead-end-state` | no terminal state can be reached from the state |
+| `:unrouted-effect-outcome` | an effect outcome no reachable transition consumes |
+| `:invalid-chain-step` | a chain view step is unnamed or names an unknown state |
+| `:unknown-policy` | a transition names a policy not declared in `:policies` |
+
+Warnings, which compile but are printed by `voucha compile`, cover things such as a declared
+event nothing consumes.

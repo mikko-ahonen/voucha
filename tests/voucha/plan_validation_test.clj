@@ -1,5 +1,5 @@
 (ns voucha.plan-validation-test
-  "Phase 9, audit finding F5: handler emissions must be validated against the
+  "Handler emissions must be validated against the
   artifact.
 
   Design 31: \"routing is not ad hoc. It is compiled into the execution artifact.\"
@@ -76,7 +76,7 @@
     (is (= ["FileReceived"] (event-types)))))
 
 (deftest a-downward-command-may-address-a-child-the-same-plan-creates
-  ;; Regression guard: the reference app's `tx/start-paying` creates a Payment
+  ;; Regression guard: the reference app's `tx/start-paying` creates an Attempt
   ;; and commands it to start, in one plan. The child does not exist in the
   ;; database when the plan is validated -- only in the plan.
   (new-tree!)
@@ -87,8 +87,8 @@
                            (plan/emit-to "B9" "BatchStartCommanded"))))]
     (send! rt "F1" "FileReceived")
     (is (= "WRITING_RECEIVE_FILE" (state-of "F1")))
-    (is (= "BATCH_PROVISIONING" (state-of "B9"))
-        "the command reached the child the same transition created")))
+    (is (= "BATCH_COMPLETED" (state-of "B9"))
+        "the command reached the child the same transition created (an empty batch validates and completes at once)")))
 
 (deftest emitting-a-declared-event-to-an-existing-node-still-works
   (new-tree!)
@@ -100,7 +100,7 @@
                            (plan/emit-to "B1" "BatchStartCommanded"))))]
     (send! rt "F1" "FileReceived")
     (is (= "WRITING_RECEIVE_FILE" (state-of "F1")))
-    (is (= "BATCH_PROVISIONING" (state-of "B1")))))
+    (is (= "BATCH_COMPLETED" (state-of "B1")))))
 
 ;; --- a plan may not land somewhere its transition did not declare -----------------
 
@@ -110,7 +110,7 @@
   ;; reaches a state the artifact defines, so the old `:invalid-target-state`
   ;; check passed it -- and then everything derived from the declared edge was a
   ;; lie: the reachability analysis, the graph export, the chain view, and (since
-  ;; Phase 9) the row lock the kernel took on the parent, which is chosen from the
+  ;; earlier) the row lock the kernel took on the parent, which is chosen from the
   ;; declared :to before the handler runs.
   (new-tree!)
   (let [rt (with-handler 'file/start-batches

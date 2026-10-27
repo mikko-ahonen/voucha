@@ -1,10 +1,10 @@
 (ns voucha.example.batch
-  "Reference application on the payment-engine profile (design 67).
+  "The SEPA instant payment example: the reference application (design 67).
 
   This proves the profile, not a hard-coded kernel. Every rule these handlers
-  rely on -- that a transaction pays only under an actively-paying batch, that a
-  rail attempt runs only under a payment attempting that rail, that a file
-  finalizes only when every batch is terminal -- lives in the artifact.
+  rely on -- that a transaction pays only under an actively-paying batch, that an
+  attempt runs only under a paying transaction, that a file finalizes only when
+  every batch is terminal -- lives in the artifact.
 
   Handlers are deterministic: they read `ctx` and the event, and return a plan.
   They never call a database, a clock, or a payment rail. Anything from the
@@ -38,7 +38,7 @@
 ;; ============================== File =================================
 
 (defn file-received
-  "The inbound file is written to a receive file before anything is processed.
+  "The inbound file is archived to a receive file before anything is processed.
   The batch/transaction structure travels on the event payload."
   [_ctx ev]
   (-> (plan/plan)
@@ -57,18 +57,18 @@
                 (plan/state "PROCESSING_BATCHES")
                 (plan/patch (list 'assoc-in [:children] (mapv :batch-id batches)))
                 (create-and-command batches "Batch" "BatchStartCommanded"
-                                    :batch-id (fn [b] {:transactions (:transactions b)})))
+                                    :batch-id (fn [b] (select-keys b [:transactions :control-sum :count]))))
       (empty? batches) (plan/emit-to (node-id ctx) "FileNoPendingWork"))))
 
 (defn file-write-result
-  "Every batch is terminal (the artifact's aggregate rule holds). Write the result
-  file summarising the outcome."
+  "Every batch is terminal (the artifact's aggregate rule holds). Write the
+  status report summarising the outcome."
   [ctx _ev]
   (let [{:keys [counters]} (data ctx)]
     (-> (plan/plan)
         (plan/state "WRITING_RESULT_FILE")
         (plan/store "file.writeResult" {:completed (get counters :batches-completed 0)
-                                        :failed (get counters :batches-failed 0)})
+                                        :rejected (get counters :batches-rejected 0)})
         (plan/await* "ResultFileWritten"))))
 
 (defn file-complete [_ctx _ev] (-> (plan/plan) (plan/state "FILE_COMPLETED")))
@@ -81,21 +81,29 @@
 
 ;; ============================== Batch ================================
 
-(defn batch-provision
-  "Reserve funds for the whole batch before paying any transaction. A DECLINED
-  decision comes back as this effect's failure."
-  [_ctx ev]
+(defn- control-sum-agrees?
+  "The batch's declared control sum and transaction count, when present, must
+  agree with its records. A batch that declares neither is taken at face value."
+  [txns control-sum n]
+  (and (or (nil? control-sum) (= control-sum (reduce + 0 (map :amount txns))))
+       (or (nil? n) (= n (count txns)))))
+
+(defn batch-start-validation
+  "Check the batch as a whole before any transaction exists: a control-sum or
+  count mismatch rejects it outright."
+  [ctx ev]
   (let [txns (payload ev :transactions)]
     (-> (plan/plan)
-        (plan/state "BATCH_PROVISIONING")
+        (plan/state "BATCH_VALIDATING")
         (plan/patch (list 'assoc-in [:transactions] txns))
-        (plan/call "provision.reserve" {:amount (reduce + 0 (map :amount txns))
-                                        :count (count txns)})
-        (plan/await* "BatchProvisioned"))))
+        (plan/emit-to (node-id ctx)
+                      (if (control-sum-agrees? txns (payload ev :control-sum) (payload ev :count))
+                        "BatchValidated"
+                        "BatchRejected")))))
 
 (defn batch-prepare
-  "Funding approved: create a Transaction child per record and start each. An
-  empty batch has nothing to wait for, so it moves itself on."
+  "Validated: create a Transaction child per record and start each. An empty
+  batch has nothing to wait for, so it moves itself on."
   [ctx _ev]
   (let [txns (:transactions (data ctx))]
     (cond-> (-> (plan/plan)
@@ -105,10 +113,11 @@
                                     :tx-id identity))
       (empty? txns) (plan/emit-to (node-id ctx) "BatchNoPendingWork"))))
 
-(defn batch-declined
+(defn batch-rejected
   [_ctx _ev]
-  (-> (plan/plan) (plan/state "BATCH_COMPLETED")
-      (plan/patch (list 'assoc-in [:outcome] "declined"))
+  (-> (plan/plan) (plan/state "BATCH_REJECTED")
+      (plan/patch (list 'assoc-in [:outcome] "rejected")
+                  (list 'assoc-in [:error] "control sum or count does not match the records"))
       (plan/emit "BatchSettled")))
 
 (defn batch-start-paying
@@ -122,15 +131,6 @@
     (zero? (get-in (data ctx) [:counters :tx-ready] 0))
     (plan/emit-to (node-id ctx) "BatchNoPendingWork")))
 
-(defn batch-release-and-credit
-  "Every transaction is settled: release the reservation and credit. Re-entered
-  on retry, where `:release-retries` has already advanced the cycle."
-  [ctx _ev]
-  (-> (plan/plan)
-      (plan/state "BATCH_RELEASE_AND_CREDIT")
-      (plan/call "provision.releaseAndCredit" {:attempt (retries ctx :release-retries)})
-      (plan/await* "BatchReleaseCredited")))
-
 (defn batch-completed
   [ctx _ev]
   (let [{:keys [counters]} (data ctx)]
@@ -138,23 +138,6 @@
         (plan/patch (list 'assoc-in [:paid] (get counters :tx-paid 0))
                     (list 'assoc-in [:failed] (get counters :tx-failed 0)))
         (plan/emit "BatchSettled"))))
-
-(defn batch-release-decide
-  "Release-and-credit failed transiently: wait and retry, up to a bound."
-  [ctx _ev]
-  (let [n (retries ctx :release-retries)]
-    (if (< n max-retries)
-      (-> (plan/plan) (plan/state "BATCH_RELEASE_RETRY_WAIT")
-          (plan/patch (list 'inc-in [:release-retries] 1))
-          (plan/emit-to (node-id ctx) "BatchReleaseRetry"))
-      (-> (plan/plan) (plan/state "BATCH_RELEASE_RETRY_WAIT")
-          (plan/emit-to (node-id ctx) "BatchReleaseGaveUp")))))
-
-(defn batch-fail
-  [_ctx _ev]
-  (-> (plan/plan) (plan/state "BATCH_PERMANENT_FAILURE")
-      (plan/patch (list 'assoc-in [:error] "release-and-credit exhausted its retries"))
-      (plan/emit "BatchSettled")))
 
 ;; ========================== Transaction ==============================
 
@@ -176,149 +159,119 @@
 (defn tx-validated
   [ctx _ev]
   (-> (plan/plan) (plan/state "TX_VALIDATED")
-      (plan/emit-to (node-id ctx) "TransactionFcmStart")))
+      (plan/emit-to (node-id ctx) "TransactionScreeningStart")))
 
-(defn tx-start-fcm
-  "Screen the transaction for financial crime. Synchronous external check."
+(defn tx-start-screening
+  "Screen the transaction against the sanctions list. Re-entered on retry, where
+  `:screening-retries` has already advanced the cycle."
   [ctx _ev]
-  (-> (plan/plan) (plan/state "TX_FCM")
-      (plan/call "fcm.screen" {:tx-id (node-id ctx) :amount (:amount (data ctx))
-                               :attempt (retries ctx :fcm-retries)})
-      (plan/await* "TransactionFcmCleared")))
+  (-> (plan/plan) (plan/state "TX_SCREENING")
+      (plan/call "screening.check" {:tx-id (node-id ctx) :amount (:amount (data ctx))
+                                    :attempt (retries ctx :screening-retries)})
+      (plan/await* "TransactionScreeningCleared")))
 
-(defn tx-fcm-cleared
+(defn tx-screening-cleared
   [_ctx _ev]
-  (-> (plan/plan) (plan/state "TX_FCM_COMPLETE") (plan/emit "TransactionReady")))
+  (-> (plan/plan) (plan/state "TX_SCREENED") (plan/emit "TransactionReady")))
 
-(defn tx-fcm-decide
-  "A transient FCM error retries; a persistent one fails the transaction."
+(defn tx-screening-decide
+  "A transient screening error retries; a persistent one fails the transaction."
   [ctx _ev]
-  (let [n (retries ctx :fcm-retries)]
+  (let [n (retries ctx :screening-retries)]
     (if (< n max-retries)
-      (-> (plan/plan) (plan/state "TX_FCM_RETRY_WAIT")
-          (plan/patch (list 'inc-in [:fcm-retries] 1))
-          (plan/emit-to (node-id ctx) "TransactionFcmRetry"))
-      (-> (plan/plan) (plan/state "TX_FCM_RETRY_WAIT")
-          (plan/emit-to (node-id ctx) "TransactionFcmGaveUp")))))
+      (-> (plan/plan) (plan/state "TX_SCREENING_RETRY_WAIT")
+          (plan/patch (list 'inc-in [:screening-retries] 1))
+          (plan/emit-to (node-id ctx) "TransactionScreeningRetry"))
+      (-> (plan/plan) (plan/state "TX_SCREENING_RETRY_WAIT")
+          (plan/emit-to (node-id ctx) "TransactionScreeningGaveUp")))))
 
 (defn tx-start-paying
-  "Create the Payment child and start it. Payment happens one level down."
+  "Create this cycle's Attempt child and start it. Payment happens one level
+  down; `:attempts` names the cycle, so a retry gets a fresh child."
   [ctx _ev]
-  (let [pid (str (node-id ctx) "-P")]
+  (let [aid (str (node-id ctx) "-A" (retries ctx :attempts))]
     (-> (plan/plan) (plan/state "TX_PAYING")
-        (plan/child pid "Payment")
-        (plan/emit-to pid "PaymentStartCommanded"
+        (plan/child aid "Attempt")
+        (plan/emit-to aid "AttemptCommanded"
                       {:payment-type (:payment-type (data ctx)) :amount (:amount (data ctx))}))))
 
 (defn tx-paid [_ctx _ev]
   (-> (plan/plan) (plan/state "TX_COMPLETED") (plan/emit "TransactionPaid")))
 
-(defn tx-payment-failed [_ctx _ev]
-  (-> (plan/plan) (plan/state "TX_FAILED") (plan/emit "TransactionFailedSettled")))
+(defn tx-decide-retry
+  "A rejected attempt retries the payment with a new attempt, up to a bound,
+  then gives up permanently."
+  [ctx _ev]
+  (let [n (retries ctx :attempts)]
+    (if (< n max-retries)
+      (-> (plan/plan) (plan/state "TX_RETRY_WAIT")
+          (plan/patch (list 'inc-in [:attempts] 1))
+          (plan/emit-to (node-id ctx) "TransactionRetry"))
+      (-> (plan/plan) (plan/state "TX_RETRY_WAIT")
+          (plan/emit-to (node-id ctx) "TransactionGaveUp")))))
 
 (defn tx-fail
   [_ctx ev]
   (-> (plan/plan) (plan/state "TX_FAILED")
-      (plan/patch (list 'assoc-in [:error] (or (payload ev :reason) "validation/screening failed")))
+      (plan/patch (list 'assoc-in [:error] (or (payload ev :reason) "validation, screening or payment failed")))
       (plan/emit "TransactionFailedSettled")))
-
-;; ============================ Payment ================================
-
-(defn payment-reserve
-  "Reserve liquidity for this payment. Re-entered on retry, where the payment's
-  data is already local."
-  [ctx ev]
-  (cond-> (-> (plan/plan) (plan/state "PAYMENT_RESERVING")
-              (plan/call "liquidity.reserve" {:amount (or (:amount (data ctx)) (payload ev :amount))
-                                              :attempt (retries ctx :attempts)})
-              (plan/await* "LiquidityReserved"))
-    (payload ev :payment-type)
-    (plan/patch (list 'assoc-in [:payment-type] (payload ev :payment-type))
-                (list 'assoc-in [:amount] (payload ev :amount)))))
-
-(defn payment-reserved
-  "Reservation held: route to the rail the record asked for."
-  [ctx _ev]
-  (-> (plan/plan) (plan/state "PAYMENT_RESERVED")
-      (plan/emit-to (node-id ctx)
-                    (if (= "SML" (:payment-type (data ctx))) "PaymentAttemptSml" "PaymentAttemptIp"))))
-
-(defn payment-attempt-ip
-  [ctx _ev]
-  (let [n (retries ctx :attempts)
-        aid (str (node-id ctx) "-A" n)]
-    (-> (plan/plan) (plan/state "PAYMENT_ATTEMPTING_IP")
-        (plan/child aid "Attempt")
-        (plan/emit-to aid "IpAttemptCommanded" {:amount (:amount (data ctx))}))))
-
-(defn payment-attempt-sml
-  [ctx _ev]
-  (let [n (retries ctx :attempts)
-        aid (str (node-id ctx) "-A" n)]
-    (-> (plan/plan) (plan/state "PAYMENT_ATTEMPTING_SML")
-        (plan/child aid "Attempt")
-        (plan/emit-to aid "SmlAttemptCommanded" {:amount (:amount (data ctx))}))))
-
-(defn payment-release
-  "Release this cycle's reservation: the same `:attempt` the reserve carried."
-  [ctx _ev]
-  (-> (plan/plan) (plan/state "PAYMENT_RELEASING")
-      (plan/call "liquidity.release" {:attempt (retries ctx :attempts)})
-      (plan/await* "LiquidityReleased")))
-
-(defn payment-release-if-reserved
-  [ctx _ev]
-  (-> (plan/plan) (plan/state "PAYMENT_RELEASING_IF_RESERVED")
-      (plan/call "liquidity.release" {:attempt (retries ctx :attempts)})
-      (plan/await* "LiquidityReleased")))
-
-(defn payment-completed [_ctx _ev]
-  (-> (plan/plan) (plan/state "PAYMENT_COMPLETED") (plan/emit "PaymentSettled")))
-
-(defn payment-completed-unreleased [_ctx _ev]
-  (-> (plan/plan) (plan/state "PAYMENT_COMPLETED")
-      (plan/patch (list 'assoc-in [:hold-unreleased] true))
-      (plan/emit "PaymentSettled")))
-
-(defn payment-decide-retry
-  "A reserve or attempt failure retries the whole payment, up to a bound, then
-  gives up permanently."
-  [ctx _ev]
-  (let [n (retries ctx :attempts)]
-    (if (< n max-retries)
-      (-> (plan/plan) (plan/state "PAYMENT_RETRY_WAIT")
-          (plan/patch (list 'inc-in [:attempts] 1))
-          (plan/emit-to (node-id ctx) "PaymentRetry"))
-      (-> (plan/plan) (plan/state "PAYMENT_RETRY_WAIT")
-          (plan/emit-to (node-id ctx) "PaymentGaveUp")))))
-
-(defn payment-fail [_ctx _ev]
-  (-> (plan/plan) (plan/state "PAYMENT_PERMANENT_FAILURE") (plan/emit "PaymentFailedSettled")))
 
 ;; ============================ Attempt ================================
 
-(defn attempt-ip-send
+(defn attempt-debit
+  "Debit the debtor account for this attempt. The command carries the record."
   [ctx ev]
-  (-> (plan/plan) (plan/state "ATTEMPT_IP_SENDING")
-      (plan/call "rail.ip.send" {:amount (payload ev :amount) :attempt (node-id ctx)})
-      (plan/await* "IpPaymentSent")))
+  (-> (plan/plan) (plan/state "ATTEMPT_DEBITING")
+      (plan/patch (list 'assoc-in [:amount] (payload ev :amount))
+                  (list 'assoc-in [:payment-type] (payload ev :payment-type)))
+      (plan/call "account.debit" {:amount (payload ev :amount) :attempt (node-id ctx)})
+      (plan/await* "AccountDebited")))
 
-(defn attempt-ip-sent [_ctx _ev] (-> (plan/plan) (plan/state "ATTEMPT_IP_WAITING")))
+(defn attempt-debited
+  "Debit holds: route to the rail the record asked for."
+  [ctx _ev]
+  (-> (plan/plan) (plan/state "ATTEMPT_DEBITED")
+      (plan/emit-to (node-id ctx)
+                    (if (= "SCT" (:payment-type (data ctx))) "AttemptSubmitSct" "AttemptSendInst"))))
 
-(defn attempt-sml-debit
+(defn attempt-send-inst
+  [ctx _ev]
+  (-> (plan/plan) (plan/state "ATTEMPT_INST_SENDING")
+      (plan/call "rail.inst.send" {:amount (:amount (data ctx)) :attempt (node-id ctx)})
+      (plan/await* "InstPaymentSent")))
+
+(defn attempt-inst-sent [_ctx _ev] (-> (plan/plan) (plan/state "ATTEMPT_INST_WAITING")))
+
+(defn attempt-submit-sct
+  [ctx _ev]
+  (-> (plan/plan) (plan/state "ATTEMPT_SCT_SUBMITTING")
+      (plan/call "rail.sct.submit" {:amount (:amount (data ctx)) :attempt (node-id ctx)})
+      (plan/await* "SctPaymentAccepted")))
+
+(defn attempt-reverse
+  "The rail rejected a payment already debited: reverse the debit."
   [ctx ev]
-  (-> (plan/plan) (plan/state "ATTEMPT_SML_DEBITING")
-      (plan/call "rail.sml.debit" {:amount (payload ev :amount) :attempt (node-id ctx)})
-      (plan/await* "SmlDebitSucceeded")))
+  (-> (plan/plan) (plan/state "ATTEMPT_REVERSING")
+      (plan/patch (list 'assoc-in [:error] (or (payload ev :error) "rail rejected the payment")))
+      (plan/call "account.reverse" {:amount (:amount (data ctx)) :attempt (node-id ctx)})
+      (plan/await* "DebitReversed")))
 
 (defn attempt-succeeded [_ctx ev]
   (-> (plan/plan) (plan/state "ATTEMPT_SUCCEEDED")
       (plan/patch (list 'assoc-in [:rail-ref] (payload ev :rail-ref)))
       (plan/emit "AttemptSucceeded")))
 
-(defn attempt-failed [_ctx ev]
+(defn attempt-failed [ctx ev]
   (-> (plan/plan) (plan/state "ATTEMPT_FAILED")
-      (plan/patch (list 'assoc-in [:error] (or (payload ev :error) "rail rejected the payment")))
+      (plan/patch (list 'assoc-in [:error] (or (payload ev :error) (:error (data ctx)) "attempt failed")))
+      (plan/emit "AttemptFailed")))
+
+(defn attempt-failed-unreversed
+  "The reversal itself failed: the attempt is over, and the debit must be
+  reconciled out of band."
+  [_ctx _ev]
+  (-> (plan/plan) (plan/state "ATTEMPT_FAILED")
+      (plan/patch (list 'assoc-in [:reversal-pending] true))
       (plan/emit "AttemptFailed")))
 
 ;; ============================ registry ===============================
@@ -330,45 +283,35 @@
    'file/complete file-complete
    'file/fail file-fail
 
-   'batch/provision batch-provision
+   'batch/start-validation batch-start-validation
    'batch/prepare batch-prepare
-   'batch/declined batch-declined
+   'batch/rejected batch-rejected
    'batch/start-paying batch-start-paying
-   'batch/release-and-credit batch-release-and-credit
    'batch/completed batch-completed
-   'batch/release-decide batch-release-decide
-   'batch/fail batch-fail
 
    'tx/start-validation tx-start-validation
    'tx/validated tx-validated
-   'tx/start-fcm tx-start-fcm
-   'tx/fcm-cleared tx-fcm-cleared
-   'tx/fcm-decide tx-fcm-decide
+   'tx/start-screening tx-start-screening
+   'tx/screening-cleared tx-screening-cleared
+   'tx/screening-decide tx-screening-decide
    'tx/start-paying tx-start-paying
    'tx/paid tx-paid
-   'tx/payment-failed tx-payment-failed
+   'tx/decide-retry tx-decide-retry
    'tx/fail tx-fail
 
-   'payment/reserve payment-reserve
-   'payment/reserved payment-reserved
-   'payment/attempt-ip payment-attempt-ip
-   'payment/attempt-sml payment-attempt-sml
-   'payment/release payment-release
-   'payment/release-if-reserved payment-release-if-reserved
-   'payment/completed payment-completed
-   'payment/completed-unreleased payment-completed-unreleased
-   'payment/decide-retry payment-decide-retry
-   'payment/fail payment-fail
-
-   'attempt/ip-send attempt-ip-send
-   'attempt/ip-sent attempt-ip-sent
-   'attempt/sml-debit attempt-sml-debit
+   'attempt/debit attempt-debit
+   'attempt/debited attempt-debited
+   'attempt/send-inst attempt-send-inst
+   'attempt/inst-sent attempt-inst-sent
+   'attempt/submit-sct attempt-submit-sct
+   'attempt/reverse attempt-reverse
    'attempt/succeeded attempt-succeeded
-   'attempt/failed attempt-failed})
+   'attempt/failed attempt-failed
+   'attempt/failed-unreversed attempt-failed-unreversed})
 
 (def app
   "A definition, the handlers implementing its transitions, and (empty) adapter
-  maps -- `txsm dev` fakes every effect the profile declares, which is what makes
+  maps -- `voucha dev` fakes every effect the profile declares, which is what makes
   the reference application runnable without a payment rail."
   {:definition fbt/definition
    :handlers handlers

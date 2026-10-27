@@ -71,7 +71,7 @@
 
 (def ^:private runtime {:handlers app/handlers :event {:max-attempts 5}})
 
-(defn- given-attempt-under-live-payment! []
+(defn- given-attempt-under-paying-transaction! []
   (let [aid (db/in-tx [tx *ds*]
               (let [a (compiler/compile-definition fbt/definition)]
                 (artifact/insert! tx a)
@@ -80,9 +80,8 @@
       (kernel/create-tree! tx {:tree-id "T" :artifact-id aid :root-node-id "F1"
                                :root-node-type "File"})
       (doseq [[id typ parent state] [["B1" "Batch" "F1" "BATCH_PAYING"]
-                                     ["TX1" "Transaction" "B1" "TX_VALIDATING"]
-                                     ["P1" "Payment" "TX1" "PAYMENT_ATTEMPTING_IP"]
-                                     ["A1" "Attempt" "P1" "ATTEMPT_NEW"]]]
+                                     ["TX1" "Transaction" "B1" "TX_PAYING"]
+                                     ["A1" "Attempt" "TX1" "ATTEMPT_NEW"]]]
         (node/insert! tx {:tree-id "T" :node-id id :parent-node-id parent
                           :node-type typ :local-state state
                           :local-data {:child-count 0 :counters {}}})))))
@@ -102,15 +101,16 @@
       (kernel/process-event! tx runtime event-id))
     (catch Exception e e)))
 
-(deftest block-holds-the-payment-lock-so-a-parent-cannot-move-under-the-child
+(deftest block-holds-the-transaction-lock-so-a-parent-cannot-move-under-the-child
   ;; The same guarantee as concurrency_test, but the pause is installed at the
   ;; `:transition/context-loaded` seam instead of hand-rolled inside a handler.
-  ;; The attempt's transition locks its parent Payment FOR SHARE at that seam
-  ;; (its :parent-state constraint reads the payment); blocking there holds the
-  ;; lock, so a concurrent AttemptSucceeded that would settle the payment must wait.
-  (given-attempt-under-live-payment!)
-  (submit! "ev-dispatch" "A1" "IpAttemptCommanded")
-  (submit! "ev-settle" "P1" "AttemptSucceeded")
+  ;; The attempt's transition locks its parent Transaction FOR SHARE at that seam
+  ;; (its :parent-state constraint reads the transaction); blocking there holds
+  ;; the lock, so a concurrent AttemptSucceeded that would settle the transaction
+  ;; must wait.
+  (given-attempt-under-paying-transaction!)
+  (submit! "ev-dispatch" "A1" "AttemptCommanded")
+  (submit! "ev-settle" "TX1" "AttemptSucceeded")
 
   (debug/block! :transition/context-loaded :release
                 :match #(= "A1" (:node-id (:node %)))
@@ -129,12 +129,12 @@
       (finally (debug/signal :release)))
 
     (is (= :transitioned (:outcome @attempt)))
-    (is (= "ATTEMPT_IP_SENDING" (state-of "A1")))
-    (is (= "PAYMENT_ATTEMPTING_IP" (state-of "P1")) "the blocked settle rolled back"))
+    (is (= "ATTEMPT_DEBITING" (state-of "A1")))
+    (is (= "TX_PAYING" (state-of "TX1")) "the blocked settle rolled back"))
 
-  (testing "once the child has committed, the payment settles"
+  (testing "once the child has committed, the transaction settles"
     (kernel/drain! *ds* runtime)
-    (is (= "PAYMENT_COMPLETED" (state-of "P1")))))
+    (is (= "TX_COMPLETED" (state-of "TX1")))))
 
 ;; --- the proof: a dispatch-time request transform ----------------------------
 

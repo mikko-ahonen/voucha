@@ -13,7 +13,7 @@ The proposal's goal is that application code should not have to carry so many co
 concurrency, persistence, crash recovery, effect retry and uncertainty, audit — because a
 restricted model over a trusted runtime carries them instead. That is the database thesis
 applied to stateful application logic, one of the most successful ideas in computing, and the
-experiment supports it directly: the 37 handlers in the payment-engine example contain no
+experiment supports it directly: the 37 handlers in the SEPA instant payment example contain no
 locking, no transaction management, no retry or idempotency bookkeeping, no recovery code and no
 audit logging. Each is a few lines returning a plan. Every one of those concerns was removed
 from application code and absorbed by the platform. At the application layer, the goal is
@@ -100,7 +100,7 @@ provenance.
 
 ## 4. The expressiveness risk materialized
 
-Structural, but addressable by design. Re-expressing a realistic payment engine in the model
+Structural, but addressable by design. Re-expressing a realistic payment process in the model
 forced the design in ways that cost domain fidelity: one transition per (type, from, event)
 turns business branching (approved/declined) into event proliferation or deciding states; there
 is no broadcast to children, so fan-out means parents tracking child ids and commanding each —
@@ -155,7 +155,7 @@ structural modelling error instantly, and runtime plan validation rejected handl
 before any effect became visible — and those are measurable against a conventional
 implementation now.
 
-The reference payment engine we modelled against is such a conventional implementation: status
+The conventional payment system we modelled against is such an implementation: status
 columns, a single transition chokepoint validating against a declared transition table, workers
 on `select_for_update`, a tick loop, engine-side timeouts, a consistency checker, and a P model.
 It captured a large share of the value cheaply. voucha's marginal guarantees are real — atomic

@@ -1,5 +1,5 @@
 (ns voucha.compiler-test
-  "Phase 2: every compiler validation rule gets a definition that trips it.
+  "Every compiler validation rule gets a definition that trips it.
 
   The tests deliberately use profile-shaped node type names to demonstrate that
   the compiler can produce the design-35 worked error about Batch and
@@ -7,6 +7,7 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [voucha.compiler :as compiler]
+            [voucha.profile :as profile]
             [voucha.profiles.file-batch-transaction :as fbt]))
 
 (def minimal
@@ -250,12 +251,12 @@
         b (compiler/compile-definition fbt/definition)]
     (is (= (:artifact-id a) (:artifact-id b)))
     (is (= "file-batch-transaction" (:profile-name a)))
-    (is (= "v2" (:profile-version a)))))
+    (is (= "v3" (:profile-version a)))))
 
 (deftest standard-profile-encodes-the-design-constraints
   (let [{:keys [specs]} (compiler/compile-definition fbt/definition)]
     (testing "a transaction cannot pay unless its batch is actively paying (design 14)"
-      (let [t (compiler/transition-for specs "Transaction" "TX_FCM_COMPLETE" "TransactionPayCommanded")]
+      (let [t (compiler/transition-for specs "Transaction" "TX_SCREENED" "TransactionPayCommanded")]
         (is (= [{:constraint :parent-state
                  :allowed ["BATCH_PAYING"]}]
                (:requires t)))))
@@ -269,17 +270,17 @@
     (testing "a file cannot complete unless all batches are terminal (design 17)"
       (let [t (compiler/transition-for specs "File" "PROCESSING_BATCHES" "BatchSettled")]
         (is (= [{:constraint :counters-cover-children
-                 :counters [:batches-completed :batches-failed]}]
+                 :counters [:batches-completed :batches-rejected]}]
                (:requires t)))))
 
-    (testing "an attempt may run only while its payment is attempting that rail (design 14)"
-      (let [t (compiler/transition-for specs "Attempt" "ATTEMPT_NEW" "IpAttemptCommanded")]
-        (is (= ["PAYMENT_ATTEMPTING_IP"] (:allowed (first (:requires t)))))))
+    (testing "an attempt may run only while its transaction is paying (design 14)"
+      (let [t (compiler/transition-for specs "Attempt" "ATTEMPT_NEW" "AttemptCommanded")]
+        (is (= ["TX_PAYING"] (:allowed (first (:requires t)))))))
 
-    (testing "the IP rail effect resolves uncertainty by querying, never resubmitting (design 29)"
-      (let [e (compiler/effect-spec specs "rail.ip.send")]
+    (testing "the instant rail effect resolves uncertainty by querying, never resubmitting (design 29)"
+      (let [e (compiler/effect-spec specs "rail.inst.send")]
         (is (= :query (:uncertainty-policy e)))
-        (is (= "rail.ip.status" (:status-query e)))))
+        (is (= "rail.inst.status" (:status-query e)))))
 
     (testing "counters route child states to parent aggregates (D6)"
       (is (= [:tx-paid] (compiler/counters-watching specs "Batch" "Transaction" "TX_COMPLETED")))
@@ -298,6 +299,23 @@
           ;; strip comments and docstrings is overkill; check code forms only by
           ;; looking for the words as quoted string literals used in logic
           offenders (filter #(re-find (re-pattern (str "\\(=\\s+\"" % "\"")) src)
-                            ["File" "Batch" "Transaction" "Payment" "Attempt"])]
+                            ["File" "Batch" "Transaction" "Attempt"])]
       (is (empty? offenders)
           (format "%s compares against profile node type(s) %s" ns* offenders)))))
+
+(deftest a-domain-layer-extends-the-profile-rather-than-replacing-it
+  ;; A domain adds a state, an event and two transitions to the File lifecycle.
+  ;; The profile's own states must survive, or every transition it declares
+  ;; becomes a reference to an unknown state.
+  (let [domain {:events #{"FileApprovalRequired" "FileApproved"}
+                :node-types {"File" {:states ["FILE_AWAITING_APPROVAL"]}}
+                :transitions
+                [{:node-type "File" :from "WRITING_RECEIVE_FILE" :on "FileApprovalRequired"
+                  :to "FILE_AWAITING_APPROVAL" :handler 'file/hold-for-approval}
+                 {:node-type "File" :from "FILE_AWAITING_APPROVAL" :on "FileApproved"
+                  :to "PROCESSING_BATCHES" :handler 'file/start-batches}]}
+        d (profile/derive-definition fbt/definition domain)]
+    (is (empty? (compiler/validate d)) (compiler/explain (compiler/validate d)))
+    (is (contains? (set (get-in d [:node-types "File" :states])) "FILE_NEW") "the profile's states survive")
+    (is (contains? (set (get-in d [:node-types "File" :states])) "FILE_AWAITING_APPROVAL") "and the domain's is added")
+    (is (contains? (:events d) "FileReceived"))))

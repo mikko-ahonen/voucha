@@ -45,15 +45,15 @@
   {:handlers app/handlers
    :event {:max-attempts 3}
    :dispatcher {:batch-size 10 :backoff-ms backoff-ms :max-attempts 3 :lease-ms lease-ms}
-   :effect-adapters (merge {"liquidity.reserve" (fake/effect-adapter [{:outcome :completed}])
-                            "liquidity.release" (fake/effect-adapter [{:outcome :completed}])
-                            "rail.sml.debit"    (fake/effect-adapter [{:outcome :completed}])}
+   :effect-adapters (merge {"account.debit"   (fake/effect-adapter [{:outcome :completed}])
+                            "account.reverse" (fake/effect-adapter [{:outcome :completed}])
+                            "rail.sct.submit" (fake/effect-adapter [{:outcome :completed}])}
                            adapters)
    :store-adapters {"file.writeReceive" store}})
 
 (defn- new-tree!
-  "File -> Batch -> Transaction -> Payment, built directly (as effect_lifecycle_test
-  does), so a Payment can be driven down a rail."
+  "File -> Batch -> Transaction, built directly (as effect_lifecycle_test does)
+  with the batch already paying, so `pay!` can drive an Attempt down a rail."
   ([] (new-tree! fbt/definition))
   ([definition]
    (let [aid (db/in-tx [tx *ds*]
@@ -63,7 +63,7 @@
        (kernel/create-tree! tx {:tree-id "T" :artifact-id aid :root-node-id "F1" :root-node-type "File"})
        (kernel/add-child! tx {:tree-id "T" :parent-node-id "F1" :node-id "B1" :node-type "Batch"})
        (kernel/add-child! tx {:tree-id "T" :parent-node-id "B1" :node-id "TX1" :node-type "Transaction"})
-       (kernel/add-child! tx {:tree-id "T" :parent-node-id "TX1" :node-id "P1" :node-type "Payment"}))
+       (node/update-state! tx (assoc (node/fetch tx "T" "B1") :local-state "BATCH_PAYING")))
      aid)))
 
 (defn- send! [rt node-id event-type payload]
@@ -71,6 +71,20 @@
     (kernel/submit-event! tx {:event-id (str (gensym "ev")) :tree-id "T"
                               :target-node-id node-id :event-type event-type :payload payload}))
   (kernel/drain! *ds* rt))
+
+(defn- pay!
+  "TX1 is screened and carries its record; command it to pay. The profile creates
+  `TX1-A0`, whose `account.debit` is then CREATED."
+  [rt payment-type amount]
+  (db/in-tx [tx *ds*]
+    (let [n (node/fetch tx "T" "TX1")
+          b (node/fetch tx "T" "B1")]
+      (node/update-state! tx (assoc n :local-state "TX_SCREENED"
+                                    :local-data (assoc (:local-data n) :payment-type payment-type :amount amount)))
+      ;; TX_SCREENED is a counted state: the batch's counter must say so, or the
+      ;; invariant oracle (I3) will rightly object when the transaction leaves it.
+      (node/update-state! tx (assoc-in b [:local-data :counters :tx-ready] 1))))
+  (send! rt "TX1" "TransactionPayCommanded" {}))
 
 (defn- state-of [node-id] (:local-state (db/in-tx [tx *ds*] (node/fetch tx "T" node-id))))
 (defn- the-effect [owner name*]
@@ -125,57 +139,58 @@
 
 (deftest a-stranded-query-effect-is-resolved-by-asking-never-by-resending
   (new-tree!)
-  (let [sml (fake/effect-adapter [{:outcome :completed :external-request-id "SML-1"}]
-                                 {:outcome :completed :external-request-id "SML-1"
-                                  :payload {:rail-ref "SML-OK"}})
-        rt (runtime {:adapters {"rail.sml.debit" sml}})]
-    (send! rt "P1" "PaymentStartCommanded" {:payment-type "SML" :amount 200})
-    (dispatcher/run-once! *ds* rt)          ; liquidity.reserve completes
-    (kernel/drain! *ds* rt)                 ; -> PAYMENT_ATTEMPTING_SML, P1-A0 debiting
-    (is (= "ATTEMPT_SML_DEBITING" (state-of "P1-A0")))
-    (strand! rt "rail.sml.debit")
-    (is (= [:dispatch] (mapv :op (fake/calls sml))) "one real send went out")
+  (let [sct (fake/effect-adapter [{:outcome :completed :external-request-id "SCT-1"}]
+                                 {:outcome :completed :external-request-id "SCT-1"
+                                  :payload {:rail-ref "SCT-OK"}})
+        rt (runtime {:adapters {"rail.sct.submit" sct}})]
+    (pay! rt "SCT" 200)
+    (dispatcher/run-once! *ds* rt)          ; account.debit completes
+    (kernel/drain! *ds* rt)                 ; -> ATTEMPT_SCT_SUBMITTING
+    (is (= "ATTEMPT_SCT_SUBMITTING" (state-of "TX1-A0")))
+    (strand! rt "rail.sct.submit")
+    (is (= [:dispatch] (mapv :op (fake/calls sct))) "one real send went out")
 
     (testing "reclaim asks the rail what happened"
       (let [r (dispatcher/run-once! *ds* rt)]
         (is (= 1 (:reclaimed r))))
-      (is (= [:dispatch :query-status] (mapv :op (fake/calls sml)))
+      (is (= [:dispatch :query-status] (mapv :op (fake/calls sct)))
           "exactly one dispatch ever: a query, not a resend (D8, I7)")
-      (is (= "COMPLETED" (:status (the-effect "P1-A0" "rail.sml.debit")))))
+      (is (= "COMPLETED" (:status (the-effect "TX1-A0" "rail.sct.submit")))))
 
     (testing "the answer drives the node like any outcome"
       (kernel/drain! *ds* rt)
-      (is (= "ATTEMPT_SUCCEEDED" (state-of "P1-A0")))
-      (is (:ok? (db/in-tx [tx *ds*] (inv/check-all tx :dispatching-bound-ms lease-ms)))))))
+      (is (= "ATTEMPT_SUCCEEDED" (state-of "TX1-A0")))
+      (let [r (db/in-tx [tx *ds*] (inv/check-all tx :dispatching-bound-ms lease-ms))]
+        (is (:ok? r) (pr-str (:violations r)))))))
 
 (deftest a-stranded-query-effect-with-an-inconclusive-answer-waits-for-reconciliation
   (new-tree!)
-  (let [sml (fake/effect-adapter [{:outcome :completed}] {:outcome :unknown})
-        rt (runtime {:adapters {"rail.sml.debit" sml}})]
-    (send! rt "P1" "PaymentStartCommanded" {:payment-type "SML" :amount 200})
+  (let [sct (fake/effect-adapter [{:outcome :completed}] {:outcome :unknown})
+        rt (runtime {:adapters {"rail.sct.submit" sct}})]
+    (pay! rt "SCT" 200)
     (dispatcher/run-once! *ds* rt)
     (kernel/drain! *ds* rt)
-    (strand! rt "rail.sml.debit")
+    (strand! rt "rail.sct.submit")
     (dispatcher/run-once! *ds* rt)
-    (let [e (the-effect "P1-A0" "rail.sml.debit")]
+    (let [e (the-effect "TX1-A0" "rail.sct.submit")]
       (is (= "DISPATCHED" (:status e)) "parked where only the reconciliation path can claim it")
       (is (some? (:next-attempt-at (db/in-tx [tx *ds*]
                                      (let [r (db/execute-one! tx ["SELECT next_attempt_at FROM effect_instance WHERE effect_instance_id = ?"
                                                                    (:effect-instance-id e)])]
                                        {:next-attempt-at (:next_attempt_at r)})))))
-      (is (= [:dispatch :query-status] (mapv :op (fake/calls sml))))
+      (is (= [:dispatch :query-status] (mapv :op (fake/calls sct))))
       (is (empty? (stranded))))))
 
 ;; --- manual: a human decides ------------------------------------------------------------
 
 (deftest a-stranded-manual-effect-is-parked-for-an-operator
-  (let [manual-def (assoc-in fbt/definition [:effects "liquidity.reserve" :uncertainty-policy] :manual)]
+  (let [manual-def (assoc-in fbt/definition [:effects "account.debit" :uncertainty-policy] :manual)]
     (new-tree! manual-def)
     (let [rt (runtime {})]
-      (send! rt "P1" "PaymentStartCommanded" {:payment-type "SML" :amount 200})
-      (strand! rt "liquidity.reserve")
+      (pay! rt "SCT" 200)
+      (strand! rt "account.debit")
       (dispatcher/run-once! *ds* rt)
-      (let [e (the-effect "P1" "liquidity.reserve")]
+      (let [e (the-effect "TX1-A0" "account.debit")]
         (is (= "DISPATCH_FAILED" (:status e)))
         (is (true? (:requires-operator (:failure-payload e))))
         (is (= ["ERROR"] (attempt-statuses e)))

@@ -32,7 +32,7 @@ Goal: project skeleton plus the runtime-owned storage model (§43–51).
 - [x] Project scaffolding: `deps.edn`, source/test layout, `tests/` at repo root, version.txt, CHANGES.md
 - [x] PostgreSQL for dev/test; connection pooling (HikariCP) and config loading.
       *Uses Zonky embedded-postgres in-process rather than docker-compose — no Docker dependency, and §61's
-      `txsm dev` local database can reuse it.*
+      `voucha dev` local database can reuse it.*
 - [x] Migration tooling (migratus) and baseline migration set for the generic tables:
       `execution_artifact`, `execution_tree`, `state_node`, `node_transition_log`, `event_log`,
       `effect_instance`, `effect_attempt`, `outbox`, `timeout_schedule`, `runtime_record`, `effect_write_log` (§44–51)
@@ -310,7 +310,7 @@ against `state_node` joined to `effect_instance`, not merely per-effect).
       almost always a typo. (Warning, not error: fire-and-forget audit events are legitimate.)
       *`compiler/warnings` rides alongside the artifact, never inside it: warnings describe the
       definition, they are not rules the kernel executes, and hashing them would make advice change
-      the artifact id. `txsm compile` prints them to stderr; `txsm dev` prints them in its banner.*
+      the artifact id. `voucha compile` prints them to stderr; `voucha dev` prints them in its banner.*
 - [x] Tests: handler emitting an undeclared event aborts the transition atomically; `emit-to` to a
       nonexistent node aborts; `emit-to` to a same-plan child succeeds (regression: `tx-post` does
       exactly this).
@@ -318,12 +318,12 @@ against `state_node` joined to `effect_instance`, not merely per-effect).
 Exit criteria: a plan cannot introduce an event type the artifact never declared; full suite green.
 **Met** (`tests/voucha/plan_validation_test.clj`).
 
-### F4 — `txsm init` and `txsm dev` (§60, §61)
+### F4 — `voucha init` and `voucha dev` (§60, §61)
 
-- [x] `txsm dev`: start embedded Postgres (promote the Zonky dependency into a `:dev` alias), run
+- [x] `voucha dev`: start embedded Postgres (promote the Zonky dependency into a `:dev` alias), run
       migrations, compile a definition var given on the command line, register its handlers, start
       kernel + dispatcher workers with fake adapters for any effect lacking a real one, and print the
-      JDBC URL so `txsm inspect`/`send-event`/`chain` work against the running instance.
+      JDBC URL so `voucha inspect`/`send-event`/`chain` work against the running instance.
       *`voucha.dev` lives under `dev/` rather than `src/`: it is the only namespace depending on an
       embedded database, and a production runtime must never load it. The CLI reaches it with
       `requiring-resolve` and says so if the alias is missing. A fake carries an effect only as far as
@@ -340,14 +340,14 @@ Exit criteria: a plan cannot introduce an event type the artifact never declared
       admin API so acknowledgement/completion/failure/timeout can be injected without a REPL (§61's
       simulation list). *`POST /simulate/callback` and `POST /simulate/timeouts`; the latter fires both
       the transition-level and the new effect-level scans.*
-- [x] `txsm init`: scaffold a project — `deps.edn` depending on voucha, a definition stub extending
+- [x] `voucha init`: scaffold a project — `deps.edn` depending on voucha, a definition stub extending
       the standard profile, a handlers namespace stub, and a smoke test using the harness.
       *The stub starts from the reference handlers and overrides one, so the generated project compiles,
-      boots under `txsm dev` and passes its own smoke test before the first edit. `init` refuses to
+      boots under `voucha dev` and passes its own smoke test before the first edit. `init` refuses to
       overwrite an existing file.*
-- [x] E2E test: `txsm dev` boots, accepts an event over the admin API, advances a node, answers `why`.
+- [x] E2E test: `voucha dev` boots, accepts an event over the admin API, advances a node, answers `why`.
 
-Exit criteria: the §61 checklist is demonstrable end-to-end from a fresh `txsm init` project. **Met**:
+Exit criteria: the §61 checklist is demonstrable end-to-end from a fresh `voucha init` project. **Met**:
 `tests/voucha/dev_test.clj` boots the real runtime (embedded Postgres, workers, HTTP server) and drives
 the reference app over HTTP; the scaffolded project's own smoke test passes against a local voucha.
 

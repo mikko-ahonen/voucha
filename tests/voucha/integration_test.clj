@@ -1,12 +1,12 @@
 (ns voucha.integration-test
-  "Phase 8: hardening.
+  "Hardening.
 
   Everything here is about what happens when the world misbehaves -- concurrent
   workers, crashed processes, wide trees, artifacts that moved on. The unit
   tests prove the kernel is correct when it is left alone; these prove it is
   correct when it is not.
 
-  Reframed onto the payment-engine profile: the aggregate that concurrent
+  Reframed onto the reference profile: the aggregate that concurrent
   siblings contend on is a batch's `tx-ready` counter (a screened transaction
   folds itself in), the uncertain external call is a payment rail (a :query
   effect resolved by asking, never by resending), and the store effect whose
@@ -43,15 +43,13 @@
   ([overrides]
    (runtime/runtime
     {:handlers (or (:handlers overrides) app/handlers)
-     :effect-adapters (merge {"provision.reserve"          (fake/effect-adapter [(completed)])
-                              "provision.releaseAndCredit" (fake/effect-adapter [(completed)])
-                              "fcm.screen"                 (fake/effect-adapter [(completed)])
-                              "liquidity.reserve"          (fake/effect-adapter [(completed)])
-                              "liquidity.release"          (fake/effect-adapter [(completed)])
-                              ;; IP is async; SML is a synchronous debit.
-                              "rail.ip.send"               (fake/effect-adapter [{:outcome :dispatched}])
-                              "rail.sml.debit"             (fake/effect-adapter [{:outcome :completed
-                                                                                 :external-request-id "SML-1"}])}
+     :effect-adapters (merge {"screening.check" (fake/effect-adapter [(completed)])
+                              "account.debit"   (fake/effect-adapter [(completed)])
+                              "account.reverse" (fake/effect-adapter [(completed)])
+                              ;; SCT Inst is async; SCT is a synchronous submission.
+                              "rail.inst.send"  (fake/effect-adapter [{:outcome :dispatched}])
+                              "rail.sct.submit" (fake/effect-adapter [{:outcome :completed
+                                                                      :external-request-id "SCT-1"}])}
                              (:effect-adapters overrides))
      :store-adapters (merge {"file.writeReceive" (fake/store-adapter)
                              "file.writeResult"  (fake/store-adapter)}
@@ -101,20 +99,19 @@
                  (db/in-tx [tx *ds*] (tlog/history tx tree-id node-id)))))
 
 (defn- batch-with-transactions!
-  "Batch B1 with `n` transactions parked in TX_FCM -- each has validated and is
-  now awaiting its financial-crime screening. Delivering `TransactionFcmCleared`
+  "Batch B1 with `n` transactions parked in TX_SCREENING -- each has validated and
+  is now awaiting its sanctions screening. Delivering `TransactionScreeningCleared`
   to a transaction folds it into the batch's `tx-ready` counter, the aggregate
   every concurrency test here contends on. Driven purely by events, so nothing
   but the pending screenings is left outstanding."
   [r n]
   (new-tree!)
   (let [tx-ids (mapv #(str "TX" %) (range n))
-        txns (mapv (fn [id] {:tx-id id :amount 100 :payment-type "SML"}) tx-ids)]
+        txns (mapv (fn [id] {:tx-id id :amount 100 :payment-type "SCT"}) tx-ids)]
     (receive-file! [{:batch-id "B1" :transactions txns}])
     (kernel/drain! *ds* r)              ; F1 -> WRITING_RECEIVE_FILE
-    (send! r "F1" "ReceiveFileWritten") ; F1 -> PROCESSING_BATCHES, B1 -> BATCH_PROVISIONING
-    (send! r "B1" "BatchProvisioned")   ; B1 -> BATCH_PREPARING; children cascade to TX_FCM
-    tx-ids))
+    (send! r "F1" "ReceiveFileWritten") ; F1 -> PROCESSING_BATCHES, B1 validates and prepares;
+    tx-ids))                            ; children cascade to TX_SCREENING
 
 ;; --- concurrency -------------------------------------------------------------------
 
@@ -124,7 +121,7 @@
   ;; and land -- never be silently dropped.
   (let [r (rt)
         tx-ids (batch-with-transactions! r 2)]
-    (doseq [t tx-ids] (submit! t "TransactionFcmCleared"))
+    (doseq [t tx-ids] (submit! t "TransactionScreeningCleared"))
 
     (let [results (mapv deref
                         [(future (kernel/drain! *ds* r))
@@ -137,7 +134,7 @@
     (is (every? #(= "TX_PAYING" (state-of %)) tx-ids)
         "both children were accounted for and advanced past the fold")
     (testing "each child folded in exactly once"
-      (doseq [t tx-ids] (is (= 1 (handler-count t "tx/fcm-cleared")))))
+      (doseq [t tx-ids] (is (= 1 (handler-count t "tx/screening-cleared")))))
     (is (= "BATCH_PAYING" (state-of "B1"))
         "the aggregate rule fired once every child was accounted for")
     (is (= 1 (handler-count "B1" "batch/start-paying"))
@@ -146,7 +143,7 @@
 (deftest a-lost-race-does-not-lose-the-event
   (let [r (rt)
         tx-ids (batch-with-transactions! r 3)]
-    (doseq [t tx-ids] (submit! t "TransactionFcmCleared"))
+    (doseq [t tx-ids] (submit! t "TransactionScreeningCleared"))
     (mapv deref (repeatedly 3 #(future (kernel/drain! *ds* r))))
     (dotimes [_ 4] (kernel/drain! *ds* r))
 
@@ -155,14 +152,14 @@
         "no event was parked: contention is retried, not treated as poison")
     (testing "each event produced exactly one checkpoint"
       (doseq [t tx-ids]
-        (is (= 1 (handler-count t "tx/fcm-cleared")))))))
+        (is (= 1 (handler-count t "tx/screening-cleared")))))))
 
 (deftest two-runtime-nodes-never-double-transition
   ;; Design 64: identical runtime nodes over one database, claiming with
   ;; FOR UPDATE SKIP LOCKED.
   (let [r (rt)
         tx-ids (batch-with-transactions! r 6)]
-    (doseq [t tx-ids] (submit! t "TransactionFcmCleared"))
+    (doseq [t tx-ids] (submit! t "TransactionScreeningCleared"))
     (mapv deref (repeatedly 4 #(future (kernel/drain! *ds* r))))
     (dotimes [_ 4] (kernel/drain! *ds* r))
 
@@ -172,40 +169,40 @@
       (is (= 1 (handler-count "B1" "batch/start-paying"))))))
 
 (deftest concurrent-dispatchers-send-an-effect-once
-  (let [provision (fake/effect-adapter [(completed)])
-        r (rt {:effect-adapters {"provision.reserve" provision}})]
-    ;; Drive B1 into BATCH_PROVISIONING, where a single provision.reserve intent
-    ;; sits ready for dispatch.
+  (let [screening (fake/effect-adapter [(completed)])
+        r (rt {:effect-adapters {"screening.check" screening}})]
+    ;; Drive TX0 into TX_SCREENING, where a single screening.check intent sits
+    ;; ready for dispatch.
     (new-tree!)
-    (receive-file! [{:batch-id "B1" :transactions [{:tx-id "TX0" :amount 100 :payment-type "SML"}]}])
+    (receive-file! [{:batch-id "B1" :transactions [{:tx-id "TX0" :amount 100 :payment-type "SCT"}]}])
     (kernel/drain! *ds* r)          ; F1 -> WRITING_RECEIVE_FILE
     (dispatcher/run-once! *ds* r)   ; file.writeReceive completes
-    (kernel/drain! *ds* r)          ; F1 -> PROCESSING_BATCHES, B1 -> BATCH_PROVISIONING
-    (is (= "BATCH_PROVISIONING" (state-of "B1")))
+    (kernel/drain! *ds* r)          ; F1 -> PROCESSING_BATCHES, B1 prepares, TX0 -> TX_SCREENING
+    (is (= "TX_SCREENING" (state-of "TX0")))
 
     (mapv deref (repeatedly 4 #(future (dispatcher/dispatch-once! *ds* r))))
-    (is (= 1 (count (filter #(= :dispatch (:op %)) (fake/calls provision))))
+    (is (= 1 (count (filter #(= :dispatch (:op %)) (fake/calls screening))))
         "four dispatchers, one external call")))
 
 ;; --- crash and restart ----------------------------------------------------------------
 
 (deftest a-crash-after-the-external-call-leaves-an-uncertain-effect
-  ;; The dispatcher sent the debit and died before recording the outcome. A rail
+  ;; The dispatcher sent the submission and died before recording the outcome. A rail
   ;; is a :query effect: it must not be resent blindly -- the rail may hold it --
   ;; only asked.
   (let [rail (fake/effect-adapter [{:throw "process died mid-call"}]
-                                  {:outcome :completed :external-request-id "SML-RECOVERED"})
-        r (rt {:effect-adapters {"rail.sml.debit" rail}})]
+                                  {:outcome :completed :external-request-id "SCT-RECOVERED"})
+        r (rt {:effect-adapters {"rail.sct.submit" rail}})]
     (new-tree!)
-    (receive-file! [{:batch-id "B1" :transactions [{:tx-id "TX1" :amount 100 :payment-type "SML"}]}])
+    (receive-file! [{:batch-id "B1" :transactions [{:tx-id "TX1" :amount 100 :payment-type "SCT"}]}])
     (runtime/settle! *ds* r)
 
-    (let [e (first (filter #(= "rail.sml.debit" (:effect-name %))
-                           (db/in-tx [tx *ds*] (effect/by-owner tx tree-id "TX1-P-A0"))))]
+    (let [e (first (filter #(= "rail.sct.submit" (:effect-name %))
+                           (db/in-tx [tx *ds*] (effect/by-owner tx tree-id "TX1-A0"))))]
       (is (= "COMPLETED" (:status e)) "resolved by asking, not by resending")
-      (is (= "SML-RECOVERED" (:external-request-id e))))
+      (is (= "SCT-RECOVERED" (:external-request-id e))))
     (is (= 1 (count (filter #(= :dispatch (:op %)) (fake/calls rail))))
-        "the debit was sent exactly once, despite the crash")))
+        "the submission was sent exactly once, despite the crash")))
 
 (deftest restart-resumes-from-the-last-checkpoint
   ;; Design 20: restart is not rerunning the chain, it is resuming from committed
@@ -213,7 +210,7 @@
   (let [store (fake/store-adapter)
         r (rt {:store-adapters {"file.writeReceive" store}})]
     (new-tree!)
-    (receive-file! [{:batch-id "B1" :transactions [{:tx-id "TX0" :amount 100 :payment-type "SML"}]}])
+    (receive-file! [{:batch-id "B1" :transactions [{:tx-id "TX0" :amount 100 :payment-type "SCT"}]}])
     (kernel/drain! *ds* r)          ; F1 -> WRITING_RECEIVE_FILE (store intent created)
     (dispatcher/run-once! *ds* r)   ; the receive-file write commits
     (kernel/drain! *ds* r)          ; F1 -> PROCESSING_BATCHES
@@ -233,7 +230,7 @@
         broken (assoc r :handlers (assoc app/handlers 'file/received
                                          (fn [_ _] (throw (RuntimeException. "killed mid-transition")))))]
     (new-tree!)
-    (receive-file! [{:batch-id "B1" :transactions [{:tx-id "TX0" :amount 100 :payment-type "SML"}]}])
+    (receive-file! [{:batch-id "B1" :transactions [{:tx-id "TX0" :amount 100 :payment-type "SCT"}]}])
     (kernel/drain! *ds* broken)
 
     (is (= "FILE_NEW" (state-of "F1")) "no state change")
@@ -253,7 +250,7 @@
   (let [r (rt)
         n 150
         tx-ids (batch-with-transactions! r n)]
-    (doseq [t tx-ids] (submit! t "TransactionFcmCleared"))
+    (doseq [t tx-ids] (submit! t "TransactionScreeningCleared"))
     (let [start (System/nanoTime)]
       (dotimes [_ 3] (kernel/drain! *ds* r))
       (let [elapsed-ms (/ (- (System/nanoTime) start) 1e6)]
@@ -269,7 +266,7 @@
   ;; completion while new trees start on the new one.
   (let [r (rt)
         old-aid (install!)
-        new-def (assoc-in fbt/definition [:profile :version] "v3")
+        new-def (assoc-in fbt/definition [:profile :version] "v4")
         new-aid (db/in-tx [tx *ds*]
                   (let [a (compiler/compile-definition new-def)]
                     (artifact/insert! tx a) (:artifact-id a)))]
@@ -300,11 +297,11 @@
 (deftest the-runtime-settles
   (let [r (rt)]
     (new-tree!)
-    ;; SML transactions only -- a synchronous rail, so the file settles without
+    ;; SCT transactions only -- a synchronous rail, so the file settles without
     ;; any out-of-band callback.
     (receive-file! [{:batch-id "B1"
-                     :transactions [{:tx-id "TX0" :amount 100 :payment-type "SML"}
-                                    {:tx-id "TX1" :amount 100 :payment-type "SML"}]}])
+                     :transactions [{:tx-id "TX0" :amount 100 :payment-type "SCT"}
+                                    {:tx-id "TX1" :amount 100 :payment-type "SCT"}]}])
     (runtime/settle! *ds* r)
     (is (= "FILE_COMPLETED" (state-of "F1")))
     (is (empty? (db/in-tx [tx *ds*] (event/claim-pending tx 10)))
@@ -316,7 +313,7 @@
   (let [store (fake/store-adapter [{:throw "store down"}])
         r (rt {:store-adapters {"file.writeReceive" store}})]
     (new-tree!)
-    (receive-file! [{:batch-id "B1" :transactions [{:tx-id "TX0" :amount 100 :payment-type "SML"}]}])
+    (receive-file! [{:batch-id "B1" :transactions [{:tx-id "TX0" :amount 100 :payment-type "SCT"}]}])
     (kernel/drain! *ds* r)          ; F1 -> WRITING_RECEIVE_FILE (store intent created)
     (dispatcher/run-once! *ds* r)   ; the write fails -> DISPATCH_FAILED
 

@@ -46,7 +46,7 @@
   ;; adapter call and before recording, a new one is started, and the lease-based
   ;; reclaim resolves the effect -- across processes, with the oracle watching.
   (let [workload (w/generate 202 {:files 1 :batches [1 1] :transactions [1 2]
-                                  :p-declined 0 :p-invalid 0 :p-rail-permanent 0})
+                                  :p-rejected 0 :p-invalid 0 :p-rail-permanent 0})
         r (run workload {:kernels 1 :dispatchers 1 :rails 1
                          :armed {["dispatcher" 0] {:point :effect/after-call :on-hit 1}}})]
     (is (some #(and (= :died (:event %)) (= "dispatcher" (:role %))) (:schedule r))

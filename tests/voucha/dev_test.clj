@@ -1,5 +1,5 @@
 (ns voucha.dev-test
-  "Phase 9, audit finding F4: `txsm dev` and the admin API.
+  "`voucha dev` and the admin API.
 
   Design 61 asks for a local runtime in which the whole lifecycle can be driven
   without a network: kernel, dispatchers, fake adapters, simulation controls, and
@@ -65,10 +65,9 @@
 
 (deftest dev-mode-boots-a-complete-runtime
   (is (str/starts-with? (:jdbc-url *instance*) "jdbc:postgresql:")
-      "the JDBC url is printed so txsm inspect can reach this instance")
+      "the JDBC url is printed so voucha inspect can reach this instance")
   (is (pos? (:admin-port *instance*)))
-  (is (= #{"provision.reserve" "provision.releaseAndCredit" "fcm.screen"
-           "liquidity.reserve" "liquidity.release" "rail.ip.send" "rail.sml.debit"
+  (is (= #{"screening.check" "account.debit" "account.reverse" "rail.inst.send" "rail.sct.submit"
            "file.writeReceive" "file.writeResult"}
          (set (:faked-effects *instance*)))
       "every effect without a real adapter got a fake, and dev mode says which")
@@ -131,43 +130,43 @@
 
 (deftest simulation-controls-drive-an-effect-to-completion-over-http
   (POST "/tree" {:tree-id "sim-tree" :root-node-id "F2" :root-node-type "File"})
-  ;; One IP transaction. The dev workers drive the whole pipeline autonomously --
-  ;; the store, provisioning, screening and liquidity fakes all complete -- until
-  ;; the IP rail, whose fake only dispatches and then waits for an out-of-band
-  ;; response the operator must inject.
+  ;; One instant transaction. The dev workers drive the whole pipeline
+  ;; autonomously -- the store, screening and account fakes all complete -- until
+  ;; the instant rail, whose fake only dispatches and then waits for an
+  ;; out-of-band response the operator must inject.
   (POST "/event" {:tree-id "sim-tree" :node-id "F2" :event-type "FileReceived"
                   :payload {:name "f"
                             :batches [{:batch-id "SB1"
-                                       :transactions [{:tx-id "ST1" :amount 100 :payment-type "IP"}]}]}})
+                                       :transactions [{:tx-id "ST1" :amount 100 :payment-type "INST"}]}]}})
 
   (testing "the fake store adapter completes the store effect and the node resumes"
     (is (= "PROCESSING_BATCHES" (await-state "sim-tree" "F2" "PROCESSING_BATCHES"))
         "the dispatcher worker ran the fake receive-file store and its event drove the node"))
 
-  (testing "the fake IP rail stops at its dispatch, as its declared lifecycle says"
-    (is (= "ATTEMPT_IP_WAITING" (await-state "sim-tree" "ST1-P-A0" "ATTEMPT_IP_WAITING"))
+  (testing "the fake instant rail stops at its dispatch, as its declared lifecycle says"
+    (is (= "ATTEMPT_INST_WAITING" (await-state "sim-tree" "ST1-A0" "ATTEMPT_INST_WAITING"))
         "a fake that only dispatches parks the attempt awaiting the rail's response")
-    (is (= "PAYMENT_ATTEMPTING_IP" (node-state "sim-tree" "ST1-P"))
-        "the payment did not race to success; it waits under the attempt"))
+    (is (= "TX_PAYING" (node-state "sim-tree" "ST1"))
+        "the transaction did not race to success; it waits on the attempt"))
 
   (testing "an operator injects the completion the fake never sends"
     (let [{:keys [status body]}
           (POST "/simulate/callback" {:tree-id "sim-tree"
-                                      :correlation-key "ST1-P-A0"
-                                      :effect-name "rail.ip.send"
+                                      :correlation-key "ST1-A0"
+                                      :effect-name "rail.inst.send"
                                       :outcome "completed"
                                       :payload {:rail-ref "MF-BATCH-9"}})]
       (is (= 200 status))
       (is (= "completed" (:applied body))))
-    (is (= "ATTEMPT_SUCCEEDED" (await-state "sim-tree" "ST1-P-A0" "ATTEMPT_SUCCEEDED")))
-    (let [{:keys [body]} (GET "/node/sim-tree/ST1-P-A0")]
+    (is (= "ATTEMPT_SUCCEEDED" (await-state "sim-tree" "ST1-A0" "ATTEMPT_SUCCEEDED")))
+    (let [{:keys [body]} (GET "/node/sim-tree/ST1-A0")]
       (is (= "MF-BATCH-9" (get-in body [:local-data :rail-ref]))
           "the injected external reference landed in node state")))
 
   (testing "GET /chain projects the profile's chain view over the finished batch"
     (is (= "BATCH_COMPLETED" (await-state "sim-tree" "SB1" "BATCH_COMPLETED")))
     (let [{:keys [body]} (GET "/chain/sim-tree/BatchChain/SB1")]
-      (is (= ["Provision" "Prepare" "Pay" "Release & credit"]
+      (is (= ["Validate" "Prepare" "Pay"]
              (mapv :name (:steps body))))
       (is (every? #(= "complete" (:status %)) (:steps body))))))
 
@@ -228,7 +227,7 @@
 
   (POST "/debug/reset" {}))
 
-;; --- txsm init -----------------------------------------------------------------
+;; --- voucha init -----------------------------------------------------------------
 
 (deftest init-scaffolds-a-project-that-compiles
   (let [root (.toFile (Files/createTempDirectory "voucha-init" (into-array FileAttribute [])))

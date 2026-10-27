@@ -36,7 +36,7 @@
 (def ^:private warmup-shape {:files 1 :batches [1 1] :transactions [2 2]})
 
 (defn- no-failures [shape]
-  (merge shape {:p-invalid 0 :p-declined 0 :p-fcm-transient 0 :p-rail-fail-once 0 :p-rail-permanent 0}))
+  (merge shape {:p-invalid 0 :p-rejected 0 :p-screening-transient 0 :p-rail-fail-once 0 :p-rail-permanent 0}))
 
 (defmacro ^:private timed
   "[elapsed-ms result]"

@@ -3,7 +3,7 @@
 
   Ten properties that must hold of any voucha database at any instant -- mid-chaos,
   after a crash, in CI. Implemented once, as queries over the store plus the pinned
-  artifacts, so every test tier, the `txsm check` command and (later, D13) the
+  artifacts, so every test tier, the `voucha check` command and (later, D13) the
   runtime monitors ask the same questions. Each check returns violations as data;
   an empty list is the only passing answer.
 

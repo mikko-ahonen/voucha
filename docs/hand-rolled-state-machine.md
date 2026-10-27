@@ -1,6 +1,6 @@
 # Lessons for a hand-rolled multi-level state machine
 
-The companion to `build-your-own.md`, for the more common situation: the state machine is
+Lessons from building voucha, applied to the more common situation: the state machine is
 half-custom — a status column on a few entity tables, application code that moves statuses,
 hand-written calls to external systems and hand-written database writes. No generic kernel, no
 declarative artifact, no effect subsystem. This document is what still applies from the

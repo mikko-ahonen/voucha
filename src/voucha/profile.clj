@@ -12,8 +12,15 @@
   (definition [this] "Return the profile's definition fragment as data."))
 
 (defn- merge-node-type
+  "Maps (counters, child-states-allowed) merge; vectors (states, terminal states,
+  containment, effect permissions) extend, so a domain adds a state rather than
+  restating the profile's list; anything else is overridden."
   [base overlay]
-  (merge-with (fn [a b] (if (and (map? a) (map? b)) (merge a b) b)) base overlay))
+  (merge-with (fn [a b]
+                (cond (and (map? a) (map? b)) (merge a b)
+                      (and (vector? a) (vector? b)) (vec (distinct (concat a b)))
+                      :else b))
+              base overlay))
 
 (defn derive-definition
   "Layer a domain definition on top of a profile definition (design 7: profiles

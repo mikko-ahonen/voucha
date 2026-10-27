@@ -6,7 +6,7 @@
   one, and the admin API. No Docker, no network, no external system.
 
   This namespace lives outside `src` because it is the only part of voucha that
-  depends on an embedded database. Running `txsm dev` requires the `:dev` alias;
+  depends on an embedded database. Running `voucha dev` requires the `:dev` alias;
   a production runtime never loads it."
   (:require [clojure.string :as str]
             [voucha.admin :as admin]
@@ -61,7 +61,7 @@
        :effect-adapters {..} :store-adapters {..}}
 
   Returns the running instance, including `:stop` and the `:jdbc-url` that
-  `txsm inspect` and friends need in order to talk to this database."
+  `voucha inspect` and friends need in order to talk to this database."
   [{:keys [app port] :or {port 8710}}]
   (let [pg (.start (EmbeddedPostgres/builder))
         ds (.getPostgresDatabase ^EmbeddedPostgres pg)
@@ -97,7 +97,7 @@
      (format "  database    %s" jdbc-url)
      ""
      (format "  export VOUCHA_DB_URL=%s" (pr-str jdbc-url))
-     "  ... so that txsm inspect / why / chain reach this instance"
+     "  ... so that voucha inspect / why / chain reach this instance"
      ""]
     (when (seq faked-effects)
       [(str "  faked effects (no adapter supplied): " (str/join ", " faked-effects))

@@ -1,18 +1,18 @@
 (ns voucha.cli
-  "The `txsm` command line (design 60).
+  "The `voucha` command line (design 60).
 
-    txsm init       scaffold a new project
-    txsm compile    compile a definition to an artifact
-    txsm dev        run kernel, dispatchers, fakes and admin API in one process
-    txsm profiles   list profiles in stored artifacts
-    txsm inspect    node and tree state, with blocked transitions
-    txsm history    transition log for a node
-    txsm chain      profile-defined chain view over a tree
-    txsm graph      Graphviz export of a compiled artifact
-    txsm send-event submit an event to a node
-    txsm replay     reconstruct or verify past execution
-    txsm check      run the invariant oracle over the whole database
-    txsm export-model  write a P model skeleton of a compiled definition
+    voucha init       scaffold a new project
+    voucha compile    compile a definition to an artifact
+    voucha dev        run kernel, dispatchers, fakes and admin API in one process
+    voucha profiles   list profiles in stored artifacts
+    voucha inspect    node and tree state, with blocked transitions
+    voucha history    transition log for a node
+    voucha chain      profile-defined chain view over a tree
+    voucha graph      Graphviz export of a compiled artifact
+    voucha send-event submit an event to a node
+    voucha replay     reconstruct or verify past execution
+    voucha check      run the invariant oracle over the whole database
+    voucha export-model  write a P model skeleton of a compiled definition
 
   Commands that read a tree read its *pinned* artifact, so `inspect` on an old
   tree explains it under the rules that actually governed it."
@@ -50,9 +50,20 @@
   (let [v (load-var sym-str)]
     (or (:definition v) v)))
 
+(defn- root-cause [^Throwable e]
+  (if-let [c (.getCause e)] (recur c) e))
+
 (defn- with-db [f]
   (let [cfg (config/load-config)
-        ds (db/pool (:db cfg))]
+        url (get-in cfg [:db :jdbc-url])
+        ds (try (db/pool (:db cfg))
+                (catch Exception e
+                  (if (instance? java.net.ConnectException (root-cause e))
+                    (throw (ex-info (format (str "cannot reach the database at %s (connection refused).\n"
+                                                 "Export VOUCHA_DB_URL -- `voucha dev` prints it -- or set :db in voucha.edn.")
+                                            url)
+                                    {:type ::no-database}))
+                    (throw e))))]
     (try (db/in-tx [tx ds] (f tx))
          (finally (db/close-pool! ds)))))
 
@@ -155,7 +166,7 @@
 (defn cmd-init
   [[project & {:strs [--dir]}]]
   (when-not project
-    (throw (ex-info "usage: txsm init <project-name> [--dir <path>]" {:type ::usage})))
+    (throw (ex-info "usage: voucha init <project-name> [--dir <path>]" {:type ::usage})))
   (let [root (or --dir project)]
     (doseq [p (scaffold/init! root project)]
       (println "created" p))
@@ -166,7 +177,7 @@
 (defn cmd-dev
   [[app-sym & {:strs [--port]}]]
   (when-not app-sym
-    (throw (ex-info "usage: txsm dev <ns/app-var> [--port <n>]" {:type ::usage})))
+    (throw (ex-info "usage: voucha dev <ns/app-var> [--port <n>]" {:type ::usage})))
   ;; `voucha.dev` is the only namespace that needs an embedded database, so it
   ;; lives behind the :dev alias and is resolved rather than required.
   (let [serve! (try (requiring-resolve 'voucha.dev/serve!)
@@ -189,7 +200,7 @@
           (System/exit 1)))))
 
 (defn cmd-check
-  "txsm check [<ns/app-var>] -- every invariant over every tree; with an app var,
+  "voucha check [<ns/app-var>] -- every invariant over every tree; with an app var,
   replay fidelity (I10) too. Exit 1 on any violation."
   [[app-sym]]
   (let [handlers (when app-sym (:handlers (load-var app-sym)))
@@ -198,10 +209,10 @@
     (when-not (:ok? result) (System/exit 1))))
 
 (defn cmd-export-model
-  "txsm export-model <ns/definition-var> [<out-file>] -- a P model skeleton (D15)."
+  "voucha export-model <ns/definition-var> [<out-file>] -- a P model skeleton (D15)."
   [[definition-sym out-file]]
   (when-not definition-sym
-    (throw (ex-info "usage: txsm export-model <ns/definition-var> [<out-file>]" {:type ::usage})))
+    (throw (ex-info "usage: voucha export-model <ns/definition-var> [<out-file>]" {:type ::usage})))
   (let [artifact (compiler/compile-definition (load-definition definition-sym))
         src (export-p/generate artifact)]
     (if out-file
@@ -232,6 +243,6 @@
            (catch clojure.lang.ExceptionInfo e
              (binding [*out* *err*] (println (ex-message e)))
              (System/exit 1)))
-      (do (println "usage: txsm <command> [args]")
+      (do (println "usage: voucha <command> [args]")
           (println "commands:" (str/join " " (sort (keys commands))))
           (System/exit 2)))))

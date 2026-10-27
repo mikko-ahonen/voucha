@@ -1,23 +1,31 @@
 (ns voucha.scaffold
-  "`txsm init`: a new project that runs before it is edited (design 60).
+  "`voucha init`: a new project that runs before it is edited (design 60).
 
   The scaffold layers a domain definition on the standard `FileBatchTransaction`
   profile and starts from the reference handlers, overriding one so the shape of a
   handler is visible in the project rather than only in the documentation. It
-  compiles, it boots under `txsm dev`, and its smoke test passes -- which is what
+  compiles, it boots under `voucha dev`, and its smoke test passes -- which is what
   makes the first edit a change rather than a leap."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]))
 
+(defn- checkout-root
+  "When `voucha init` runs from a voucha checkout, the new project can depend on
+  it directly; otherwise it depends on the released artifact."
+  []
+  (let [dir (io/file (System/getProperty "user.dir"))]
+    (when (.exists (io/file dir "src/voucha/kernel.clj"))
+      (.getAbsolutePath dir))))
+
 (defn- deps-edn
   [_project]
-  ";; While voucha is unreleased, point this at your checkout instead:
-;;   voucha/voucha {:local/root \"/path/to/voucha\"}
+  (format ";; voucha is not yet published to a Maven repository. This project depends on
+;; %s
 {:paths [\"src\" \"resources\"]
 
  :deps
  {org.clojure/clojure {:mvn/version \"1.12.0\"}
-  voucha/voucha {:mvn/version \"0.1.0\"}}
+  voucha/voucha %s}
 
  :aliases
  {:test
@@ -29,7 +37,13 @@
                 {:mvn/version \"16.2.0\"}}
    :exec-fn cognitect.test-runner.api/test
    :exec-args {:dirs [\"tests\"]}}}}
-")
+"
+          (if-let [root (checkout-root)]
+            (str "the checkout at " root ".")
+            "a released version; point :local/root at a checkout to use one instead.")
+          (if-let [root (checkout-root)]
+            (format "{:local/root \"%s\"}" root)
+            "{:mvn/version \"0.1.0\"}")))
 
 (defn- definition-clj
   [ns-base]
@@ -55,7 +69,7 @@
 (def definition (profile/derive-definition fbt/definition domain))
 
 (def app
-  \"What `txsm dev` and `txsm verify` need: a definition, the handlers that
+  \"What `voucha dev` and `voucha verify` need: a definition, the handlers that
   implement its transitions, and the adapters that reach the outside world. Any
   effect without an adapter gets a fake in dev mode.\"
   {:definition definition
@@ -74,19 +88,23 @@
   (:require [voucha.example.batch :as reference]
             [voucha.plan :as plan]))
 
-(defn start-parse
-  \"Yours to change. The event carries the parse request; the plan carries the
-  decision. Note that nothing here reads a file.\"
+(defn file-received
+  \"Yours to change. The event carries the file; the plan carries the decision:
+  remember the batches, archive the file, expect to hear it was written. Note
+  that nothing here writes a file -- the store effect is an intent a dispatcher
+  performs after this transaction commits.\"
   [_ctx ev]
   (-> (plan/plan)
-      (plan/state \"PARSING\")
-      (plan/patch (list 'assoc-in [:filename] (get-in ev [:payload :filename])))))
+      (plan/state \"WRITING_RECEIVE_FILE\")
+      (plan/patch (list 'assoc-in [:batches] (get-in ev [:payload :batches])))
+      (plan/store \"file.writeReceive\" {:name (get-in ev [:payload :name])})
+      (plan/await* \"ReceiveFileWritten\")))
 
 (def handlers
   \"Start from the reference application's handlers and override as you go. Every
   transition the artifact declares must have one, or the kernel refuses the
   event.\"
-  (assoc reference/handlers 'file/start-parse start-parse))
+  (assoc reference/handlers 'file/received file-received))
 " ns-base))
 
 (defn- smoke-test-clj
@@ -113,9 +131,10 @@
 (deftest a-file-starts-processing-when-received
   (-> (harness/for-artifact *ds* d/definition {:handlers (:handlers d/app)})
       (harness/given-tree [{:id \"F1\" :type \"File\" :state \"FILE_NEW\"}])
-      (harness/when-event \"F1\" \"FileReceived\" {:name \"payments.csv\" :batches []})
+      (harness/when-event \"F1\" \"FileReceived\" {:name \"pain.001\" :batches []})
       (harness/expect-transitioned)
-      (harness/expect-state \"F1\" \"WRITING_RECEIVE_FILE\"))
+      (harness/expect-state \"F1\" \"WRITING_RECEIVE_FILE\")
+      (harness/expect-effect \"F1\" \"file.writeReceive:v1\"))
   (is true \"the harness throws on an unmet expectation\"))
 " ns-base ns-base))
 
@@ -126,10 +145,10 @@
 A voucha process definition on the standard `FileBatchTransaction` profile.
 
     clojure -X:test                        # smoke test, against an embedded database
-    txsm compile %s.definition/app         # compile and store the artifact
-    txsm dev %s.definition/app             # embedded database, fakes, admin API
+    voucha compile %s.definition/app         # compile and store the artifact
+    voucha dev %s.definition/app             # embedded database, fakes, admin API
 
-`txsm dev` runs the kernel and the dispatchers in one process, fakes every effect
+`voucha dev` runs the kernel and the dispatchers in one process, fakes every effect
 that has no adapter, and serves an admin API on `127.0.0.1:8710`:
 
     curl -XPOST localhost:8710/tree  -d '{\"tree-id\":\"t1\",\"root-node-id\":\"F1\",\"root-node-type\":\"File\"}'
@@ -138,8 +157,8 @@ that has no adapter, and serves an admin API on `127.0.0.1:8710`:
     curl -XPOST localhost:8710/simulate/callback -d '{\"external-request-id\":\"...\",\"outcome\":\"completed\"}'
     curl -XPOST localhost:8710/simulate/timeouts -d '{}'
 
-It also prints a `VOUCHA_DB_URL` to export; with that exported, `txsm inspect`,
-`txsm why`, `txsm history` and `txsm chain` talk to the running instance.
+It also prints a `VOUCHA_DB_URL` to export; with that exported, `voucha inspect`,
+`voucha why`, `voucha history` and `voucha chain` talk to the running instance.
 " project ns-base ns-base))
 
 (defn- ns-base

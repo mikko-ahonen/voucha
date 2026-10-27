@@ -33,15 +33,15 @@
 (defn all-succeed [_effect] [:completed])
 
 (defn workload-script
-  "The outcomes a workload's script assigns: declines, transient FCM failures,
-  rail attempts failing once or for good. Everything else completes."
+  "The outcomes a workload's script assigns: transient screening failures, rail
+  attempts rejected once or for good. Everything else completes. (A rejected
+  batch needs no script: its control sum is wrong in the file itself.)"
   [{:keys [script]}]
   (fn [{:keys [effect-name owner-node-id request]}]
     (case effect-name
-      "provision.reserve" (if (contains? (:declined script) owner-node-id) [:failed] [:completed])
-      "fcm.screen" (if (and (contains? (:fcm-transient script) owner-node-id) (zero? (get request :attempt 0)))
-                     [:failed] [:completed])
-      ("rail.ip.send" "rail.sml.debit") [(workload/rail-outcome script owner-node-id)]
+      "screening.check" (if (and (contains? (:screening-transient script) owner-node-id) (zero? (get request :attempt 0)))
+                          [:failed] [:completed])
+      ("rail.inst.send" "rail.sct.submit") [(workload/rail-outcome script owner-node-id)]
       [:completed])))
 
 ;; --- moves ---------------------------------------------------------------------------------

@@ -1794,25 +1794,25 @@ clear compiler errors
 ## 60. CLI Commands
 
 ```bash
-txsm init
-txsm compile
-txsm dev
-txsm send-event
-txsm inspect
-txsm history
-txsm replay
-txsm graph
-txsm chain
-txsm profiles
+voucha init
+voucha compile
+voucha dev
+voucha send-event
+voucha inspect
+voucha history
+voucha replay
+voucha graph
+voucha chain
+voucha profiles
 ```
 
-`txsm profiles` lists available process profiles.
+`voucha profiles` lists available process profiles.
 
-`txsm chain` displays a profile-defined chain view over the execution tree.
+`voucha chain` displays a profile-defined chain view over the execution tree.
 
 ## 61. Local Runtime
 
-`txsm dev` starts:
+`voucha dev` starts:
 
 ```text
 runtime kernel

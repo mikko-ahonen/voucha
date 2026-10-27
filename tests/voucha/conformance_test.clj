@@ -35,7 +35,7 @@
 
 (defn- both-trees!
   "The same tree in the database and in the model: File F1 with Batch B1 and
-  Transaction TX1 and Payment P1, so random events reach every level quickly."
+  Transaction TX1 and Attempt A1, so random events reach every level quickly."
   []
   (let [a (compiled)]
     (db/in-tx [tx *ds*]
@@ -43,11 +43,11 @@
       (kernel/create-tree! tx {:tree-id tree-id :artifact-id (:artifact-id a) :root-node-id "F1" :root-node-type "File"})
       (kernel/add-child! tx {:tree-id tree-id :parent-node-id "F1" :node-id "B1" :node-type "Batch"})
       (kernel/add-child! tx {:tree-id tree-id :parent-node-id "B1" :node-id "TX1" :node-type "Transaction"})
-      (kernel/add-child! tx {:tree-id tree-id :parent-node-id "TX1" :node-id "P1" :node-type "Payment"}))
+      (kernel/add-child! tx {:tree-id tree-id :parent-node-id "TX1" :node-id "A1" :node-type "Attempt"}))
     (-> (model/new-tree (:specs a) tree-id "F1" "File")
         (model/add-child "F1" "B1" "Batch")
         (model/add-child "B1" "TX1" "Transaction")
-        (model/add-child "TX1" "P1" "Payment"))))
+        (model/add-child "TX1" "A1" "Attempt"))))
 
 ;; --- a seeded event generator -----------------------------------------------------------
 
@@ -56,10 +56,10 @@
 (defn- payload-for [^Random r event-type]
   (case event-type
     "FileReceived" {:name "f" :batches [{:batch-id (str "B" (.nextInt r 3))
-                                         :transactions [{:tx-id (str "B-T" (.nextInt r 3)) :amount (.nextInt r 50) :payment-type (pick r ["IP" "SML"])}]}]}
-    "BatchStartCommanded" {:transactions [{:tx-id (str "G-T" (.nextInt r 9)) :amount (.nextInt r 50) :payment-type (pick r ["IP" "SML"])}]}
-    "TransactionStartCommanded" {:amount (.nextInt r 50) :payment-type (pick r ["IP" "SML"])}
-    "PaymentStartCommanded" {:amount (.nextInt r 50) :payment-type (pick r ["IP" "SML"])}
+                                         :transactions [{:tx-id (str "B-T" (.nextInt r 3)) :amount (.nextInt r 50) :payment-type (pick r ["INST" "SCT"])}]}]}
+    "BatchStartCommanded" {:transactions [{:tx-id (str "G-T" (.nextInt r 9)) :amount (.nextInt r 50) :payment-type (pick r ["INST" "SCT"])}]}
+    "TransactionStartCommanded" {:amount (.nextInt r 50) :payment-type (pick r ["INST" "SCT"])}
+    "AttemptCommanded" {:amount (.nextInt r 50) :payment-type (pick r ["INST" "SCT"])}
     {}))
 
 (defn- next-event
@@ -122,7 +122,7 @@
                               (:to t)))
                 (plan/patch (list 'assoc-in [:fuzz] (.nextInt r 100))))
       (= mistake :undeclared-event) (plan/emit "NobodyDeclaredThis")
-      (= mistake :forbidden-effect) (plan/call "rail.ip.send" {})
+      (= mistake :forbidden-effect) (plan/call "rail.inst.send" {})
       (and (= mistake :illegal-child) (seq states)) (plan/child "X" "File")
       (= mistake :unknown-target) (plan/emit-to "GHOST" (first (:events specs)))
       (= mistake :bad-patch) (update :patch conj (list 'eval [:x] 1))

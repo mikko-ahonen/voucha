@@ -23,15 +23,15 @@
 - Callback correlation by `correlation_key` for integrations that return no request id.
 - Java SDK: `@Transition` annotations and a fluent plan builder over the same core.
 - Replay: audit, deterministic verification, and investigation ("why was this valid?").
-- Invariant oracle (`voucha.invariants`, `txsm check`): ten store-level invariants every database must
+- Invariant oracle (`voucha.invariants`, `voucha check`): ten store-level invariants every database must
   satisfy at any instant -- declared states, child-state allowances, counters vs. live children, no live
   effect under a terminal node, no effect stranded in DISPATCHING, event/checkpoint agreement, single
   dispatch for query/manual effects, unique idempotency keys, no stale events, replay fidelity -- each
   with a test proving it detects a hand-corrupted database.
 - Idempotency keys may name request fields (`:idempotency-key [:tree-id :node-id :attempt]`), so a
   node re-issuing an effect in a retry cycle creates a distinct intent instead of silently reusing
-  the failed one; the reference profile's retried effects (FCM screening, liquidity reserve/release,
-  release-and-credit) carry the cycle number.
+  the failed one; the reference profile's retried effect (sanctions screening) carries the cycle
+  number, and a retried payment is a new Attempt node.
 - Events addressed to a node are processed in receipt order: the kernel's claim never takes an
   event for a node while an older event for that node is still pending, so a response can no
   longer be processed -- and rejected -- before the send it answers (D19).
@@ -46,6 +46,25 @@
   are cached by their content-addressed id -- the kernel no longer transfers and re-parses the
   profile on every event -- and the receipt-order claim probe has a composite index for large
   backlogs.
+- The command line is `voucha` (was `txsm`), with a `bin/voucha` launcher; library logging is
+  kept to warnings in command output, and a missing database is reported in one line.
+- `voucha init` overrides a real transition of the example (`file/received`) and, when run from a
+  checkout, makes the new project depend on that checkout. The scaffolded smoke test asserts the
+  store effect.
+- `voucha.profile/derive-definition` now extends a node type's `:states`, `:terminal-states`,
+  `:may-contain` and `:may-emit-effects` instead of replacing them, so a domain layer can add a
+  state without restating the profile's list (with a test).
+- `voucha.harness/node` reads a node for assertions the expectation helpers do not cover.
+- Documentation rewritten for public release: a README, getting-started, concepts, SDK guide,
+  testing guide and operator guide in the SEPA vocabulary, and a reference section for the
+  definition format, effect lifecycle, CLI and admin API. Internal phase and audit references
+  removed from guides and test docstrings.
+- The reference example is now the SEPA instant payment example, a credit-transfer file in public ISO 20022 / EPC vocabulary
+  (`File -> Batch -> Transaction -> Attempt`): control-sum validation per batch, sanctions screening
+  per transaction, and per attempt a debtor-account debit, a send over SCT Inst (asynchronous,
+  status inquiry on an unknown outcome) or SCT (synchronous), and a reversal of the debit on
+  rejection. The institution-specific mechanisms the earlier example carried (bulk provisioning,
+  liquidity reservation, the FCM provider, the IP/SML rails) are gone, along with the Payment level.
 - Compiler liveness checks (D14): a non-terminal state that can reach no terminal state, or an
   effect outcome no reachable transition consumes, is a compile error.
 - Simulation executor (`voucha.simulate`, D16): explores interleavings of events and effect
@@ -53,14 +72,14 @@
   liveness at quiescence and expected states. Its first run found and led to the fix of a profile
   liveness bug: a batch (or file) entering an aggregation phase with nothing left to wait for now
   moves itself on (`BatchNoPendingWork`, `FileNoPendingWork`).
-- `txsm export-model` (D15, skeleton): a P model of the artifact's state machines and events.
+- `voucha export-model` (D15, skeleton): a P model of the artifact's state machines and events.
 - Stranded-effect reclaim: an effect left in DISPATCHING past the dispatcher lease (a dispatcher that
   died between the adapter call and recording the outcome) is resolved by its uncertainty policy --
   retried under its idempotency key, queried, or parked -- never re-dispatched blindly.
-- Inspection, chain views, Graphviz export, determinism linting, health metrics, and the `txsm` CLI.
+- Inspection, chain views, Graphviz export, determinism linting, health metrics, and the `voucha` CLI.
 - Test harness with scripted fake effect and store adapters.
-- `txsm dev`: kernel, dispatchers, embedded PostgreSQL, fake adapters for every effect lacking a real
-  one, and an admin API in one process. `txsm init` scaffolds a project that boots under it.
+- `voucha dev`: kernel, dispatchers, embedded PostgreSQL, fake adapters for every effect lacking a real
+  one, and an admin API in one process. `voucha init` scaffolds a project that boots under it.
 - Admin API (dev mode, loopback, no auth): create a tree, post events, read tree/node/why/chain and
   health, and inject acknowledgements, completions, failures and timeouts without a REPL.
 

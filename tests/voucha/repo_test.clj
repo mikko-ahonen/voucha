@@ -1,5 +1,5 @@
 (ns voucha.repo-test
-  "Phase 1 persistence tests: tree/node repositories, optimistic locking,
+  "Persistence tests: tree/node repositories, optimistic locking,
   transition-log checkpoints, and runtime records."
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [voucha.compiler]
@@ -76,12 +76,12 @@
   (db/in-tx [tx *ds*]
     (seed-tree! tx)
     (let [n (node/fetch tx "T" "B1")
-          new-data (patch/apply-patch (:local-data n) '[(assoc-in [:provisioned] true)])
-          v (node/update-state! tx (assoc n :local-state "BATCH_PROVISIONING" :local-data new-data))]
+          new-data (patch/apply-patch (:local-data n) '[(assoc-in [:validated] true)])
+          v (node/update-state! tx (assoc n :local-state "BATCH_VALIDATING" :local-data new-data))]
       (is (= 1 v))
       (let [n' (node/fetch tx "T" "B1")]
-        (is (= "BATCH_PROVISIONING" (:local-state n')))
-        (is (= {:provisioned true} (:local-data n')))
+        (is (= "BATCH_VALIDATING" (:local-state n')))
+        (is (= {:validated true} (:local-data n')))
         (is (= 1 (:lock-version n')))))))
 
 (deftest optimistic-lock-rejects-a-stale-writer
@@ -94,14 +94,14 @@
     (let [reader-a (node/fetch tx "T" "B1")
           reader-b (node/fetch tx "T" "B1")]
       (is (= (:lock-version reader-a) (:lock-version reader-b)))
-      (node/update-state! tx (assoc reader-a :local-state "BATCH_PROVISIONING"))
+      (node/update-state! tx (assoc reader-a :local-state "BATCH_VALIDATING"))
       (let [ex (try (node/update-state! tx (assoc reader-b :local-state "BATCH_PERMANENT_FAILURE"))
                     nil
                     (catch clojure.lang.ExceptionInfo e e))]
         (is (some? ex) "second writer must be rejected")
         (is (= :voucha.repo.node/stale-node (:type (ex-data ex))))))
     (testing "the first writer's value survives"
-      (is (= "BATCH_PROVISIONING" (:local-state (node/fetch tx "T" "B1")))))))
+      (is (= "BATCH_VALIDATING" (:local-state (node/fetch tx "T" "B1")))))))
 
 (deftest concurrent-writers-serialise-through-lock-version
   ;; The same guarantee across real connections, not just within one transaction.
@@ -126,29 +126,29 @@
           read-set {:parent-state "PROCESSING_BATCHES" :outstanding-effects 0}]
       (tlog/append! tx {:transition-id "tr-1" :tree-id "T" :node-id "B1"
                         :artifact-id "artifact-1" :triggering-event-id "ev-1"
-                        :from-state "BATCH_PAYING" :to-state "BATCH_RELEASE_AND_CREDIT"
+                        :from-state "BATCH_PAYING" :to-state "BATCH_COMPLETED"
                         :handler-name "release-and-credit" :context-read-set read-set
                         :state-patch p
                         :emitted-events [{:type "BatchSettled"}]
-                        :created-effects [{:effect "provision.releaseAndCredit:v1"}]})
+                        :created-effects [{:effect "account.reverse:v1"}]})
       (let [[e :as h] (tlog/history tx "T" "B1")]
         (is (= 1 (count h)))
-        (is (= "BATCH_RELEASE_AND_CREDIT" (:to-state e)))
+        (is (= "BATCH_COMPLETED" (:to-state e)))
         (is (= p (:state-patch e)) "patch survives as EDN, not JSON")
         (is (= read-set (:context-read-set e)))
         (is (= (voucha.codec/content-hash read-set) (:hierarchical-context-hash e))
             "context hash addresses the read-set (D4)")
-        (is (= [{:effect "provision.releaseAndCredit:v1"}] (:created-effects e)))))))
+        (is (= [{:effect "account.reverse:v1"}] (:created-effects e)))))))
 
 (deftest transition-log-is-append-only-per-node
   (db/in-tx [tx *ds*]
     (seed-tree! tx)
-    (doseq [[i from to] [[1 "BATCH_NEW" "BATCH_PROVISIONING"] [2 "BATCH_PROVISIONING" "BATCH_PREPARING"]]]
+    (doseq [[i from to] [[1 "BATCH_NEW" "BATCH_VALIDATING"] [2 "BATCH_VALIDATING" "BATCH_PREPARING"]]]
       (tlog/append! tx {:transition-id (str "tr-" i) :tree-id "T" :node-id "B1"
                         :artifact-id "artifact-1" :triggering-event-id (str "ev-" i)
                         :from-state from :to-state to :handler-name "h"
                         :state-patch []}))
-    (is (= ["BATCH_NEW" "BATCH_PROVISIONING"] (mapv :from-state (tlog/history tx "T" "B1"))))
+    (is (= ["BATCH_NEW" "BATCH_VALIDATING"] (mapv :from-state (tlog/history tx "T" "B1"))))
     (is (= 2 (count (tlog/tree-history tx "T"))))))
 
 (deftest runtime-records-are-generic-and-idempotent

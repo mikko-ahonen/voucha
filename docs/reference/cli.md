@@ -1,0 +1,51 @@
+# Command line and admin API
+
+## `voucha`
+
+`bin/voucha` runs the command line from a checkout. It is equivalent to
+`clojure -M:dev -m voucha.cli`. Commands that read or write a database use `VOUCHA_DB_URL`,
+`VOUCHA_DB_USER` and `VOUCHA_DB_PASSWORD` from the environment, or the `:db` map in `voucha.edn`
+(or the file `VOUCHA_CONFIG` names).
+
+| Command | Does |
+|---|---|
+| `voucha init <name> [--dir <path>]` | scaffold a project: definition, handlers, smoke test, `deps.edn` |
+| `voucha compile <ns/var>` | compile a definition (or an app map holding one) and store the artifact |
+| `voucha dev <ns/app-var> [--port <n>]` | run kernel, dispatchers, an embedded database, fakes and the admin API in one process |
+| `voucha profiles` | list the profiles in stored artifacts |
+| `voucha inspect <tree> [node]` | a node, or the whole tree |
+| `voucha why <tree> <node>` | why the node is where it is: allowed events, blocked transitions and their rules, outstanding effects, parked events |
+| `voucha history <tree> <node>` | the node's transitions, with patches, created effects and what each read |
+| `voucha chain <tree> <view> <node>` | a chain view over the node |
+| `voucha graph <ns/var> [--hierarchy]` | the definition as Graphviz: the state machines, or the containment hierarchy |
+| `voucha send-event <tree> <node> <event> [--operator <id>] [--reason <text>]` | submit an event |
+| `voucha replay <tree> [node]` | reconstruct the node's (or tree's) history from the log |
+| `voucha verify <tree> <ns/app-var>` | re-run every recorded handler and compare; exit 1 on divergence |
+| `voucha check [<ns/app-var>]` | run the invariant oracle over the whole database; with an app var, replay fidelity too; exit 1 on any violation |
+| `voucha export-model <ns/var> [file]` | write a P model skeleton of the definition's state machines |
+
+An app var is a map with `:definition`, `:handlers`, `:effect-adapters` and `:store-adapters`,
+which is what `voucha init` generates and what `voucha dev` runs.
+
+## Admin API
+
+`voucha dev` serves this on `127.0.0.1:8710` (or `--port`). Bodies are JSON. There is no
+authentication; it is a development tool.
+
+| Method and path | Does |
+|---|---|
+| `POST /tree` `{"tree-id","root-node-id","root-node-type"}` | create a tree under the running artifact |
+| `POST /event` `{"tree-id","node-id","event-type","payload"}` | submit an event and process it; returns the outcome |
+| `GET /tree/<tree>` | the whole tree |
+| `GET /node/<tree>/<node>` | one node |
+| `GET /why/<tree>/<node>` | the same answer as `voucha why` |
+| `GET /chain/<tree>/<view>/<node>` | a chain view |
+| `GET /health` | liveness |
+| `POST /simulate/callback` `{"tree-id","correlation-key","effect-name","outcome","payload"}` or `{"external-request-id",...}` | deliver an outcome to a dispatched or acknowledged effect, as the external system's callback would |
+| `POST /simulate/timeouts` `{}` | fire every due transition and effect timeout now |
+| `POST /debug/install`, `POST /debug/signal`, `POST /debug/reset`, `GET /debug/hits` | the interception facility over HTTP; see [Testing](../testing.md) |
+
+Every effect the app supplies no adapter for is faked: store effects complete, external effects
+complete, except that an effect declaring a `:dispatch-event` only reports that it was sent,
+so that an asynchronous integration can be exercised with `/simulate/callback`. The startup
+banner lists the faked effects.

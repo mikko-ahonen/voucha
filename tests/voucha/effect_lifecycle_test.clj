@@ -1,5 +1,5 @@
 (ns voucha.effect-lifecycle-test
-  "Phase 9, audit finding F2: the effect lifecycle must terminate.
+  "The effect lifecycle must terminate.
 
   Design 27 declares statuses the runtime never wrote, and design 16 asks for
   cancellation propagation that had no mechanism. Two holes follow from that:
@@ -14,13 +14,15 @@
   have forgotten the work, which is why an effect cancelled after it may have
   been sent is flagged for an operator rather than quietly closed.
 
-  On the payment-engine profile these properties live on the rails: `rail.ip.send`
+  On the reference profile these properties live on the rails: `rail.inst.send`
   is an asynchronous :query effect that sits DISPATCHED while it waits for a
   callback, owned by an Attempt. An Attempt driven to ATTEMPT_FAILED while its
-  send is still DISPATCHED is exactly the audit's example. The reference profile
-  declares no effect-level completion timeout, so the timeout tests compile a
-  variant that arms one on `rail.ip.send` -- the timeout machinery under test is
-  the kernel's, not the profile's."
+  send is still DISPATCHED is exactly the audit's example (a rejected attempt
+  first reverses its debit, so the attempt turns terminal one dispatcher turn
+  after the rejection). The reference profile declares no effect-level
+  completion timeout, so the timeout tests compile a variant that arms one on
+  `rail.inst.send` -- the timeout machinery under test is the kernel's, not the
+  profile's."
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [voucha.adapter :as adapter]
             [voucha.compiler :as compiler]
@@ -43,36 +45,37 @@
 (use-fixtures :each tdb/clean-db)
 
 ;; The reference profile does not arm a completion timeout on any effect (the
-;; rails resolve by callback or query). This variant declares one on the IP send,
-;; so `fire-effect-timeouts!` -- kernel machinery, not profile policy -- can be
-;; exercised. Its timeout event is the rail's own failure event, so an elapsed
-;; send drives the attempt to ATTEMPT_FAILED just as a rejection would.
-(def ^:private ip-completion-timeout-ms 1800000)
+;; rails resolve by callback or query). This variant declares one on the instant
+;; send, so `fire-effect-timeouts!` -- kernel machinery, not profile policy -- can
+;; be exercised. Its timeout event is the rail's own rejection event, so an
+;; elapsed send drives the attempt through its reversal to ATTEMPT_FAILED just as
+;; a rejection would.
+(def ^:private inst-completion-timeout-ms 1800000)
 
-(def ^:private definition-with-ip-timeout
+(def ^:private definition-with-inst-timeout
   (-> fbt/definition
-      (assoc-in [:effects "rail.ip.send" :completion-timeout-ms] ip-completion-timeout-ms)
-      (assoc-in [:effects "rail.ip.send" :timeout-event] "IpPaymentFailed")))
+      (assoc-in [:effects "rail.inst.send" :completion-timeout-ms] inst-completion-timeout-ms)
+      (assoc-in [:effects "rail.inst.send" :timeout-event] "InstPaymentRejected")))
 
 (defn- runtime
   [{:keys [adapters store] :or {store (fake/store-adapter)}}]
   {:handlers app/handlers
    :event {:max-attempts 3}
    :dispatcher {:batch-size 10 :backoff-ms 60 :max-attempts 3}
-   :effect-adapters (merge {"liquidity.reserve"          (fake/effect-adapter [{:outcome :completed}])
-                            "liquidity.release"          (fake/effect-adapter [{:outcome :completed}])
-                            "fcm.screen"                 (fake/effect-adapter [{:outcome :completed}])
-                            "provision.reserve"          (fake/effect-adapter [{:outcome :completed}])
-                            "provision.releaseAndCredit" (fake/effect-adapter [{:outcome :completed}])
-                            "rail.ip.send"               (fake/effect-adapter [{:outcome :dispatched}])
-                            "rail.sml.debit"             (fake/effect-adapter [{:outcome :completed}])}
+   :effect-adapters (merge {"screening.check" (fake/effect-adapter [{:outcome :completed}])
+                            "account.debit"   (fake/effect-adapter [{:outcome :completed}])
+                            "account.reverse" (fake/effect-adapter [{:outcome :completed}])
+                            ;; SCT Inst is async: the send is dispatched and the
+                            ;; outcome returns later as a callback.
+                            "rail.inst.send"  (fake/effect-adapter [{:outcome :dispatched}])
+                            "rail.sct.submit" (fake/effect-adapter [{:outcome :completed}])}
                            adapters)
    :store-adapters {"file.writeReceive" store
                     "file.writeResult"  (fake/store-adapter)}})
 
 (defn- compile-tree! []
   (let [aid (db/in-tx [tx *ds*]
-              (let [a (compiler/compile-definition definition-with-ip-timeout)]
+              (let [a (compiler/compile-definition definition-with-inst-timeout)]
                 (artifact/insert! tx a) (:artifact-id a)))]
     (db/in-tx [tx *ds*]
       (kernel/create-tree! tx {:tree-id "T" :artifact-id aid :root-node-id "F1"
@@ -82,14 +85,16 @@
 (defn- new-tree! [] (compile-tree!))
 
 (defn- payment-tree!
-  "File -> Batch -> Transaction -> Payment, built directly, so a Payment can be
-  driven through its rails. The Attempt is created by the profile as `P1-A0`."
+  "File -> Batch -> Transaction, built directly, with the batch already paying.
+  `pay!` then primes the transaction and commands it, so the profile creates the
+  Attempt `TX1-A0` and drives it down a rail without running the whole file --
+  which is what the rail-effect tests need."
   []
   (let [aid (compile-tree!)]
     (db/in-tx [tx *ds*]
       (kernel/add-child! tx {:tree-id "T" :parent-node-id "F1" :node-id "B1" :node-type "Batch"})
       (kernel/add-child! tx {:tree-id "T" :parent-node-id "B1" :node-id "TX1" :node-type "Transaction"})
-      (kernel/add-child! tx {:tree-id "T" :parent-node-id "TX1" :node-id "P1" :node-type "Payment"}))
+      (node/update-state! tx (assoc (node/fetch tx "T" "B1") :local-state "BATCH_PAYING")))
     aid))
 
 (defn- send!
@@ -99,6 +104,20 @@
      (kernel/submit-event! tx {:event-id (str (gensym "ev")) :tree-id "T"
                                :target-node-id node-id :event-type event-type :payload payload}))
    (kernel/drain! *ds* rt)))
+
+(defn- pay!
+  "TX1 is screened and carries its record; command it to pay. The transaction
+  creates `TX1-A0` and commands it, so the attempt's `account.debit` is CREATED."
+  [rt payment-type amount]
+  (db/in-tx [tx *ds*]
+    (let [n (node/fetch tx "T" "TX1")
+          b (node/fetch tx "T" "B1")]
+      (node/update-state! tx (assoc n :local-state "TX_SCREENED"
+                                    :local-data (assoc (:local-data n) :payment-type payment-type :amount amount)))
+      ;; TX_SCREENED is a counted state: the batch's counter must say so, or the
+      ;; invariant oracle (I3) will rightly object when the transaction leaves it.
+      (node/update-state! tx (assoc-in b [:local-data :counters :tx-ready] 1))))
+  (send! rt "TX1" "TransactionPayCommanded"))
 
 (defn- state-of [node-id]
   (:local-state (db/in-tx [tx *ds*] (node/fetch tx "T" node-id))))
@@ -116,29 +135,36 @@
 (defn- to-store-effect! [rt]
   (send! rt "F1" "FileReceived" {:name "f" :batches []}))
 
-(defn- to-ip-send-effect!
-  "Drive Payment P1 down the IP rail: P1-A0 in ATTEMPT_IP_SENDING with `rail.ip.send`
-  still CREATED."
+(defn- to-inst-send-effect!
+  "Drive TX1 down the instant rail: TX1-A0 in ATTEMPT_INST_SENDING with
+  `rail.inst.send` still CREATED."
   [rt]
-  (send! rt "P1" "PaymentStartCommanded" {:payment-type "IP" :amount 100})
+  (pay! rt "INST" 100)
+  (dispatcher/run-once! *ds* rt)          ; account.debit completes
+  (kernel/drain! *ds* rt))
+
+(defn- to-sct-submit-effect!
+  "Drive TX1 down the SCT rail: TX1-A0 in ATTEMPT_SCT_SUBMITTING with
+  `rail.sct.submit` still CREATED."
+  [rt]
+  (pay! rt "SCT" 200)
   (dispatcher/run-once! *ds* rt)
   (kernel/drain! *ds* rt))
 
-(defn- to-sml-debit-effect!
-  "Drive Payment P1 down the SML rail: P1-A0 in ATTEMPT_SML_DEBITING with
-  `rail.sml.debit` still CREATED."
+(defn- reverse-and-fail!
+  "A rejected attempt reverses its debit before it fails: one dispatcher turn
+  completes the reversal and the attempt turns terminal."
   [rt]
-  (send! rt "P1" "PaymentStartCommanded" {:payment-type "SML" :amount 200})
   (dispatcher/run-once! *ds* rt)
   (kernel/drain! *ds* rt))
 
-(defn- dispatched-ip-send!
-  "Get P1-A0 to ATTEMPT_IP_WAITING with `rail.ip.send` DISPATCHED, awaiting a
+(defn- dispatched-inst-send!
+  "Get TX1-A0 to ATTEMPT_INST_WAITING with `rail.inst.send` DISPATCHED, awaiting a
   callback that never comes."
   [rt]
-  (to-ip-send-effect! rt)
-  (dispatcher/run-once! *ds* rt)          ; rail.ip.send -> :dispatched (DISPATCHED), IpPaymentSent
-  (kernel/drain! *ds* rt))                ; -> ATTEMPT_IP_WAITING
+  (to-inst-send-effect! rt)
+  (dispatcher/run-once! *ds* rt)          ; rail.inst.send -> :dispatched (DISPATCHED), InstPaymentSent
+  (kernel/drain! *ds* rt))                ; -> ATTEMPT_INST_WAITING
 
 (defn- stranded-effects
   "Effects still outstanding although the node that owns them is finished. Nothing
@@ -154,26 +180,30 @@
 ;; --- cancellation on owner terminality ----------------------------------------
 
 (deftest a-failing-node-cancels-an-effect-that-may-have-reached-the-outside-world
-  ;; The audit's example: an Attempt in ATTEMPT_IP_WAITING times out into
-  ;; ATTEMPT_FAILED while `rail.ip.send` sits in DISPATCHED. Before this fix the
+  ;; The audit's example: an Attempt in ATTEMPT_INST_WAITING times out into
+  ;; ATTEMPT_FAILED while `rail.inst.send` sits in DISPATCHED. Before this fix the
   ;; effect stayed DISPATCHED forever, visible in the backlog and resolvable by
   ;; nothing.
   (let [rt (runtime {})]
     (payment-tree!)
-    (dispatched-ip-send! rt)
-    (is (= "ATTEMPT_IP_WAITING" (state-of "P1-A0")))
-    (is (= "DISPATCHED" (:status (the-effect "P1-A0" "rail.ip.send"))))
+    (dispatched-inst-send! rt)
+    (is (= "ATTEMPT_INST_WAITING" (state-of "TX1-A0")))
+    (is (= "DISPATCHED" (:status (the-effect "TX1-A0" "rail.inst.send"))))
 
     ;; A transition timeout fails the attempt while the send is still outstanding.
     (db/in-tx [tx *ds*]
-      (outbox/schedule-timeout! tx {:timeout-id "TO-1" :tree-id "T" :node-id "P1-A0"
-                                    :timeout-kind "transition" :event-type "IpPaymentFailed"
+      (outbox/schedule-timeout! tx {:timeout-id "TO-1" :tree-id "T" :node-id "TX1-A0"
+                                    :timeout-kind "transition" :event-type "InstPaymentRejected"
                                     :fire-at (now-ts)}))
     (dispatcher/fire-due-timeouts! *ds* (an-hour-from-now))
     (kernel/drain! *ds* rt)
-    (is (= "ATTEMPT_FAILED" (state-of "P1-A0")))
+    (is (= "ATTEMPT_REVERSING" (state-of "TX1-A0")) "the attempt reverses its debit first")
+    (is (= "DISPATCHED" (:status (the-effect "TX1-A0" "rail.inst.send")))
+        "the send is still outstanding: its owner is not terminal yet")
+    (reverse-and-fail! rt)
+    (is (= "ATTEMPT_FAILED" (state-of "TX1-A0")))
 
-    (let [e (the-effect "P1-A0" "rail.ip.send")]
+    (let [e (the-effect "TX1-A0" "rail.inst.send")]
       (is (= "CANCELLED" (:status e)) "a terminal node owes no outstanding effects")
       (is (true? (:requires-operator (:failure-payload e)))
           "the rail may hold the request; cancelling here does not undo it there")
@@ -181,15 +211,15 @@
           "the history records what it was cancelled out of"))
 
     (testing "the cancellation is an attempt, so the effect's history explains itself"
-      (let [last-attempt (last (attempts-of "P1-A0" "rail.ip.send"))]
+      (let [last-attempt (last (attempts-of "TX1-A0" "rail.inst.send"))]
         (is (= "CANCELLED" (:status last-attempt)))
         (is (re-find #"DISPATCHED" (:error-detail last-attempt)))))
 
     (testing "an operator still sees the work the external system may hold"
       (let [unresolved (db/in-tx [tx *ds*] (metrics/unresolved-external-work tx))]
-        (is (= ["rail.ip.send"] (mapv :effect-name unresolved)))
-        (is (= "P1-A0" (:owner-node-id (first unresolved)))))
-      (is (empty? (filter #(= "rail.ip.send" (:effect-name %))
+        (is (= ["rail.inst.send"] (mapv :effect-name unresolved)))
+        (is (= "TX1-A0" (:owner-node-id (first unresolved)))))
+      (is (empty? (filter #(= "rail.inst.send" (:effect-name %))
                           (db/in-tx [tx *ds*] (metrics/effect-backlog tx))))
           "but it has left the backlog: it is terminal, and nothing will resolve it"))
 
@@ -212,14 +242,14 @@
     (is (empty? (stranded-effects)))))
 
 (deftest a-node-that-completes-normally-cancels-nothing
-  (let [sml (fake/effect-adapter [{:outcome :completed :external-request-id "SML-1"}])
-        rt (runtime {:adapters {"rail.sml.debit" sml}})]
+  (let [sct (fake/effect-adapter [{:outcome :completed :external-request-id "SCT-1"}])
+        rt (runtime {:adapters {"rail.sct.submit" sct}})]
     (payment-tree!)
-    (to-sml-debit-effect! rt)
+    (to-sct-submit-effect! rt)
     (dispatcher/run-once! *ds* rt)
     (kernel/drain! *ds* rt)
-    (is (= "ATTEMPT_SUCCEEDED" (state-of "P1-A0")))
-    (is (= "COMPLETED" (:status (the-effect "P1-A0" "rail.sml.debit")))
+    (is (= "ATTEMPT_SUCCEEDED" (state-of "TX1-A0")))
+    (is (= "COMPLETED" (:status (the-effect "TX1-A0" "rail.sct.submit")))
         "a completed effect is never rewritten to CANCELLED")))
 
 ;; --- effect-level completion timeout ------------------------------------------
@@ -227,51 +257,54 @@
 (deftest an-acknowledged-effect-that-never-completes-times-out-and-drives-the-node
   ;; Design 27: dispatched-but-never-completed is its own path. The
   ;; transition-level timeout cannot cover it -- the send being dispatched moved
-  ;; the attempt to ATTEMPT_IP_WAITING, which disarms any transition timeout.
+  ;; the attempt to ATTEMPT_INST_WAITING, which disarms any transition timeout.
   (let [rt (runtime {})]
     (payment-tree!)
-    (dispatched-ip-send! rt)
-    (is (= "ATTEMPT_IP_WAITING" (state-of "P1-A0")))
-    (is (= "DISPATCHED" (:status (the-effect "P1-A0" "rail.ip.send"))))
+    (dispatched-inst-send! rt)
+    (is (= "ATTEMPT_INST_WAITING" (state-of "TX1-A0")))
+    (is (= "DISPATCHED" (:status (the-effect "TX1-A0" "rail.inst.send"))))
     (is (zero? (dispatcher/fire-due-timeouts! *ds* (an-hour-from-now)))
         "no transition-level timeout covers a node that has left the state that armed one")
 
     (testing "the effect's own completion timeout has not elapsed yet"
       (is (zero? (dispatcher/fire-effect-timeouts! *ds*)))
-      (is (= "DISPATCHED" (:status (the-effect "P1-A0" "rail.ip.send")))))
+      (is (= "DISPATCHED" (:status (the-effect "TX1-A0" "rail.inst.send")))))
 
     (testing "once elapsed, the effect times out and its event drives the node"
       (is (= 1 (dispatcher/fire-effect-timeouts! *ds* (an-hour-from-now))))
-      (is (= "TIMED_OUT" (:status (the-effect "P1-A0" "rail.ip.send"))))
+      (is (= "TIMED_OUT" (:status (the-effect "TX1-A0" "rail.inst.send"))))
       (kernel/drain! *ds* rt)
-      (is (= "ATTEMPT_FAILED" (state-of "P1-A0")))
+      (is (= "ATTEMPT_REVERSING" (state-of "TX1-A0")))
+      (reverse-and-fail! rt)
+      (is (= "ATTEMPT_FAILED" (state-of "TX1-A0")))
       (is (empty? (stranded-effects))))))
 
 (deftest a-completed-effect-is-never-timed-out
   (let [rt (runtime {})]
     (payment-tree!)
-    (dispatched-ip-send! rt)
-    (dispatcher/deliver-callback! *ds* {:effect-instance-id (:effect-instance-id (the-effect "P1-A0" "rail.ip.send"))
+    (dispatched-inst-send! rt)
+    (dispatcher/deliver-callback! *ds* {:effect-instance-id (:effect-instance-id (the-effect "TX1-A0" "rail.inst.send"))
                                         :outcome :completed
-                                        :payload {:rail-ref "IP-REF"}})
+                                        :payload {:rail-ref "INST-REF"}})
     (kernel/drain! *ds* rt)
-    (is (= "COMPLETED" (:status (the-effect "P1-A0" "rail.ip.send"))))
+    (is (= "COMPLETED" (:status (the-effect "TX1-A0" "rail.inst.send"))))
     (is (zero? (dispatcher/fire-effect-timeouts! *ds* (an-hour-from-now))))
-    (is (= "COMPLETED" (:status (the-effect "P1-A0" "rail.ip.send"))))))
+    (is (= "COMPLETED" (:status (the-effect "TX1-A0" "rail.inst.send"))))))
 
 ;; --- terminal effects refuse late outcomes -------------------------------------
 
 (deftest a-callback-to-a-cancelled-effect-is-refused
   (let [rt (runtime {})]
     (payment-tree!)
-    (dispatched-ip-send! rt)
+    (dispatched-inst-send! rt)
     (db/in-tx [tx *ds*]
-      (outbox/schedule-timeout! tx {:timeout-id "TO-1" :tree-id "T" :node-id "P1-A0"
-                                    :timeout-kind "transition" :event-type "IpPaymentFailed"
+      (outbox/schedule-timeout! tx {:timeout-id "TO-1" :tree-id "T" :node-id "TX1-A0"
+                                    :timeout-kind "transition" :event-type "InstPaymentRejected"
                                     :fire-at (now-ts)}))
     (dispatcher/fire-due-timeouts! *ds* (an-hour-from-now))
     (kernel/drain! *ds* rt)
-    (let [e (the-effect "P1-A0" "rail.ip.send")]
+    (reverse-and-fail! rt)
+    (let [e (the-effect "TX1-A0" "rail.inst.send")]
       (is (= "CANCELLED" (:status e)))
       (is (thrown-with-msg?
            clojure.lang.ExceptionInfo #"already terminal"
@@ -286,34 +319,38 @@
   ;; talking to the external system. When the adapter finally answers, applying
   ;; that outcome would move a terminal effect back to a live status, leaving a
   ;; non-terminal effect owned by a terminal node: precisely the F2 bug, rebuilt
-  ;; out of a race. The SML rail is synchronous, so its debit can be caught
+  ;; out of a race. The SCT rail is synchronous, so its submission can be caught
   ;; mid-call.
   (let [calling (promise)
         answer (promise)
         ;; An adapter that is still out when the world changes under it.
-        sml (reify adapter/EffectAdapter
+        sct (reify adapter/EffectAdapter
               (dispatch [_ _]
                 (deliver calling true)
                 (deref answer 10000 nil)
-                {:outcome :completed :external-request-id "SML-LATE"})
+                {:outcome :completed :external-request-id "SCT-LATE"})
               (query-status [_ _] {:outcome :unknown}))
-        rt (runtime {:adapters {"rail.sml.debit" sml}})]
+        rt (runtime {:adapters {"rail.sct.submit" sct}})]
     (payment-tree!)
-    (to-sml-debit-effect! rt)
+    (to-sct-submit-effect! rt)
 
     (let [dispatching (future (dispatcher/dispatch-once! *ds* rt))]
       (is (deref calling 10000 false) "the adapter is mid-call")
-      (is (= "DISPATCHING" (:status (the-effect "P1-A0" "rail.sml.debit"))))
+      (is (= "DISPATCHING" (:status (the-effect "TX1-A0" "rail.sct.submit"))))
 
-      ;; While the adapter is out, the attempt fails and cancels the effect.
-      (send! rt "P1-A0" "SmlDebitFailed")
-      (is (= "ATTEMPT_FAILED" (state-of "P1-A0")))
-      (is (= "CANCELLED" (:status (the-effect "P1-A0" "rail.sml.debit"))))
+      ;; While the adapter is out, the attempt is rejected, reverses its debit
+      ;; (a separate effect the free dispatcher completes), fails, and cancels
+      ;; the submission it still owns.
+      (send! rt "TX1-A0" "SctPaymentRejected")
+      (is (= "ATTEMPT_REVERSING" (state-of "TX1-A0")))
+      (reverse-and-fail! rt)
+      (is (= "ATTEMPT_FAILED" (state-of "TX1-A0")))
+      (is (= "CANCELLED" (:status (the-effect "TX1-A0" "rail.sct.submit"))))
 
       (deliver answer true)
       @dispatching)
 
-    (let [e (the-effect "P1-A0" "rail.sml.debit")]
+    (let [e (the-effect "TX1-A0" "rail.sct.submit")]
       (is (= "CANCELLED" (:status e))
           "a terminal effect refuses a late outcome; nothing resurrects it"))
     (is (empty? (stranded-effects))
@@ -325,20 +362,20 @@
   ;; An effect that arms a completion timeout must name an event the artifact can
   ;; route when it elapses.
   (let [bad (-> fbt/definition
-                (assoc-in [:effects "rail.ip.send" :completion-timeout-ms] 30000)
-                (assoc-in [:effects "rail.ip.send" :timeout-event] "NobodyDeclaredThis"))]
+                (assoc-in [:effects "rail.inst.send" :completion-timeout-ms] 30000)
+                (assoc-in [:effects "rail.inst.send" :timeout-event] "NobodyDeclaredThis"))]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"NobodyDeclaredThis"
                           (compiler/compile-definition bad)))))
 
 (deftest an-effect-timeout-needs-both-a-duration-and-an-event
   (let [with-timeout (-> fbt/definition
-                         (assoc-in [:effects "rail.ip.send" :completion-timeout-ms] 30000)
-                         (assoc-in [:effects "rail.ip.send" :timeout-event] "IpPaymentFailed"))]
+                         (assoc-in [:effects "rail.inst.send" :completion-timeout-ms] 30000)
+                         (assoc-in [:effects "rail.inst.send" :timeout-event] "InstPaymentRejected"))]
     (testing "a duration with no event could never fire"
-      (let [bad (update-in with-timeout [:effects "rail.ip.send"] dissoc :timeout-event)]
+      (let [bad (update-in with-timeout [:effects "rail.inst.send"] dissoc :timeout-event)]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"timeout-event"
                               (compiler/compile-definition bad)))))
     (testing "an event with no duration could never fire either"
-      (let [bad (update-in with-timeout [:effects "rail.ip.send"] dissoc :completion-timeout-ms)]
+      (let [bad (update-in with-timeout [:effects "rail.inst.send"] dissoc :completion-timeout-ms)]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"completion-timeout-ms"
                               (compiler/compile-definition bad)))))))

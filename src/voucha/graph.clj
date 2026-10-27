@@ -1,5 +1,5 @@
 (ns voucha.graph
-  "Graph export of a compiled artifact (design 60, `txsm graph`).
+  "Graph export of a compiled artifact (design 60, `voucha graph`).
 
   Emits Graphviz DOT: one cluster per node type, terminal states doubled,
   transitions labelled by event. Transitions carrying hierarchical constraints

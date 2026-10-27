@@ -1,12 +1,12 @@
 (ns voucha.example-test
-  "The reference payment-engine application, end to end (design 67).
+  "The SEPA instant payment example, end to end (design 67).
 
-  A file of batches of transactions is written to a receive file, each batch is
-  funded, its transactions validated and screened, and each transaction paid over
-  one of two rails -- IP (asynchronous, resolved by a callback) or SML
-  (synchronous). Reserved liquidity is released as a compensating step, the batch
-  reservation is released-and-credited, and a result file is written. Every rule
-  the handlers lean on lives in the artifact."
+  A file of batches of transactions is archived to a receive file, each batch is
+  checked against its control sum, its transactions validated and screened, and
+  each transaction paid by an attempt: debit the debtor account, send over one of
+  two rails -- SCT Inst (asynchronous, resolved by a callback) or SCT
+  (synchronous) -- and reverse the debit if the rail rejects. A status report is
+  written at the end. Every rule the handlers lean on lives in the artifact."
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [voucha.compiler :as compiler]
             [voucha.db :as db]
@@ -29,21 +29,19 @@
 
 (defn- rt
   "A runtime whose rails all succeed. `overrides` replaces individual adapters --
-  e.g. to make a rail fail or a batch's funding be declined."
+  e.g. to make a rail reject."
   ([] (rt {}))
   ([overrides]
    (runtime/runtime
     {:handlers app/handlers
-     :effect-adapters (merge {"provision.reserve"          (fake/effect-adapter [(completed-outcome)])
-                              "provision.releaseAndCredit" (fake/effect-adapter [(completed-outcome)])
-                              "fcm.screen"                 (fake/effect-adapter [(completed-outcome)])
-                              "liquidity.reserve"          (fake/effect-adapter [(completed-outcome)])
-                              "liquidity.release"          (fake/effect-adapter [(completed-outcome)])
-                              ;; IP is async: the send is dispatched, the outcome
+     :effect-adapters (merge {"screening.check" (fake/effect-adapter [(completed-outcome)])
+                              "account.debit"   (fake/effect-adapter [(completed-outcome)])
+                              "account.reverse" (fake/effect-adapter [(completed-outcome)])
+                              ;; SCT Inst is async: the send is dispatched, the outcome
                               ;; arrives later as a callback (delivered by `drive!`).
-                              "rail.ip.send"               (fake/effect-adapter [{:outcome :dispatched}])
-                              "rail.sml.debit"             (fake/effect-adapter [{:outcome :completed
-                                                                                 :external-request-id "SML-1"}])}
+                              "rail.inst.send"  (fake/effect-adapter [{:outcome :dispatched}])
+                              "rail.sct.submit" (fake/effect-adapter [{:outcome :completed
+                                                                      :external-request-id "SCT-1"}])}
                              (:effect-adapters overrides))
      :store-adapters {"file.writeReceive" (fake/store-adapter)
                       "file.writeResult"  (fake/store-adapter)}
@@ -68,28 +66,28 @@
 
 (defn- state-of [nid] (:local-state (db/in-tx [tx *ds*] (node/fetch tx tree-id nid))))
 
-(defn- deliver-ip-callbacks!
-  "The IP rail answers out of band: for every send that has been dispatched and is
-  awaiting a response, deliver the rail's completion callback."
+(defn- deliver-inst-callbacks!
+  "The instant rail answers out of band: for every send that has been dispatched
+  and is awaiting a response, deliver the rail's callback."
   [ds outcome]
   (let [pending (db/in-tx [tx ds]
                   (db/execute! tx ["SELECT effect_instance_id FROM effect_instance
-                                    WHERE effect_name = 'rail.ip.send' AND status = 'DISPATCHED'"]))]
+                                    WHERE effect_name = 'rail.inst.send' AND status = 'DISPATCHED'"]))]
     (doseq [row pending]
       (dispatcher/deliver-callback! ds (assoc outcome :effect-instance-id (:effect_instance_id row)
-                                              :payload {:rail-ref "IP-REF"})))
+                                              :payload {:rail-ref "INST-REF"})))
     (count pending)))
 
 (defn- drive!
   "Run the world forward until the file is terminal: process events, run
-  dispatchers, and deliver IP callbacks, repeating until settled."
+  dispatchers, and deliver instant-rail callbacks, repeating until settled."
   ([ds runtime*] (drive! ds runtime* (completed-outcome)))
-  ([ds runtime* ip-outcome]
+  ([ds runtime* inst-outcome]
    (loop [n 0]
      (when (> n 400) (throw (ex-info "runtime did not settle" {:steps n :file (state-of "F1")})))
      (kernel/drain! ds runtime*)
      (dispatcher/run-once! ds runtime*)
-     (deliver-ip-callbacks! ds ip-outcome)
+     (deliver-inst-callbacks! ds inst-outcome)
      (kernel/drain! ds runtime*)
      (let [s (state-of "F1")]
        (if (contains? #{"FILE_COMPLETED" "FILE_PERMANENT_FAILURE"} s)
@@ -98,8 +96,8 @@
 
 (def ^:private two-rails
   [{:batch-id "B1"
-    :transactions [{:tx-id "B1-T1" :amount 100 :payment-type "IP"}
-                   {:tx-id "B1-T2" :amount 200 :payment-type "SML"}]}])
+    :transactions [{:tx-id "B1-T1" :amount 100 :payment-type "INST"}
+                   {:tx-id "B1-T2" :amount 200 :payment-type "SCT"}]}])
 
 (deftest a-file-is-paid-end-to-end-across-both-rails
   (new-tree!)
@@ -109,29 +107,41 @@
 
     (testing "every level of the hierarchy reached its successful terminal"
       (is (= "BATCH_COMPLETED" (state-of "B1")))
-      (is (= "TX_COMPLETED" (state-of "B1-T1")) "the IP transaction paid")
-      (is (= "TX_COMPLETED" (state-of "B1-T2")) "the SML transaction paid")
-      (is (= "PAYMENT_COMPLETED" (state-of "B1-T1-P")))
-      (is (= "PAYMENT_COMPLETED" (state-of "B1-T2-P")))
-      (is (= "ATTEMPT_SUCCEEDED" (state-of "B1-T1-P-A0")) "IP attempt succeeded via callback")
-      (is (= "ATTEMPT_SUCCEEDED" (state-of "B1-T2-P-A0")) "SML attempt succeeded synchronously"))))
+      (is (= "TX_COMPLETED" (state-of "B1-T1")) "the instant transaction paid")
+      (is (= "TX_COMPLETED" (state-of "B1-T2")) "the SCT transaction paid")
+      (is (= "ATTEMPT_SUCCEEDED" (state-of "B1-T1-A0")) "instant attempt succeeded via callback")
+      (is (= "ATTEMPT_SUCCEEDED" (state-of "B1-T2-A0")) "SCT attempt succeeded synchronously"))))
 
-(deftest a-declined-batch-completes-without-paying
+(deftest a-batch-whose-control-sum-is-wrong-is-rejected-without-paying
   (new-tree!)
-  (let [r (rt {:effect-adapters {"provision.reserve"
-                                 (fake/effect-adapter [{:outcome :failed :payload {:reason "insufficient funds"}}])}})]
-    (receive-file! two-rails)
+  (let [r (rt)]
+    (receive-file! [(assoc (first two-rails) :control-sum 299 :count 2)])
     (is (= "FILE_COMPLETED" (drive! *ds* r)))
-    (testing "the batch closed on the funding decision; no transactions were created"
-      (is (= "BATCH_COMPLETED" (state-of "B1")))
-      (is (nil? (state-of "B1-T1")) "declined before any transaction node existed"))))
+    (testing "the batch was rejected as a whole; no transactions were created"
+      (is (= "BATCH_REJECTED" (state-of "B1")))
+      (is (nil? (state-of "B1-T1")) "rejected before any transaction node existed"))))
+
+(deftest a-rejected-payment-is-reversed-and-retried-with-a-new-attempt
+  (new-tree!)
+  (let [r (rt {:effect-adapters {"rail.sct.submit"
+                                 (fake/effect-adapter [{:outcome :failed :payload {:error "AC04: account closed"}}
+                                                       {:outcome :completed :external-request-id "SCT-2"}])}})]
+    (receive-file! [{:batch-id "B1" :transactions [{:tx-id "B1-T1" :amount 100 :payment-type "SCT"}]}])
+    (is (= "FILE_COMPLETED" (drive! *ds* r)))
+    (is (= "ATTEMPT_FAILED" (state-of "B1-T1-A0")) "the first attempt was rejected by the rail")
+    (is (= "ATTEMPT_SUCCEEDED" (state-of "B1-T1-A1")) "the retry paid")
+    (is (= "TX_COMPLETED" (state-of "B1-T1")))
+    (let [debits (fake/calls (get-in r [:effect-adapters "account.debit"]))
+          reversals (fake/calls (get-in r [:effect-adapters "account.reverse"]))]
+      (is (= 2 (count debits)) "each attempt debited once")
+      (is (= 1 (count reversals)) "only the rejected attempt was reversed"))))
 
 (deftest an-invalid-transaction-fails-while-its-siblings-pay
   (new-tree!)
   (let [r (rt)]
     (receive-file! [{:batch-id "B1"
-                     :transactions [{:tx-id "B1-T1" :amount 100 :payment-type "SML"}
-                                    {:tx-id "B1-T2" :amount 0 :payment-type "SML"}]}])
+                     :transactions [{:tx-id "B1-T1" :amount 100 :payment-type "SCT"}
+                                    {:tx-id "B1-T2" :amount 0 :payment-type "SCT"}]}])
     (is (= "FILE_COMPLETED" (drive! *ds* r)))
     (is (= "TX_COMPLETED" (state-of "B1-T1")) "the valid transaction paid")
     (is (= "TX_FAILED" (state-of "B1-T2")) "the zero-amount transaction failed validation")
@@ -143,12 +153,12 @@
   ;; invariant intact.
   (new-tree!)
   (let [r (rt)]
-    (receive-file! [{:batch-id "B1" :transactions [{:tx-id "B1-T1" :amount 0 :payment-type "SML"}
-                                                   {:tx-id "B1-T2" :amount 0 :payment-type "IP"}]}])
+    (receive-file! [{:batch-id "B1" :transactions [{:tx-id "B1-T1" :amount 0 :payment-type "SCT"}
+                                                   {:tx-id "B1-T2" :amount 0 :payment-type "INST"}]}])
     (is (= "FILE_COMPLETED" (drive! *ds* r)))
     (is (= "TX_FAILED" (state-of "B1-T1")))
     (is (= "TX_FAILED" (state-of "B1-T2")))
-    (is (= "BATCH_COMPLETED" (state-of "B1")) "released and credited with nothing paid")))
+    (is (= "BATCH_COMPLETED" (state-of "B1")) "completed with nothing paid")))
 
 (deftest an-empty-file-and-an-empty-batch-complete
   (new-tree!)

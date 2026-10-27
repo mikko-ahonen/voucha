@@ -28,29 +28,27 @@
 (defn- rt []
   (runtime/runtime
    {:handlers app/handlers
-    :effect-adapters {"provision.reserve"          (fake/effect-adapter [{:outcome :completed}])
-                      "provision.releaseAndCredit" (fake/effect-adapter [{:outcome :completed}])
-                      "fcm.screen"                 (fake/effect-adapter [{:outcome :completed}])
-                      "liquidity.reserve"          (fake/effect-adapter [{:outcome :completed}])
-                      "liquidity.release"          (fake/effect-adapter [{:outcome :completed}])
-                      "rail.ip.send"               (fake/effect-adapter [{:outcome :dispatched}])
-                      "rail.sml.debit"             (fake/effect-adapter [{:outcome :completed
-                                                                         :external-request-id "SML-1"}])}
+    :effect-adapters {"screening.check"  (fake/effect-adapter [{:outcome :completed}])
+                      "account.debit"    (fake/effect-adapter [{:outcome :completed}])
+                      "account.reverse"  (fake/effect-adapter [{:outcome :completed}])
+                      "rail.inst.send"   (fake/effect-adapter [{:outcome :dispatched}])
+                      "rail.sct.submit"  (fake/effect-adapter [{:outcome :completed
+                                                               :external-request-id "SCT-1"}])}
     :store-adapters {"file.writeReceive" (fake/store-adapter)
                      "file.writeResult"  (fake/store-adapter)}
     :config {:dispatcher {:batch-size 25 :backoff-ms 30 :max-attempts 3}
              :event {:max-attempts 3}}}))
 
-(defn- deliver-ip-callbacks! [ds]
+(defn- deliver-inst-callbacks! [ds]
   (doseq [row (db/in-tx [tx ds]
                 (db/execute! tx ["SELECT effect_instance_id FROM effect_instance
-                                  WHERE effect_name = 'rail.ip.send' AND status = 'DISPATCHED'"]))]
+                                  WHERE effect_name = 'rail.inst.send' AND status = 'DISPATCHED'"]))]
     (dispatcher/deliver-callback! ds {:effect-instance-id (:effect_instance_id row)
-                                      :outcome :completed :payload {:rail-ref "IP-REF"}})))
+                                      :outcome :completed :payload {:rail-ref "INST-REF"}})))
 
 (defn- paid-file!
-  "Drive a two-rail file to FILE_COMPLETED. Nodes: F1, B1, B1-T1 (IP) and B1-T2
-  (SML), payments <tx>-P, attempts <payment>-A0."
+  "Drive a two-rail file to FILE_COMPLETED. Nodes: F1, B1, B1-T1 (instant) and
+  B1-T2 (SCT), attempts <tx>-A0."
   []
   (let [r (rt)
         aid (db/in-tx [tx *ds*]
@@ -61,13 +59,13 @@
       (kernel/submit-event! tx {:event-id "file-received" :tree-id tree-id :target-node-id "F1"
                                 :event-type "FileReceived"
                                 :payload {:name "f" :batches [{:batch-id "B1"
-                                                               :transactions [{:tx-id "B1-T1" :amount 100 :payment-type "IP"}
-                                                                              {:tx-id "B1-T2" :amount 200 :payment-type "SML"}]}]}}))
+                                                               :transactions [{:tx-id "B1-T1" :amount 100 :payment-type "INST"}
+                                                                              {:tx-id "B1-T2" :amount 200 :payment-type "SCT"}]}]}}))
     (loop [n 0]
       (when (> n 200) (throw (ex-info "did not settle" {})))
       (kernel/drain! *ds* r)
       (dispatcher/run-once! *ds* r)
-      (deliver-ip-callbacks! *ds*)
+      (deliver-inst-callbacks! *ds*)
       (kernel/drain! *ds* r)
       (let [s (:local_state (db/in-tx [tx *ds*] (db/execute-one! tx ["SELECT local_state FROM state_node WHERE node_id = 'F1'"])))]
         (when-not (= "FILE_COMPLETED" s) (recur (inc n)))))
@@ -110,12 +108,12 @@
 
 (deftest I2-detects-a-live-child-under-a-terminal-parent
   (paid-file!)
-  ;; A declared state, so I1 is silent; the Payment has no counters, so I3 is
-  ;; silent. Only the child-states-allowed rule of PAYMENT_COMPLETED sees it.
-  (sql! "UPDATE state_node SET local_state = 'ATTEMPT_IP_WAITING' WHERE node_id = 'B1-T1-P-A0'")
+  ;; A declared state, so I1 is silent; the Transaction has no counters, so I3
+  ;; is silent. Only the child-states-allowed rule of TX_COMPLETED sees it.
+  (sql! "UPDATE state_node SET local_state = 'ATTEMPT_INST_WAITING' WHERE node_id = 'B1-T1-A0'")
   (let [vs (only inv/child-states-allowed)]
     (is (= 1 (count vs)))
-    (is (re-find #"B1-T1-P-A0 is ATTEMPT_IP_WAITING under Payment PAYMENT_COMPLETED" (:detail (first vs)))))
+    (is (re-find #"B1-T1-A0 is ATTEMPT_INST_WAITING under Transaction TX_COMPLETED" (:detail (first vs)))))
   (is (= #{:I2} (fired (check)))))
 
 (deftest I3-detects-a-counter-that-disagrees-with-its-children
@@ -134,22 +132,22 @@
 
 (deftest I4-detects-a-live-effect-owned-by-a-terminal-node
   (paid-file!)
-  (sql! "UPDATE effect_instance SET status = 'DISPATCHED' WHERE effect_name = 'rail.sml.debit'")
+  (sql! "UPDATE effect_instance SET status = 'DISPATCHED' WHERE effect_name = 'rail.sct.submit'")
   (let [vs (only inv/no-live-effect-under-terminal-node)]
     (is (= 1 (count vs)))
-    (is (re-find #"\(rail.sml.debit\) is DISPATCHED under terminal node B1-T2-P-A0" (:detail (first vs)))))
+    (is (re-find #"\(rail.sct.submit\) is DISPATCHED under terminal node B1-T2-A0" (:detail (first vs)))))
   (is (= #{:I4} (fired (check)))))
 
 (deftest I5-detects-an-effect-stranded-in-dispatching
   (paid-file!)
   (sql! "UPDATE effect_instance SET status = 'DISPATCHING', updated_at = now() - interval '1 hour'
-          WHERE effect_name = 'fcm.screen' AND owner_node_id = 'B1-T1'")
+          WHERE effect_name = 'screening.check' AND owner_node_id = 'B1-T1'")
   (testing "within the bound it is merely in flight"
     (is (empty? (only inv/no-stranded-dispatching :bound-ms (* 2 60 60 1000)))))
   (testing "past the bound it is stranded"
     (let [vs (only inv/no-stranded-dispatching)]
       (is (= 1 (count vs)))
-      (is (re-find #"\(fcm.screen\) has been DISPATCHING since" (:detail (first vs))))))
+      (is (re-find #"\(screening.check\) has been DISPATCHING since" (:detail (first vs))))))
   ;; Its owner is terminal too, so I4 rightly fires alongside.
   (is (= #{:I4 :I5} (fired (check)))))
 
@@ -197,10 +195,10 @@
   (db/in-tx [tx *ds*]
     (db/execute! tx ["INSERT INTO effect_attempt (attempt_id, effect_instance_id, attempt_no, status)
                       SELECT 'second-send', effect_instance_id, 2, 'completed'
-                        FROM effect_instance WHERE effect_name = 'rail.sml.debit'"]))
+                        FROM effect_instance WHERE effect_name = 'rail.sct.submit'"]))
   (let [vs (only inv/single-dispatch)]
     (is (= 1 (count vs)))
-    (is (re-find #"\(rail.sml.debit, query\) was dispatched 2 times" (:detail (first vs)))))
+    (is (re-find #"\(rail.sct.submit, query\) was dispatched 2 times" (:detail (first vs)))))
   (is (= #{:I7} (fired (check))))
   (testing "a cancellation record is a resolution, not a second call"
     (sql! "UPDATE effect_attempt SET status = 'CANCELLED' WHERE attempt_id = 'second-send'")
@@ -225,10 +223,10 @@
                           SELECT 'twin', tree_id, owner_node_id, effect_kind, effect_name, effect_version,
                                  artifact_id, status, uncertainty_policy, idempotency_key, correlation_key,
                                  request_payload, request_payload_hash
-                            FROM effect_instance WHERE effect_name = 'fcm.screen' AND owner_node_id = 'B1-T1'"]))
+                            FROM effect_instance WHERE effect_name = 'screening.check' AND owner_node_id = 'B1-T1'"]))
       (let [vs (only inv/unique-idempotency-keys)]
         (is (= 1 (count vs)))
-        (is (re-find #"2 effects share idempotency key fcm.screen:v1:T:B1-T1" (:detail (first vs)))))
+        (is (re-find #"2 effects share idempotency key screening.check:v1:T:B1-T1" (:detail (first vs)))))
       (is (contains? (fired (check)) :I8))
       (finally
         (sql! "DELETE FROM effect_instance WHERE effect_instance_id = 'twin'")

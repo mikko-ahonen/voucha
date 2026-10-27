@@ -94,13 +94,14 @@ Without these, later tiers either cannot run or produce noise.
   adapter call; a live call reclaimed past it is still resolved safely for `retry-safe` and `query`,
   but a `manual` effect would be parked needlessly.
   Soak testing against a system with a known stranding bug measures the bug, not the system.
-- **`voucha.invariants`** (§3) — *done*, I11 added during T3 — as a library + `txsm check` CLI, with a test proving each
+- **`voucha.invariants`** (§3) — *done*, I11 added during T3 — as a library + `voucha check` CLI, with a test proving each
   invariant *fails* on a hand-corrupted database (a checker that cannot fail is not a checker).
 - **Workload generator** — *done* (`dev/voucha/workload.clj`): seeded trees from the reference
-  profile (file/batch/transaction counts, rail mix, scripted decline / invalid-amount /
-  transient-FCM / rail-fails-once / rail-permanent ratios), scripted adapters that follow the
-  script, a `drive!` loop delivering IP callbacks per script, and an **expected-state oracle**:
-  the terminal state of every node the workload implies, plus the node ids a declined batch must
+  profile (file/batch/transaction counts, rail mix, scripted batch-rejection / invalid-amount /
+  transient-screening / rail-rejects-once / rail-permanent ratios), scripted adapters that follow
+  the script, a `drive!` loop delivering instant-rail callbacks per script, and an
+  **expected-state oracle**: the terminal state of every node the workload implies, plus the node
+  ids a rejected batch must
   never create. `verify` checks expected states and the invariants together; `run!` does it all.
   Designing it surfaced a real profile defect (retried effects reused their failed intent —
   fixed by letting idempotency keys name request fields, `retry_paths_test`).
@@ -319,7 +320,7 @@ regardless of which tier produced it.
 
 In build order (each enables the next):
 
-1. ~~`voucha.invariants` + `txsm check` + the corruption tests that prove it detects.~~ Done.
+1. ~~`voucha.invariants` + `voucha check` + the corruption tests that prove it detects.~~ Done.
 2. ~~The `DISPATCHING` lease and reclaim (correctness prerequisite).~~ Done.
 3. ~~Workload generator (seeded).~~ Done.
 4. ~~Chaos harness: multi-process orchestration, kill controller, invariant loop, seed and

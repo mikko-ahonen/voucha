@@ -91,6 +91,11 @@
 
 ;; --- expectations --------------------------------------------------------------
 
+(defn node
+  "The node as the kernel sees it now: :local-state, :local-data and the rest."
+  [{:keys [ds tree-id]} node-id]
+  (db/in-tx [tx ds] (node/fetch tx tree-id node-id)))
+
 (defn expect-state
   [{:keys [ds tree-id] :as h} node-id expected]
   (let [actual (:local-state (db/in-tx [tx ds] (node/fetch tx tree-id node-id)))]

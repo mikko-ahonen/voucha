@@ -15,7 +15,7 @@
 
 (defn- small-workload [seed opts]
   (w/generate seed (merge {:files 1 :batches [1 1] :transactions [2 2]
-                           :p-invalid 0 :p-declined 0 :p-fcm-transient 0 :p-rail-fail-once 0 :p-rail-permanent 0}
+                           :p-invalid 0 :p-rejected 0 :p-screening-transient 0 :p-rail-fail-once 0 :p-rail-permanent 0}
                           opts)))
 
 (defn- root [wl] (:root-node-id (first (:files wl))))
@@ -41,7 +41,7 @@
 
 (deftest seeded-random-walks-over-a-larger-workload-find-nothing
   (let [wl (w/generate 3 {:files 1 :batches [2 3] :transactions [2 4]
-                          :p-invalid 0.2 :p-declined 0.2 :p-fcm-transient 0.2 :p-rail-fail-once 0.2 :p-rail-permanent 0.1})
+                          :p-invalid 0.2 :p-rejected 0.2 :p-screening-transient 0.2 :p-rail-fail-once 0.2 :p-rail-permanent 0.1})
         script (sim/workload-script wl)]
     (doseq [seed (range 50)]
       (let [r (sim/random-walk (sim/world-for specs wl) app/handlers script (root wl) seed
@@ -50,15 +50,15 @@
         (is (:quiescent? r) (str "seed " seed " did not reach quiescence in " (:steps r) " steps"))))))
 
 (deftest a-handler-that-never-emits-its-retry-decision-is-caught-as-a-dead-tree
-  ;; The transition TX_FCM_RETRY_WAIT -> TX_FCM exists, so the compiler is
+  ;; The transition TX_SCREENING_RETRY_WAIT -> TX_SCREENING exists, so the compiler is
   ;; satisfied; but this handler lands in the wait state and emits nothing, so a
   ;; transiently failing screening strands the transaction. The simulator sees
   ;; the quiescent, unfinished tree.
-  (let [broken (assoc app/handlers 'tx/fcm-decide (fn [_ctx _ev] (-> (plan/plan) (plan/state "TX_FCM_RETRY_WAIT"))))
-        wl (small-workload 4 {:p-fcm-transient 1.0})
+  (let [broken (assoc app/handlers 'tx/screening-decide (fn [_ctx _ev] (-> (plan/plan) (plan/state "TX_SCREENING_RETRY_WAIT"))))
+        wl (small-workload 4 {:p-screening-transient 1.0})
         r (sim/explore (sim/world-for specs wl) app/handlers (sim/workload-script wl) (root wl) {})
         r* (sim/explore (sim/world-for specs wl) broken (sim/workload-script wl) (root wl) {})]
     (is (empty? (:violations r)) "the real handler retries and the file completes")
     (is (some #(= :I11 (:property %)) (:violations r*)) "the broken handler leaves a dead tree")
-    (is (some #(re-find #"TransactionFcmFailed" (str (:path %))) (:violations r*))
+    (is (some #(re-find #"TransactionScreeningFailed" (str (:path %))) (:violations r*))
         "and the path shows the transient failure that was never retried")))

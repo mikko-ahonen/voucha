@@ -103,7 +103,7 @@ deployment's responsibility (admin API behind the operator's gateway); RBAC is p
 Profiles are versioned Clojure libraries (git deps/jars) providing definition data. The compiler copies the
 profile's specs into the domain artifact, so artifacts are fully self-contained and content-addressed —
 a profile upgrade is a domain recompile producing a new `artifact_id`. The runtime never resolves profiles;
-`txsm profiles` lists profiles from compiled artifacts.
+`voucha profiles` lists profiles from compiled artifacts.
 
 ---
 
@@ -116,7 +116,7 @@ or determinism zones, which the review found aligned with the concept. All are p
 
 The artifact gains a `:properties` section: invariants over the store ("no live effect under a
 terminal node", "no non-terminal child under a terminal parent") and temporal properties over
-histories ("reserved liquidity is eventually released or flagged", "an effect in `DISPATCHING`
+histories ("a debit whose payment was rejected is eventually reversed or flagged", "an effect in `DISPATCHING`
 longer than T is stuck"). The compiler validates them against the declared machine; a monitor
 process evaluates them as queries over `state_node`, `effect_instance` and `node_transition_log`,
 on a schedule and on demand. A violation is recorded as an event addressed at the offending node
@@ -145,13 +145,13 @@ declares it as a dispatch/ack/completion/failure/timeout event and no transition
 effect's failure or timeout event is routed to no transition from any state that can hold that
 effect. Stuck-by-construction is a compile error.
 
-Rationale: two modelling mistakes made while building the payment-engine example were caught by
+Rationale: two modelling mistakes made while building the SEPA instant payment example were caught by
 the runtime (rejected events) rather than the compiler; both are detectable statically. This is the
 cheapest realization of the concept's "by construction" strategy, at the layer where it applies.
 
 ## D15. Formal-model export from the artifact — *skeleton 2026-10-25*
 
-`txsm export-model` (`voucha.export-p`) generates, correct by construction from the artifact: one
+`voucha export-model` (`voucha.export-p`) generates, correct by construction from the artifact: one
 P machine per node type with its states and `on/goto` transitions (unhandled events `ignore`d, as
 the kernel rejects them), every event, and a safety-monitor skeleton, stamped with the artifact
 id. Not yet generated — and required before the model says anything about the protocol — are
@@ -159,7 +159,7 @@ child creation, upward routing, aggregation constraints, and the environment ans
 Checking needs the P toolchain, which the test suite does not assume; `export_p_test` checks the
 export structurally. Original decision text follows.
 
-`txsm export-model` generates a protocol-level model (states, transitions, bubbling routes,
+`voucha export-model` generates a protocol-level model (states, transitions, bubbling routes,
 aggregation constraints, effect outcome events) from a compiled artifact for an external model
 checker — P first, TLA+ as a second target — together with a template of safety properties derived
 from D13. The model is generated, never hand-maintained, and stamped with the `artifact_id` it was
@@ -202,7 +202,7 @@ and requests only permitted effects — moving those checks from runtime plan va
 to compile time. Code handlers remain for algorithmic logic and stay the pinned, versioned escape
 hatch (as D2's guard functions and the Level-2 policies already are).
 
-Rationale: most of the payment-engine example's 37 handlers patch a few fields, branch on one
+Rationale: most of the SEPA instant payment example's 37 handlers patch a few fields, branch on one
 value, and emit an event or effect. Expressing those as data moves them inside the verified
 artifact, shrinking the unverified surface more per unit of work than any other item here.
 Expressiveness pressure (concept-review §4) is addressed by keeping code handlers available, not

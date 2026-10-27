@@ -13,7 +13,7 @@
 
 (def ^:private mutations
   [["a state removed from its node type"
-    #(update-in % [:node-types "Attempt" :states] (fn [ss] (vec (remove #{"ATTEMPT_IP_WAITING"} ss))))
+    #(update-in % [:node-types "Attempt" :states] (fn [ss] (vec (remove #{"ATTEMPT_INST_WAITING"} ss))))
     :unknown-state]
    ["a transition on an undeclared event"
     #(update-transition % (fn [t] (= "FileReceived" (:on t))) (fn [t] (assoc t :on "Nobody")))
@@ -32,19 +32,19 @@
     #(update % :transitions conj (first (filter (fn [t] (= 'file/received (:handler t))) (:transitions %))))
     :duplicate-transition]
    ["an effect emitted by a node type not permitted to"
-    #(update-transition % (fn [t] (= 'file/received (:handler t))) (fn [t] (assoc t :effects ["rail.ip.send"])))
+    #(update-transition % (fn [t] (= 'file/received (:handler t))) (fn [t] (assoc t :effects ["rail.inst.send"])))
     :effect-not-permitted]
    ["an unknown effect"
     #(update-transition % (fn [t] (= 'file/received (:handler t))) (fn [t] (assoc t :effects ["ghost.effect"])))
     :unknown-effect]
    ["an effect with no version"
-    #(update-in % [:effects "fcm.screen"] dissoc :version)
+    #(update-in % [:effects "screening.check"] dissoc :version)
     :missing-effect-version]
    ["an effect with no idempotency key"
-    #(update-in % [:effects "fcm.screen"] dissoc :idempotency-key)
+    #(update-in % [:effects "screening.check"] dissoc :idempotency-key)
     :missing-idempotency-key]
    ["a query effect with no status query"
-    #(update-in % [:effects "rail.sml.debit"] dissoc :status-query)
+    #(update-in % [:effects "rail.sct.submit"] dissoc :status-query)
     :missing-status-query]
    ["a state no transition reaches"
     #(update-in % [:node-types "Attempt" :states] conj "ATTEMPT_LIMBO")
@@ -83,7 +83,7 @@
     :dead-end-state]
    ["an effect outcome no reachable transition consumes"
     #(update % :transitions (fn [ts] (vec (remove (fn [t] (and (= "Transaction" (:node-type t))
-                                                                (= "TransactionFcmFailed" (:on t))))
+                                                                (= "TransactionScreeningFailed" (:on t))))
                                                   ts))))
     :unrouted-effect-outcome]])
 

@@ -11,12 +11,13 @@ import voucha.sdk.Transition;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
- * The design's Java examples (sections 38-41), re-expressed on the payment-engine
- * profile and running against the real kernel.
+ * The design's Java examples (sections 38-41), re-expressed on the SEPA instant
+ * payment example and running against the real kernel.
  *
  * <p>None of these methods performs I/O. A {@code .call(...)} or {@code .store(...)}
  * creates an effect intent; both become durable rows inside the kernel transaction,
@@ -45,35 +46,12 @@ public final class BatchTransitions {
             .build();
     }
 
-    /** Design 38: reserve funds for the batch, await the decision, arm a timeout. */
-    @Transition(nodeType = "Batch", from = "BATCH_NEW", on = "BatchStartCommanded",
-                to = "BATCH_PROVISIONING",
-                effects = {"provision.reserve"}, await = {"BatchProvisioned"})
-    public IPersistentMap provision(NodeContext ctx, Event event) {
-        Object txns = event.payload("transactions");
-        long total = 0;
-        int count = 0;
-        for (Object t : (Iterable<?>) txns) {
-            Object amt = ((ILookup) t).valAt(kw("amount"));
-            if (amt instanceof Number) total += ((Number) amt).longValue();
-            count++;
-        }
-        return ctx.plan()
-            .state("BATCH_PROVISIONING")
-            .setIn(new String[]{"transactions"}, txns)
-            .call(EffectIntent.of("provision.reserve", Map.of("amount", total, "count", count)))
-            .await("BatchProvisioned")
-            .timeoutAfter(Duration.ofMinutes(15), "BatchProvisionTimedOut")
-            .build();
-    }
-
     /**
-     * Design 39: the funding decision carries a durable external reference, which
-     * enters node state. A transition that creates child nodes, reading its own
-     * data back. Commanding the children on is a separate step (the Java plan
-     * surface deliberately has no downward-command primitive).
+     * A transition that creates child nodes, reading its own data back. Commanding
+     * the children on is a separate step (the Java plan surface deliberately has
+     * no downward-command primitive).
      */
-    @Transition(nodeType = "Batch", from = "BATCH_PROVISIONING", on = "BatchProvisioned",
+    @Transition(nodeType = "Batch", from = "BATCH_VALIDATING", on = "BatchValidated",
                 to = "BATCH_PREPARING")
     public IPersistentMap prepare(NodeContext ctx, Event event) {
         Object txns = ctx.data("transactions");
@@ -87,22 +65,54 @@ public final class BatchTransitions {
         return plan
             .setIn(new String[]{"children"}, PersistentVector.create(childIds))
             .set("validated-count", (long) childIds.size())
-            .set("provision-ref", event.string("request-id"))
+            .build();
+    }
+
+    /** Design 38: screen the transaction, await the answer, arm a timeout. */
+    @Transition(nodeType = "Transaction", from = "TX_VALIDATED", on = "TransactionScreeningStart",
+                to = "TX_SCREENING",
+                effects = {"screening.check"}, await = {"TransactionScreeningCleared"})
+    public IPersistentMap screen(NodeContext ctx, Event event) {
+        Object retries = ctx.data("screening-retries");
+        long attempt = (retries instanceof Number) ? ((Number) retries).longValue() : 0L;
+        Map<String, Object> request = new HashMap<>();
+        request.put("tx-id", ctx.nodeId());
+        request.put("amount", ctx.data("amount"));
+        request.put("attempt", attempt);
+        return ctx.plan()
+            .state("TX_SCREENING")
+            .call(EffectIntent.of("screening.check", request))
+            .await("TransactionScreeningCleared")
+            .timeoutAfter(Duration.ofMinutes(15), "TransactionScreeningTimedOut")
             .build();
     }
 
     /**
-     * Design 40: completion carries the external credit reference, reads the
-     * kernel's aggregate counter, and bubbles upward to the file.
+     * Design 39: the screening answer carries a durable external reference, which
+     * enters node state before the transaction bubbles its readiness upward.
      */
-    @Transition(nodeType = "Batch", from = "BATCH_RELEASE_AND_CREDIT", on = "BatchReleaseCredited",
+    @Transition(nodeType = "Transaction", from = "TX_SCREENING", on = "TransactionScreeningCleared",
+                to = "TX_SCREENED", emit = {"TransactionReady"})
+    public IPersistentMap screened(NodeContext ctx, Event event) {
+        return ctx.plan()
+            .state("TX_SCREENED")
+            .set("screening-ref", event.string("request-id"))
+            .emit("TransactionReady")
+            .build();
+    }
+
+    /**
+     * Design 40: completion reads the kernel's aggregate counters and bubbles
+     * upward to the file. The aggregate rule guarding this transition stays
+     * declared in the profile; the annotation supplies the handler.
+     */
+    @Transition(nodeType = "Batch", from = "BATCH_PAYING", on = "TransactionPaid",
                 to = "BATCH_COMPLETED", emit = {"BatchSettled"})
     public IPersistentMap completed(NodeContext ctx, Event event) {
         return ctx.plan()
             .state("BATCH_COMPLETED")
             .set("paid", ctx.counter("tx-paid"))
             .set("failed", ctx.counter("tx-failed"))
-            .set("credit-ref", event.string("request-id"))
             .emit("BatchSettled")
             .build();
     }

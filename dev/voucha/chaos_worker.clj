@@ -64,7 +64,7 @@
         step (case role
                "kernel" #(kernel/drain! ds rt)
                "dispatcher" #(dispatcher/run-once! ds rt)
-               "rail" #(workload/deliver-ip-callbacks! ds workload)
+               "rail" #(workload/deliver-inst-callbacks! ds workload)
                (throw (ex-info (str "unknown role " role) {})))]
     (arm-faults! flags)
     (println "READY" role worker-id) (flush)

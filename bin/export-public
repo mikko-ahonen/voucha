@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# Build the public voucha repository from this checkout.
+#
+#   bin/export-public <destination> [--no-test] [--no-commit]
+#
+# Copies an explicit allowlist into an empty destination, writes the public
+# .gitignore and CHANGES.md, scans the result for internal names and secrets,
+# runs the full test suite there, and creates a single initial commit. The
+# destination never sees this repository's history. Rerun it for every public
+# release; never hand-prune a copy.
+set -euo pipefail
+
+src="$(cd "$(dirname "$0")/.." && pwd)"
+dest="${1:?usage: bin/export-public <destination> [--no-test] [--no-commit]}"
+shift
+run_tests=1; commit=1
+for a in "$@"; do
+  case "$a" in
+    --no-test) run_tests=0 ;;
+    --no-commit) commit=0 ;;
+    *) echo "unknown option $a" >&2; exit 2 ;;
+  esac
+done
+
+if [ -e "$dest" ] && [ -n "$(ls -A "$dest" 2>/dev/null)" ]; then
+  echo "destination $dest exists and is not empty" >&2; exit 1
+fi
+mkdir -p "$dest"
+dest="$(cd "$dest" && pwd)"
+
+# --- the allowlist -------------------------------------------------------------
+allow=(
+  src tests dev/voucha java-src resources test-resources
+  deps.edn build.clj README.md LICENSE
+  bin/voucha
+  .github/workflows/ci.yml
+  docs/getting-started.md docs/concepts.md docs/sdk-guide.md docs/testing.md
+  docs/operator-guide.md docs/intro.md
+  docs/hand-rolled-state-machine.md docs/reference docs/voucha-logo.png
+  docs/testing/budgets.edn docs/testing/results
+)
+for p in "${allow[@]}"; do
+  if [ ! -e "$src/$p" ]; then echo "allowlisted path missing: $p" >&2; exit 1; fi
+  mkdir -p "$dest/$(dirname "$p")"
+  cp -R "$src/$p" "$dest/$p"
+done
+find "$dest" -name "*.swp" -delete
+
+cat > "$dest/.gitignore" <<'GI'
+.cpcache/
+target/
+tmp/
+.clj-kondo/.cache/
+.lsp/.cache/
+GI
+
+version="$(tr -d '[:space:]' < "$src/version.txt" | sed 's/-SNAPSHOT//')"
+cat > "$dest/CHANGES.md" <<CH
+# Changes
+
+## ${version}
+
+First public release.
+
+- Kernel: one event, one database transaction, one checkpoint; hierarchical trees with
+  kernel-maintained counters and declarative hierarchy rules; version-pinned, content-addressed
+  artifacts.
+- Compiler: structural, reachability and liveness checks over the definition, each error naming
+  its fix.
+- Effects: intents recorded in the kernel transaction and executed after commit; retry-safe,
+  query and manual uncertainty policies; leases for lost dispatchers; transition and effect
+  timeouts; cancellation on owner terminality with operator flagging.
+- SDKs: Clojure plan API and Java annotations over the same core.
+- Tooling: the \`voucha\` command (init, compile, dev, inspect, why, history, chain, graph,
+  send-event, replay, verify, check, export-model) and a development runtime with an embedded
+  database, fakes and an admin API.
+- Testing: process harness, scripted fakes, seeded workloads with an expected-state oracle,
+  an in-memory simulator over an interleaving-exploring model, an invariant oracle, deterministic
+  replay, fault interception, a hard-kill drill, and performance budgets.
+- Example: a SEPA credit-transfer file in public ISO 20022 and EPC vocabulary.
+CH
+
+# --- the scan ------------------------------------------------------------------
+forbidden='tulisalama|telamon|gitea|brain\b|sops|txsm|BRAIN_API|GITEA_TOKEN|\bfcm\b|\bsml\b|liquidity|provision\.|releaseAndCredit|another-concept|customer'
+if grep -rIniE "$forbidden" "$dest" --exclude-dir=.git | grep -v "docs/testing/results/" ; then
+  echo "scan found internal names above; aborting" >&2; exit 1
+fi
+secretish='-----BEGIN|AKIA[0-9A-Z]{16}|ghp_[0-9A-Za-z]{30,}|ENC\[AES256_GCM'
+if grep -rIE -e "$secretish" "$dest" --exclude-dir=.git ; then
+  echo "scan found secret-like content above; aborting" >&2; exit 1
+fi
+echo "scan clean"
+
+# --- the proof -----------------------------------------------------------------
+if [ "$run_tests" = 1 ]; then
+  ( cd "$dest" && clojure -T:build javac && clojure -X:test )
+fi
+
+# --- one commit, no history ----------------------------------------------------
+if [ "$commit" = 1 ]; then
+  author_name="$(git -C "$src" config user.name)"
+  author_email="${EXPORT_AUTHOR_EMAIL:-mikko@jauzo.com}"   # the public identity, not the internal one
+  ( cd "$dest" && git init -q -b main && git add -A \
+    && git -c "user.name=$author_name" -c "user.email=$author_email" commit -q -F - <<MSG
+voucha ${version}
+
+Public release. See CHANGES.md.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+MSG
+  )
+  echo "committed $(cd "$dest" && git rev-parse --short HEAD) in $dest"
+fi

@@ -8,9 +8,9 @@
   the effects only after that transaction commits.
 
       (-> (plan)
-          (state \"PAYMENT_RESERVING\")
-          (call \"liquidity.reserve\" {:amount amount})
-          (await \"LiquidityReserved\"))"
+          (state \"ATTEMPT_DEBITING\")
+          (call \"account.debit\" {:amount amount})
+          (await \"AccountDebited\"))"
   (:require [voucha.patch :as patch]))
 
 (defn plan [] {:patch [] :emit [] :call [] :store [] :await [] :child [] :state nil :timeout nil})

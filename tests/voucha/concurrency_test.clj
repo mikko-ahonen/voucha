@@ -1,5 +1,5 @@
 (ns voucha.concurrency-test
-  "Phase 9, audit finding F1: hierarchical constraint reads must be locked.
+  "Hierarchical constraint reads must be locked.
 
   Design 54: \"If a hierarchical transition depends on parent or aggregate state,
   the runtime must also lock or validate the relevant context version.\"
@@ -9,8 +9,8 @@
   A transition that reads its parent and then commits minutes later has validated
   against a parent that may no longer exist in that state.
 
-  Note what these tests do *not* assert. `Attempt ATTEMPT_NEW -> ATTEMPT_IP_SENDING`
-  under a `PAYMENT_ATTEMPTING_IP` payment, followed by `Payment -> PAYMENT_COMPLETED`,
+  Note what these tests do *not* assert. `Attempt ATTEMPT_NEW -> ATTEMPT_DEBITING`
+  under a `TX_PAYING` transaction, followed by `Transaction -> TX_COMPLETED`,
   is a legal serial history: the resulting pair of states is reachable either way.
   The defect is not the end state, it is that the two transactions interleave --
   each validating against a context the other invalidates before commit. So the
@@ -81,27 +81,26 @@
 ;; --- F1: a parent read by a constraint cannot move under the child ------------
 
 (deftest a-parent-read-by-a-constraint-cannot-move-before-the-child-commits
-  ;; `Attempt ATTEMPT_NEW -> ATTEMPT_IP_SENDING` requires its parent Payment to be
-  ;; PAYMENT_ATTEMPTING_IP (design 14, 16). Neither ATTEMPT_NEW nor
-  ;; ATTEMPT_IP_SENDING is a counted state, so the incidental parent CAS in
-  ;; `update-parent-counters!` never fires and nothing else protects the read.
+  ;; `Attempt ATTEMPT_NEW -> ATTEMPT_DEBITING` requires its parent Transaction to
+  ;; be TX_PAYING (design 14, 16). Neither ATTEMPT_NEW nor ATTEMPT_DEBITING is a
+  ;; counted state, so the incidental parent CAS in `update-parent-counters!`
+  ;; never fires and nothing else protects the read.
   (given-nodes! [{:id "F1" :type "File" :state "PROCESSING_BATCHES"}
                  {:id "B1" :type "Batch" :state "BATCH_PAYING" :parent "F1"}
                  {:id "TX0" :type "Transaction" :state "TX_PAYING" :parent "B1"}
-                 {:id "P1" :type "Payment" :state "PAYMENT_ATTEMPTING_IP" :parent "TX0"}
-                 {:id "A1" :type "Attempt" :state "ATTEMPT_NEW" :parent "P1"}])
-  (submit! "ev-dispatch" "A1" "IpAttemptCommanded")
-  (submit! "ev-settle" "P1" "AttemptSucceeded")
+                 {:id "A1" :type "Attempt" :state "ATTEMPT_NEW" :parent "TX0"}])
+  (submit! "ev-dispatch" "A1" "AttemptCommanded")
+  (submit! "ev-settle" "TX0" "AttemptSucceeded")
 
   (let [reached-handler (promise)
         release (promise)
-        paused (assoc-in runtime [:handlers 'attempt/ip-send]
+        paused (assoc-in runtime [:handlers 'attempt/debit]
                          (fn [ctx ev]
                            ;; Past constraint evaluation, before commit: exactly the
                            ;; window in which the audit's race commits the parent move.
                            (deliver reached-handler true)
                            (deref release 10000 :timed-out)
-                           (app/attempt-ip-send ctx ev)))
+                           (app/attempt-debit ctx ev)))
         attempt (future (db/in-tx [tx *ds*] (kernel/process-event! tx paused "ev-dispatch")))]
 
     (is (deref reached-handler 10000 false)
@@ -115,13 +114,13 @@
 
     (deliver release true)
     (is (= :transitioned (:outcome @attempt)))
-    (is (= "ATTEMPT_IP_SENDING" (state-of "A1")))
-    (is (= "PAYMENT_ATTEMPTING_IP" (state-of "P1"))
+    (is (= "ATTEMPT_DEBITING" (state-of "A1")))
+    (is (= "TX_PAYING" (state-of "TX0"))
         "the parent move rolled back entirely"))
 
   (testing "once the child has committed, the parent move applies"
     (kernel/drain! *ds* runtime)
-    (is (= "PAYMENT_COMPLETED" (state-of "P1")))))
+    (is (= "TX_COMPLETED" (state-of "TX0")))))
 
 ;; --- F1: the fix must not serialise siblings ----------------------------------
 
