@@ -1,8 +1,10 @@
 <p align="center"><img src="docs/voucha-logo.png" alt="voucha" width="320"></p>
 
-# voucha - Transactional State Runtime
+# voucha - Transactional State Runtime 
 
-For Java and Clojure, on PostgreSQL.
+Hierarchical Transactional State Machines For Java and Clojure, on PostgreSQL
+
+## What is it?
 
 Building reliable business processes that span several systems or services is difficult.
 Retry mechanisms and error handling are often hand-written, in each service, and they are hard
@@ -150,3 +152,7 @@ No release has been published to a Maven repository; depend on it as a git or lo
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
+
+## Contact
+
+Available at mikko@voucha.net
