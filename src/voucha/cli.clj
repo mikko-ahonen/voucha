@@ -13,10 +13,12 @@
     voucha replay     reconstruct or verify past execution
     voucha check      run the invariant oracle over the whole database
     voucha export-model  write a P model skeleton of a compiled definition
+    voucha simulate   explore every interleaving of a tree in memory, checking the invariants
 
   Commands that read a tree read its *pinned* artifact, so `inspect` on an old
   tree explains it under the rules that actually governed it."
-  (:require [clojure.pprint :as pp]
+  (:require [clojure.edn]
+            [clojure.pprint :as pp]
             [clojure.string :as str]
             [voucha.codec :as codec]
             [voucha.compiler :as compiler]
@@ -213,6 +215,84 @@
     (doseq [line (invariants/report result)] (println line))
     (when-not (:ok? result) (System/exit 1))))
 
+(defn- parse-flags
+  "`--key value` pairs and bare `--flag`s into a map; bare flags map to true."
+  [args]
+  (loop [[a & more] args acc {}]
+    (cond (nil? a) acc
+          (and (str/starts-with? a "--") (or (empty? more) (str/starts-with? (first more) "--")))
+          (recur more (assoc acc a true))
+          (str/starts-with? a "--") (recur (rest more) (assoc acc a (first more)))
+          :else (recur more acc))))
+
+(defn- read-payload
+  "An EDN payload: the contents of a file if the argument names one, else the
+  argument itself."
+  [s]
+  (when s
+    (let [f (java.io.File. ^String s)]
+      (clojure.edn/read-string (if (.isFile f) (slurp f) s)))))
+
+(defn cmd-simulate
+  "voucha simulate <ns/app-var> --root <Type> <id> --event <Event> [--payload <edn|file>]
+     [--handlers <ns/var>] [--walks N [--steps N] [--seed N]] [--max-worlds N] [--succeed]
+
+  Every interleaving of one tree, in memory and with no database: the root is
+  created, the event submitted, and from there every order of events and of
+  effect outcomes is explored (`--walks N`: N seeded random walks instead).
+  Each world is checked for a rejected event, a child in a state its parent
+  forbids, counters that disagree with the children, a live effect under a
+  finished node, and, once nothing can move, a root that is not terminal.
+  `--succeed` lets every effect only complete; by default each may also fail.
+  Needs the :dev alias, which `bin/voucha` uses. Exit 1 on any violation."
+  [[app-sym & args]]
+  (let [opts (parse-flags args)
+        root-type (get opts "--root")
+        ;; --root takes two values; parse-flags kept the type, the id follows it
+        root-id (let [[_ _ id] (drop-while #(not= "--root" %) args)]
+                  (when (and id (not (str/starts-with? id "--"))) id))
+        event (get opts "--event")]
+    (when-not (and app-sym root-type root-id event)
+      (throw (ex-info (str "usage: voucha simulate <ns/app-var> --root <Type> <id> --event <Event> "
+                           "[--payload <edn|file>] [--handlers <ns/var>] [--walks N] [--steps N] [--max-worlds N] [--succeed]")
+                      {:type ::usage})))
+    (let [app (load-var app-sym)
+          definition (or (:definition app) app)
+          handlers (or (some-> (get opts "--handlers") load-var) (:handlers app)
+                       (throw (ex-info "no handlers: give an app var with :handlers, or --handlers <ns/var>" {:type ::usage})))
+          specs (:specs (compiler/compile-definition definition))
+          world-from (requiring-resolve 'voucha.simulate/world-from)
+          explore (requiring-resolve 'voucha.simulate/explore)
+          random-walk (requiring-resolve 'voucha.simulate/random-walk)
+          script (if (get opts "--succeed")
+                   @(requiring-resolve 'voucha.simulate/all-succeed)
+                   @(requiring-resolve 'voucha.simulate/any-outcome))
+          world (world-from specs root-type root-id event (read-payload (get opts "--payload")))
+          walks (some-> (get opts "--walks") parse-long)
+          report (fn [violations]
+                   (doseq [{:keys [property node-id detail path]} violations]
+                     (println (format "%s at %s: %s" (name property) node-id detail))
+                     (doseq [p path] (println "   " p))))]
+      (if walks
+        (let [steps (or (some-> (get opts "--steps") parse-long) 2000)
+              seed0 (or (some-> (get opts "--seed") parse-long) 0)
+              results (for [seed (range seed0 (+ seed0 walks))]
+                        [seed (random-walk world handlers script root-id seed {:steps steps})])
+              bad (filter (fn [[_ r]] (seq (:violations r))) results)
+              stuck (filter (fn [[_ r]] (and (empty? (:violations r)) (not (:quiescent? r)))) results)]
+          (println (format "%d random walks of up to %d steps from seed %d" walks steps seed0))
+          (doseq [[seed r] bad] (println (format "seed %d:" seed)) (report (:violations r)))
+          (doseq [[seed _] stuck] (println (format "seed %d did not reach quiescence; raise --steps" seed)))
+          (println (if (and (empty? bad) (empty? stuck)) "no violations" "VIOLATIONS"))
+          (when (seq bad) (System/exit 1)))
+        (let [max-worlds (or (some-> (get opts "--max-worlds") parse-long) 20000)
+              r (explore world handlers script root-id {:max-worlds max-worlds})]
+          (println (format "explored %d worlds, %d quiescent%s" (:explored r) (:terminal r)
+                           (if (:complete? r) ", every interleaving" (format "; stopped at --max-worlds %d" max-worlds))))
+          (report (:violations r))
+          (println (if (empty? (:violations r)) "no violations" "VIOLATIONS"))
+          (when (seq (:violations r)) (System/exit 1)))))))
+
 (defn cmd-export-model
   "voucha export-model <ns/definition-var> [<out-file>] -- a P model skeleton (D15)."
   [[definition-sym out-file]]
@@ -238,7 +318,8 @@
    "replay" cmd-replay
    "verify" cmd-verify
    "check" cmd-check
-   "export-model" cmd-export-model})
+   "export-model" cmd-export-model
+   "simulate" cmd-simulate})
 
 (defn -main
   [& args]

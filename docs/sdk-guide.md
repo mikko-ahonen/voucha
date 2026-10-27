@@ -428,7 +428,8 @@ public final class OrderProfile implements ProcessProfile {
 ```
 
 `composite(name, initial, subStates...)` declares a composite state in the builder's state list,
-among the plain names given to `states(...)`.
+among the plain names given to `states(...)`; `ignores(state, events...)` declares events a state
+drops as ignored rather than rejects.
 
 `EffectSpec.external(name)` and `EffectSpec.store(name, adapter)` default to version `v1`, an
 idempotency key of tree and node, and the retry-safe policy; `query(statusQuery)` and

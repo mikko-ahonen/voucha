@@ -6,6 +6,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [voucha.compiler :as compiler]
             [voucha.example.batch :as app]
+            [voucha.example.order :as order]
             [voucha.plan :as plan]
             [voucha.profiles.file-batch-transaction :as fbt]
             [voucha.simulate :as sim]
@@ -62,3 +63,28 @@
     (is (some #(= :I11 (:property %)) (:violations r*)) "the broken handler leaves a dead tree")
     (is (some #(re-find #"TransactionScreeningFailed" (str (:path %))) (:violations r*))
         "and the path shows the transient failure that was never retried")))
+
+(deftest a-command-sent-twice-is-caught-as-a-rejected-event
+  ;; The batch commands its screened transactions to pay once. A handler that
+  ;; commands them twice leaves a second TransactionPayCommanded for a node
+  ;; already paying, which the kernel refuses: the simulator reports the
+  ;; rejection, with the path to it, where a database run would only log it.
+  (let [twice (assoc app/handlers 'batch/start-paying
+                     (fn [ctx ev]
+                       (let [p ((get app/handlers 'batch/start-paying) ctx ev)
+                             children (get-in ctx [:node :local-data :children])]
+                         (reduce (fn [p id] (plan/emit-to p id "TransactionPayCommanded" {})) p children))))
+        wl (small-workload 5 {})
+        r (sim/explore (sim/world-for specs wl) twice (sim/workload-script wl) (root wl) {})]
+    (is (some #(= :rejected (:property %)) (:violations r)) (pr-str (take 2 (:violations r))))
+    (is (some #(re-find #"no transition from TX_(PAYING|PAY_RETRY_WAIT|COMPLETED) on TransactionPayCommanded" (:detail %)) (:violations r)))))
+
+(deftest a-world-from-a-root-and-its-first-event
+  ;; What `voucha simulate` builds: the order example, from OrderPlaced.
+  (let [order-specs (:specs (compiler/compile-definition order/definition))
+        w (sim/world-from order-specs "Order" "O1" "OrderPlaced"
+                          {:customer "C-9" :items [{:item-id "L1" :sku "A" :qty 2 :price 10}
+                                                   {:item-id "L2" :sku "B" :qty 1 :price 25}]})
+        r (sim/explore w order/handlers sim/any-outcome "O1" {})]
+    (is (:complete? r))
+    (is (empty? (:violations r)) (pr-str (take 3 (:violations r))))))

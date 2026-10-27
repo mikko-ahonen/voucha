@@ -101,7 +101,17 @@ For an asynchronous fake, one that answers `:dispatched`, the test delivers the 
 
 The harness and fakes test one ordering of events and outcomes. The simulator, in
 `voucha.simulate` under `dev/`, explores all of them, with no database, over an in-memory model
-of the kernel that the test suite keeps equal to the real one.
+of the kernel that the test suite keeps equal to the real one. From the command line:
+
+```
+voucha simulate voucha.example.order/app --root Order O1 --event OrderPlaced \
+    --payload '{:customer "C-9" :items [{:item-id "L1" :sku "A" :qty 2 :price 10}]}'
+```
+
+creates the root, submits the event, and explores every order in which the events can be
+processed and the effects can complete or fail. It prints how many worlds it visited and every
+violation with the path of moves that led to it. `--walks N` runs seeded random walks instead,
+for trees too large to exhaust, and `--succeed` lets every effect only complete. From Clojure:
 
 ```clojure
 (require '[voucha.simulate :as sim] '[voucha.workload :as w])
@@ -112,14 +122,16 @@ of the kernel that the test suite keeps equal to the real one.
 ```
 
 `sim/any-outcome` lets every effect succeed or fail in any order. `sim/explore` walks every
-reachable world up to a bound, checking on each one that no live child sits under a terminal
-parent, that counters agree with children, and that no live effect is owned by a finished node;
-and on each quiescent world that the root is terminal. `sim/random-walk` does seeded walks over
-larger workloads.
+reachable world up to a bound, checking on each one that no event was rejected, that no live
+child sits under a terminal parent, that counters agree with children, and that no live effect
+is owned by a finished node; and on each quiescent world that the root is terminal.
+`sim/random-walk` does seeded walks over larger workloads; `sim/world-from` builds a world from
+a root type and its first event, as the command does.
 
 What it finds is the class of bug the compiler cannot see: a handler that lands in a wait state
-and never emits the event that leaves it, or a wait that nothing will ever end. The
-example profile's own liveness bug of that kind was found by this tool on its first run.
+and never emits the event that leaves it, a wait that nothing will ever end, or a command sent
+twice, whose second copy the receiving node refuses. The example profile's own liveness bugs of
+that kind were found by this tool, the first on its first run.
 
 ## Workloads
 

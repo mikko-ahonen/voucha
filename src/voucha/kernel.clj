@@ -499,7 +499,8 @@
                 (compiler/transition-for specs (:node-type target) (:local-state target) (:event-type ev)))]
         (cond
           (nil? t)
-          (if (ignorable? specs ev source-type)
+          (if (or (ignorable? specs ev source-type)
+                  (compiler/ignores? specs (:node-type target) (:local-state target) (:event-type ev)))
             (do (event/mark! conn event-id event/status-ignored)
                 {:outcome :ignored :node-id (:node-id target)
                  :reason "no transition for state and event"})

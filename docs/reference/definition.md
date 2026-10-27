@@ -72,6 +72,7 @@ A map from node type name to its specification.
 | `:counters` | no | see below |
 | `:child-states-allowed` | no | see below |
 | `:hosts` | no | `{"Batch" "FILE_PROCESS_BATCH"}`: the state in which this type's children of that type live; diagrams draw the child machine there |
+| `:ignores` | no | `{"TX_FAILED" ["TransactionPayCommanded"]}`: events a state ignores. An event with no transition from the node's state is otherwise rejected and recorded as an error; a declared ignore records it as ignored. A composite state stands for its leaves. A state may not both ignore and handle an event |
 
 **Composite states.** An entry in `:states` may be a map `{:name "ORDER_CHARGING" :initial
 "ORDER_CHARGE_CALLING" :states [...]}` whose `:states` nest the same way. A node is always in
@@ -211,6 +212,7 @@ most cases the fixes to choose from.
 | `:invalid-parent-child-state` | `:child-states-allowed` names an unknown state or node type |
 | `:terminal-parent-allows-nonterminal-child` | a terminal parent state permits a live child |
 | `:invalid-transition` | a transition from a terminal state |
+| `:ambiguous-ignore` | a state both ignores an event in `:ignores` and has a transition on it |
 | `:duplicate-transition`, `:ambiguous-event-route` | two transitions or two routes claim the same event |
 | `:missing-handler` | a transition names no handler |
 | `:effect-not-permitted` | a transition creates an effect its node type may not emit |

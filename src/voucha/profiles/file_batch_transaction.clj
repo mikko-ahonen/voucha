@@ -192,6 +192,9 @@
     :failure-state "TX_FAILED"
     :may-emit-effects ["screening.check"]
     :hosts {"Attempt" "TX_PAYING"}
+    ;; The batch commands every transaction to pay; one that failed screening
+    ;; ignores the command rather than refusing it.
+    :ignores {"TX_FAILED" ["TransactionPayCommanded"]}
     :child-states-allowed {"TX_COMPLETED" {"Attempt" ["ATTEMPT_SUCCEEDED" "ATTEMPT_FAILED"]}
                            "TX_FAILED"    {"Attempt" ["ATTEMPT_SUCCEEDED" "ATTEMPT_FAILED"]}}}
 
@@ -319,6 +322,7 @@
    {:node-type "Transaction" :from "TX_SCREENED" :on "TransactionPayCommanded" :to "TX_PAYING"
     :handler 'tx/start-paying
     :requires [under-processing-batch]}
+
    {:node-type "Transaction" :from "TX_PAYING" :on "AttemptSucceeded" :to "TX_COMPLETED"
     :handler 'tx/paid
     :emit ["TransactionPaid"]}

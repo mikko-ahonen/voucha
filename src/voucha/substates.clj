@@ -99,6 +99,13 @@
                                     [cname (update c :when-child-enters
                                                    #(expand-list (indexes (:child-type c)) %))]))
                           counters))))
+        (update :ignores
+                (fn [ig]
+                  (when ig
+                    (reduce (fn [acc [state events]]
+                              (reduce (fn [acc leaf] (update acc leaf #(vec (distinct (concat % events)))))
+                                      acc (leaves-of idx state)))
+                            {} ig))))
         (update :child-states-allowed
                 (fn [csa]
                   (when csa

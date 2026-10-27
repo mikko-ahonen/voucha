@@ -113,9 +113,11 @@
                               [nt (-> (keywordize-keys (into {} spec))
                                       (update :counters
                                               #(when % (into {} (map (fn [[k v]] [(keyword k) v])) %)))
-                                      ;; child type names are strings, not keywords
+                                      ;; child type names and state names are strings, not keywords
                                       (update :hosts
-                                              #(when % (into {} (map (fn [[k v]] [(name k) v])) %))))]))
+                                              #(when % (into {} (map (fn [[k v]] [(name k) v])) %)))
+                                      (update :ignores
+                                              #(when % (into {} (map (fn [[k v]] [(name k) (vec v)])) %))))]))
                        (.nodeTypes b))
      :events (set (.events b))
      :effects (into {} (map (fn [[n spec]] [n (effect-spec->clj (into {} spec))])) (.effects b))

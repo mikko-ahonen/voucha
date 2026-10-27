@@ -245,7 +245,8 @@
                 (compiler/transition-for specs (:node-type target) (:local-state target) (:event-type ev)))]
         (cond
           (nil? t)
-          [m (if (ignorable? m ev source-type)
+          [m (if (or (ignorable? m ev source-type)
+                     (compiler/ignores? specs (:node-type target) (:local-state target) (:event-type ev)))
                {:outcome :ignored :node-id (:node-id target)}
                {:outcome :rejected :reason (format "%s has no transition from %s on %s"
                                                    (:node-type target) (:local-state target) (:event-type ev))})]

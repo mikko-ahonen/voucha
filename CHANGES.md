@@ -95,6 +95,11 @@
   liveness bug: a batch (or file) entering an aggregation phase with nothing left to wait for now
   moves itself on (`BatchNoPendingWork`, `FileNoPendingWork`).
 - `voucha export-model` (D15, skeleton): a P model of the artifact's state machines and events.
+- `:ignores` on a node type: events a state drops as ignored instead of rejecting, as a failed
+  transaction does with the batch's pay command. The Java builder has `ignores(...)`.
+- `voucha simulate`: the simulator as a command. One tree from its root's first event, every
+  interleaving of events and effect outcomes or seeded random walks, with no database; a
+  rejected event is now a reported violation, as a command sent twice would produce.
 - Stranded-effect reclaim: an effect left in DISPATCHING past the dispatcher lease (a dispatcher that
   died between the adapter call and recording the outcome) is resolved by its uncertainty policy --
   retried under its idempotency key, queried, or parked -- never re-dispatched blindly.

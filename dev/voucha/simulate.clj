@@ -65,10 +65,14 @@
           (map #(assoc % :label (str (name (:outcome %)) " " (:effect-name %) "@" (:owner %)))
                (effect-moves m script))))
 
-(defn apply-move [m handlers max-attempts {:keys [kind event effect-id outcome]}]
+(defn apply-move
+  "The world after a move. An event move leaves its outcome on the world as
+  :last-outcome, for the property that no event is rejected."
+  [m handlers max-attempts {:keys [kind event effect-id outcome]}]
   (case kind
-    :event (first (model/step-event m handlers max-attempts event))
-    :effect (model/deliver-outcome m effect-id outcome {})))
+    :event (let [[m* out] (model/step-event m handlers max-attempts event)]
+             (assoc m* :last-outcome (assoc out :target (:target-node-id event))))
+    :effect (-> (model/deliver-outcome m effect-id outcome {}) (dissoc :last-outcome))))
 
 ;; --- properties ----------------------------------------------------------------------------
 
@@ -106,6 +110,18 @@
            :when (= model/status-terminal (:status owner))]
        {:property :I4 :node-id (:owner-node-id e) :detail (str (:effect-name e) " " (:status e) " under terminal node")}))))
 
+(defn outcome-violations
+  "The move that produced this world must not have been rejected: an event the
+  kernel refuses -- no transition from the node's state, a hierarchy rule that
+  fails and is not declared ignorable -- is a command or callback the process
+  did not expect, such as one sent twice. The kernel records it as an error
+  for an operator; the simulator reports it as one."
+  [m]
+  (let [{:keys [outcome reason blocked-by node-id target event-id]} (:last-outcome m)]
+    (when (= :rejected outcome)
+      [{:property :rejected :node-id (or node-id target)
+        :detail (str (or reason (str "blocked by " (pr-str blocked-by))) " (event " event-id ")")}])))
+
 (defn quiescent? [m] (and (empty? (:queue m)) (not-any? model/live-effect? (:effects m))))
 
 (defn quiescence-violations
@@ -142,7 +158,8 @@
       (let [[w path] (peek stack) stack (pop stack) k (world-key w)]
         (if (contains? seen k)
           (recur stack seen explored terminal violations)
-          (let [vs (concat (invariant-violations w) (quiescence-violations w root-id {:expected expected :absent absent}))
+          (let [vs (concat (outcome-violations w) (invariant-violations w)
+                           (quiescence-violations w root-id {:expected expected :absent absent}))
                 ms (moves w script)
                 violations (into violations (map #(assoc % :path path)) vs)]
             (recur (into stack (map (fn [mv] [(apply-move w handlers max-attempts mv) (conj path (:label mv))]) ms))
@@ -154,7 +171,8 @@
                                    :or {max-attempts default-max-attempts steps 500}}]
   (let [r (Random. (long seed))]
     (loop [w m i 0 path []]
-      (let [vs (concat (invariant-violations w) (quiescence-violations w root-id {:expected expected :absent absent}))
+      (let [vs (concat (outcome-violations w) (invariant-violations w)
+                       (quiescence-violations w root-id {:expected expected :absent absent}))
             ms (vec (moves w script))]
         (cond
           (seq vs) {:steps i :quiescent? (quiescent? w) :violations (mapv #(assoc % :path path) vs)}
@@ -163,6 +181,14 @@
                   (recur (apply-move w handlers max-attempts mv) (inc i) (conj path (:label mv)))))))))
 
 ;; --- from a workload --------------------------------------------------------------------------
+
+(defn world-from
+  "A model world of one tree: a root of `root-type` with one event submitted
+  to it, which is how every tree begins."
+  [specs root-type root-id event-type payload]
+  (model/submit (model/new-tree specs "sim" root-id root-type)
+                {:event-id "sim:first" :tree-id "sim" :target-node-id root-id
+                 :event-type event-type :payload payload}))
 
 (defn world-for
   "A model world with the workload's files submitted (one tree per file is the

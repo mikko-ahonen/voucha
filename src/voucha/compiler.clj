@@ -88,6 +88,23 @@
                                 (err :unknown-state
                                      (format "Node type %s hosts %s in state %s, which it does not define." nt child host))))
                             errors (:hosts spec))
+             ;; a state may declare events it ignores; it must not also handle them
+             errors (reduce (fn [errors [state evs]]
+                              (reduce (fn [errors ev]
+                                        (cond
+                                          (not (contains? (all-state-names spec) state))
+                                          (err errors :unknown-state
+                                               (format "Node type %s ignores %s in state %s, which it does not define." nt ev state))
+                                          (not (contains? (set (:events d)) ev))
+                                          (err errors :unknown-event
+                                               (format "Node type %s ignores event %s in %s, which is not declared in :events." nt ev state))
+                                          (some #(and (= nt (:node-type %)) (= state (:from %)) (= ev (:on %))) (:transitions d))
+                                          (err errors :ambiguous-ignore
+                                               (format "Node type %s both ignores and handles %s in state %s." nt ev state)
+                                               ["remove the event from :ignores" "or remove the transition"])
+                                          :else errors))
+                                      errors evs))
+                            errors (:ignores spec))
              errors (if (contains? (set terminal-states) failure-state)
                       errors
                       (err errors :missing-failure-state
@@ -690,6 +707,12 @@
                  (:transitions specs))))
 
 (defn node-type-spec [specs nt] (get-in specs [:node-types nt]))
+
+(defn ignores?
+  "Whether the node type declares, in `:ignores`, that `state` ignores
+  `event-type`: the event is dropped as ignored rather than rejected."
+  [specs nt state event-type]
+  (contains? (set (get-in specs [:node-types nt :ignores state])) event-type))
 
 (defn terminal?
   [specs nt state]

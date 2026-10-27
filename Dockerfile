@@ -41,6 +41,21 @@ RUN curl -fsSL -O https://github.com/clojure/brew-install/releases/download/${CL
     && rm linux-install.sh \
     && clojure --version
 
+# The P language toolchain (https://p-org.github.io/P/), for checking the
+# models `voucha export-model` writes: `p compile`, `p check`. P is a .NET
+# global tool pinned to the .NET 8 SDK, from Microsoft's Ubuntu 22.04 feed; its
+# compiler also needs a Java 11+ runtime, which the Temurin base provides.
+# The tool itself is installed per user below, since dotnet puts global tools
+# under the installing user's home.
+RUN curl -fsSL -o /tmp/packages-microsoft-prod.deb \
+        https://packages.microsoft.com/config/ubuntu/22.04/packages-microsoft-prod.deb \
+    && dpkg -i /tmp/packages-microsoft-prod.deb \
+    && rm /tmp/packages-microsoft-prod.deb \
+    && apt-get update && apt-get install --no-install-recommends -y dotnet-sdk-8.0 \
+    && rm -rf /var/lib/apt/lists/*
+ENV DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+    DOTNET_NOLOGO=1
+
 # Create non-root user
 RUN groupadd -g ${GID} dev \
     && useradd -m -u ${UID} -g ${GID} -s /bin/bash dev \
@@ -55,6 +70,11 @@ RUN touch "$BASH_ENV" && echo '. "$BASH_ENV"' >> "$HOME/.bashrc"
 
 # Warm the Clojure dep cache location; deps resolve on first `clojure` run.
 ENV CLJ_CONFIG=/home/dev/.clojure
+
+# The P tool, for the dev user: `p` lands in ~/.dotnet/tools.
+RUN dotnet tool install --global P \
+    && echo 'export PATH="$HOME/.dotnet/tools:$PATH"' >> "$BASH_ENV" \
+    && "$HOME/.dotnet/tools/p" --version
 
 WORKDIR /src
 

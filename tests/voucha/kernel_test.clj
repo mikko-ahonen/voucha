@@ -527,3 +527,16 @@
   (is (empty? (db/in-tx [tx *ds*] (effect/by-owner tx "T" "F1"))))
   (is (= 1 (:n (db/in-tx [tx *ds*] (db/execute-one! tx ["SELECT COUNT(*) AS n FROM event_log"]))))
       "no emitted event survived the rollback"))
+
+(deftest a-declared-ignore-drops-an-event-the-state-does-not-handle
+  ;; The batch commands every transaction to pay, including one that failed
+  ;; screening. The transaction's :ignores says TX_FAILED drops that command:
+  ;; the event is recorded as ignored, not rejected as an error.
+  (new-tree! 1)
+  (set-state! "B1" "BATCH_PROCESSING")
+  (set-state! "TX0" "TX_FAILED")
+  (let [[outcome] (send! "TX0" "TransactionPayCommanded")]
+    (is (= :ignored (:outcome outcome)) (pr-str outcome))
+    (is (= "TX_FAILED" (state-of "TX0"))))
+  (let [[outcome] (send! "TX0" "TransactionCancelled")]
+    (is (= :rejected (:outcome outcome)) "an event the state neither handles nor ignores is still refused")))

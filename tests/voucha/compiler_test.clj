@@ -390,3 +390,15 @@
          (map :code (compiler/validate (assoc-in nested [:node-types "Parent" :states 1 :initial] "ELSEWHERE")))))
   (is (= [:duplicate-state]
          (map :code (compiler/validate (update-in nested [:node-types "Parent" :states] conj "CALLING"))))))
+
+(deftest a-state-may-declare-the-events-it-ignores
+  (let [with-ignores (fn [ig] (assoc-in fbt/definition [:node-types "Transaction" :ignores] ig))]
+    (testing "the example: a failed transaction ignores the pay command"
+      (let [{:keys [specs]} (compiler/compile-definition fbt/definition)]
+        (is (compiler/ignores? specs "Transaction" "TX_FAILED" "TransactionPayCommanded"))
+        (is (not (compiler/ignores? specs "Transaction" "TX_FAILED" "TransactionCancelled")))))
+    (testing "the state and the event must exist"
+      (is (some #(= :unknown-state (:code %)) (compiler/validate (with-ignores {"TX_NOWHERE" ["TransactionPayCommanded"]}))))
+      (is (some #(= :unknown-event (:code %)) (compiler/validate (with-ignores {"TX_FAILED" ["NoSuchEvent"]})))))
+    (testing "a state may not both ignore and handle an event"
+      (is (some #(= :ambiguous-ignore (:code %)) (compiler/validate (with-ignores {"TX_SCREENED" ["TransactionPayCommanded"]})))))))

@@ -96,6 +96,14 @@ public final class ProfileBuilder {
         return this;
     }
 
+    /** Declare events a state ignores: dropped as ignored, not rejected, when no transition handles them. */
+    @SuppressWarnings("unchecked")
+    public ProfileBuilder ignores(String state, String... events) {
+        ((Map<String, Object>) nodeTypes.get(current).computeIfAbsent("ignores", k -> new LinkedHashMap<String, Object>()))
+            .put(state, java.util.Arrays.asList(events));
+        return this;
+    }
+
     /** Declare an aggregate counter over children entering the given states. */
     @SuppressWarnings("unchecked")
     public ProfileBuilder counter(String counterName, String childType, String... whenChildEnters) {
