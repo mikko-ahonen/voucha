@@ -149,14 +149,16 @@ a code handler would have had to declare.
 | `[:data k & ks]`, `[:payload k & ks]` | a field of node data or of the event payload, nil when absent |
 | `[:node-id]`, `[:counter :name]` | the node's id; a kernel-maintained counter, 0 when absent |
 | `[:var :x]`, `[:get expr :k]`, `[:select expr [k...]]` | a binding; a field of a record; a sub-record |
-| `[:count expr]`, `[:sum expr :k]`, `[:map expr :k]` | over a collection |
-| `[:+ a b]`, `[:- a b]`, `[:str a ...]` | arithmetic; string concatenation |
+| `[:count expr]`, `[:sum expr :k]`, `[:sum :x expr term]`, `[:map expr :k]` | over a collection: its size, the sum of a field, the sum of a term over each element bound as `[:var :x]`, the field of each |
+| `[:+ a b]`, `[:- a b]`, `[:* a b]`, `[:str a ...]` | arithmetic; string concatenation |
+| `[:if c a b]` | a value chosen by a condition; names of events, effects and types may not be chosen this way |
 | `[:= a b]`, `[:< a b]`, `[:<= a b]`, `[:> a b]`, `[:>= a b]` | comparisons; an ordering on a non-number is false |
 | `[:and ...]`, `[:or ...]`, `[:not a]`, `[:nil? a]` | logic; `:or` yields the first truthy value, so it also serves as a default |
 | `[:opaque 'ns/sym expr...]` | a pure function registered in the handlers map under that symbol |
 
 Names of events, effects and child types are literals, never computed. A plan that only moves
 the node is `[]`. The SEPA example is written entirely as plans; see `voucha.profiles.file-batch-transaction`.
+A plan read from a Java method by the SDK carries `:plan-source "java"`.
 
 ### Auto transitions
 

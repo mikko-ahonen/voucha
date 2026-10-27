@@ -36,6 +36,9 @@
 (def ^:private assembled
   (jsdk/definition {:profile (OrderProfile.)
                     :handler-classes [OrderHandlers]
+                    ;; the handlers' source: every method in the extractor's subset
+                    ;; becomes a plan on its transition, which is what the kernel runs
+                    :sources ["java-src/example/OrderHandlers.java"]
                     :chain-views chain-views}))
 
 (def definition (:definition assembled))

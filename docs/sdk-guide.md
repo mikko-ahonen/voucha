@@ -484,6 +484,18 @@ public IPersistentMap waitForItems(NodeContext ctx, Event event) {
 }
 ```
 
+**Java handlers are read as plans.** Give `voucha.sdk.java/definition` the handlers' source
+files as `:sources`, and every annotated method written in the extractor's subset becomes a
+`:plan` on its transition, which is what the kernel runs; the method is its syntax, and the
+model checker reads it exactly. The subset is the plan builder and what feeds it: the reads on
+the context and the event, `Values.field`, `Values.number`, `Values.count` and
+`Values.isEmpty`, `equals` and `toString`, literals and locals, arithmetic and comparisons,
+`c ? a : b`, a request map built with `put`, an `if` whose branches return, a `for` over a
+collection that extends the plan or sums a term, and calls to the class's own private helpers,
+which are inlined. A method outside it fails assembly with the construct named; mark it
+`@Transition(code = true)` to keep it as code, which the model then abstracts. The order
+example's handlers are all read as plans.
+
 The annotation carries the handler, `effects`, `await`, `emit`, `auto`, and the common hierarchy
 rules: `parentState` (and `parentStateForbidden`), `countersCoverChildren`, and a `counter`
 comparison. Other rules can be added to the assembled definition in Clojure. `hosts(child,

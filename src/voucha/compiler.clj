@@ -647,8 +647,10 @@
          (if (seq problems)
            (reduce (fn [errors m] (err errors :invalid-plan (format "%s: %s." where m))) errors problems)
            (let [derived (handler/derive t)]
+             ;; a declaration beside a plan must name the same things; the plan's
+             ;; order is the one that counts, so the comparison is as sets
              (reduce (fn [errors k]
-                       (if (and (contains? t k) (not= (vec (get t k)) (vec (get derived k []))))
+                       (if (and (contains? t k) (not= (set (get t k)) (set (get derived k []))))
                          (err errors :plan-mismatch
                               (format "%s: declares %s %s, but its plan does %s." where k (pr-str (get t k)) (pr-str (get derived k [])))
                               [(format "drop %s from the transition; it is derived from the plan" k)])

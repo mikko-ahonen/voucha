@@ -5,7 +5,7 @@ state, one bounded retry. It is the example to read first.
 
 | | |
 |---|---|
-| Language | Java |
+| Language | Java, read as plans: the kernel runs the plans extracted from the methods |
 | Definition | [`java-src/example/OrderProfile.java`](../../java-src/example/OrderProfile.java) |
 | Handlers | [`java-src/example/OrderHandlers.java`](../../java-src/example/OrderHandlers.java), annotated methods |
 | Assembled by | [`src/voucha/example/order.clj`](../../src/voucha/example/order.clj), which adds the chain view, the tables, the data and the adapters |
@@ -41,7 +41,9 @@ item machine.
 
 - **A process in Java.** The definition is a `ProfileBuilder` and the handlers are methods
   annotated with `@Transition`; `voucha.sdk.java/definition` assembles the artifact the kernel
-  runs. The kernel cannot tell it from a Clojure process.
+  runs. The methods are written in the plan extractor's subset, so each becomes a plan on its
+  transition: the compiler checks it, the artifact pins it, and the model checker reads it
+  exactly. A test runs the same orders through the plans and through the methods and compares.
 - **Decision states instead of aggregation code.** No handler counts items; the rules on the
   auto transitions do, from the counters the kernel maintains.
 - **Effects with outcomes.** Reserving, charging, shipping and releasing are effects declared

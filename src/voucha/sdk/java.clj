@@ -6,7 +6,8 @@
   definition produces, and its body is wrapped into the same handler signature.
   Once compiled, the artifact carries no trace of which language wrote it -- and
   the kernel, which only ever sees artifacts, cannot tell."
-  (:require [clojure.string :as str])
+  (:require [clojure.string :as str]
+            [voucha.sdk.java-plan :as java-plan])
   (:import (java.lang.reflect Method)
            (voucha.sdk Event NodeContext Transition ProfileBuilder ProcessProfile)))
 
@@ -46,6 +47,7 @@
                                  {:constraint :counter :counter (keyword (.counter ann))
                                   :op (keyword (.counterOp ann)) :value (.counterValue ann)})
     (.auto ann) (assoc :auto true)
+    (.code ann) (assoc :code true)
     (seq (.creates ann)) (assoc :creates (vec (.creates ann)))
     (seq (.commands ann)) (assoc :commands (vec (.commands ann)))))
 
@@ -128,10 +130,32 @@
                                 (update :on-unsatisfied keyword)))
                     (.routes b))}))
 
+(defn- with-extracted-plans
+  "Transitions with the plans read from the handler sources: a method in the
+  extractor's subset becomes `:plan` on its transition (marked `:plan-source
+  \"java\"`), one annotated `code = true` stays code, and one outside the
+  subset fails assembly, naming the construct."
+  [transitions sources]
+  (let [extracted (apply merge (map (fn [src] (java-plan/extract-file src)) sources))
+        errors (keep (fn [[sym r]] (when (:error r) (:error r))) extracted)]
+    (when (seq errors)
+      (throw (ex-info (str "Java handlers outside the plan subset (write them in it, or mark them code = true):\n  "
+                           (str/join "\n  " errors))
+                      {:type ::outside-subset :errors (vec errors)})))
+    (mapv (fn [t]
+            (let [r (get extracted (:handler t))]
+              (if (and (:plan r) (not (:code t)))
+                (assoc t :plan (:plan r) :plan-source "java")
+                t)))
+          transitions)))
+
 (defn definition
-  "Assemble a full definition from a Java profile plus Java handler classes."
-  [{:keys [profile handler-classes events effects routing chain-views node-types]}]
+  "Assemble a full definition from a Java profile plus Java handler classes.
+  With `:sources`, the handler methods' source files, every method in the plan
+  extractor's subset becomes a plan on its transition."
+  [{:keys [profile handler-classes sources events effects routing chain-views node-types]}]
   (let [{:keys [transitions handlers]} (scan-all handler-classes)
+        transitions (if (seq sources) (with-extracted-plans transitions sources) transitions)
         base (if profile (profile-definition profile) {})]
     {:definition (-> base
                      (assoc :events (into (set (:events base)) events)

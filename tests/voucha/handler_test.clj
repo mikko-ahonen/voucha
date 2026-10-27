@@ -118,3 +118,12 @@
     (is (= 'tx/paid (handler/name-of {:plan [] :handler 'tx/paid})))
     (is (= 'kernel/move (handler/name-of {})))
     (is (= ['tx/paid] (handler/conflicts fbt/definition {'tx/paid (fn [_ _] nil)})))))
+
+(deftest the-extractor-s-forms-evaluate-as-java-would
+  (let [e (fn [x] (handler/eval-expr {:data {:items [{:qty 2 :price 10} {:qty 1 :price 25}] :n nil}
+                                      :payload {} :node-id "O1" :vars {} :opaques {}} x))]
+    (is (= 45 (e [:sum :line [:data :items] [:* [:or [:get [:var :line] :qty] 0] [:or [:get [:var :line] :price] 0]]]))
+        "a sum of a term over the lines")
+    (is (= 6 (e [:* 2 3])))
+    (is (= "b" (e [:if [:nil? [:data :n]] "b" "a"])) "a value-level if")
+    (is (= 0 (e [:or [:data :n] 0])))))

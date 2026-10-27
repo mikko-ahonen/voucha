@@ -102,6 +102,12 @@
   data. A transition on a code handler is abstracted to what the definition declares it may
   do; `:creates` and `:commands` declare the children such a handler creates and the commands
   it sends them. Replaces the `export-model` skeleton.
+- Java handlers read as plans (`voucha.sdk.java-plan`, phase C of the handler IR): with the
+  handlers' source files given as `:sources`, every annotated method in the extractor's subset
+  becomes a `:plan` on its transition; a method outside it fails assembly by name, or stays code
+  with `@Transition(code = true)`. `voucha.sdk.Values` holds the reads the subset uses. The IR
+  gains `:*`, a sum of a term (`[:sum :x coll term]`) and a value-level `:if`, in the interpreter
+  and the P model. The order example's handlers are all read as plans.
 - The order example runs against real data: its effects reach a warehouse, a payment provider
   and a carrier, each an adapter over tables in the same database that the example's own
   migrations create; a catalogue and customers are loaded at start, and `voucha dev --scenario N`

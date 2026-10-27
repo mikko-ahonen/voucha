@@ -1,12 +1,11 @@
 package example;
 
-import clojure.lang.ILookup;
 import clojure.lang.IPersistentMap;
-import clojure.lang.Keyword;
 import voucha.sdk.EffectIntent;
 import voucha.sdk.Event;
 import voucha.sdk.NodeContext;
 import voucha.sdk.Transition;
+import voucha.sdk.Values;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -15,16 +14,13 @@ import java.util.Map;
  * The order example's handlers. Each is a pure function of the node context and
  * the event, returning a plan. None performs I/O: a {@code call} is an intent
  * the dispatcher executes after the transaction commits.
+ *
+ * Each is written in the subset the plan extractor reads ({@code
+ * voucha.sdk.java-plan}): the plan builder, the reads on the context and the
+ * event, {@link Values}, and plain control flow. The kernel runs the extracted
+ * plan; this source is its syntax, and the model checker reads it exactly.
  */
 public final class OrderHandlers {
-
-    private static Object field(Object line, String key) {
-        return ((ILookup) line).valAt(Keyword.intern(key));
-    }
-
-    private static long number(Object v) {
-        return v instanceof Number ? ((Number) v).longValue() : 0L;
-    }
 
     // --- Order -------------------------------------------------------------------
 
@@ -33,7 +29,7 @@ public final class OrderHandlers {
                 emit = {"OrderValid", "OrderRejected"})
     public IPersistentMap placed(NodeContext ctx, Event event) {
         Object items = event.payload("items");
-        boolean empty = !(items instanceof Iterable) || !((Iterable<?>) items).iterator().hasNext();
+        boolean empty = Values.isEmpty(items);
         return ctx.plan()
             .state("ORDER_VALIDATING")
             .set("customer", event.payload("customer"))
@@ -60,7 +56,7 @@ public final class OrderHandlers {
     public IPersistentMap reserve(NodeContext ctx, Event event) {
         var plan = ctx.plan().state("ORDER_RESERVE_ITEMS");
         for (Object line : (Iterable<?>) ctx.data("items")) {
-            String itemId = (String) field(line, "item-id");
+            String itemId = (String) Values.field(line, "item-id");
             plan = plan.child(itemId, "Item")
                        .emitTo(itemId, "ItemReserveCommanded", (IPersistentMap) line);
         }
@@ -115,13 +111,13 @@ public final class OrderHandlers {
     private static IPersistentMap chargeAttempt(NodeContext ctx) {
         long total = 0;
         for (Object line : (Iterable<?>) ctx.data("items")) {
-            total += number(field(line, "qty")) * number(field(line, "price"));
+            total += Values.number(Values.field(line, "qty")) * Values.number(Values.field(line, "price"));
         }
         Map<String, Object> request = new HashMap<>();
         request.put("order-id", ctx.nodeId());
         request.put("customer", ctx.data("customer"));
         request.put("amount", total);
-        request.put("attempt", number(ctx.data("charge-attempts")));
+        request.put("attempt", Values.number(ctx.data("charge-attempts")));
         return ctx.plan()
             .state("ORDER_CHARGING")
             .set("total", total)
@@ -134,7 +130,7 @@ public final class OrderHandlers {
     @Transition(nodeType = "Order", from = "ORDER_CHARGING", on = "PaymentFailed", to = "ORDER_CHARGE_RETRY_WAIT",
                 emit = {"ChargeRetry", "ChargeGaveUp"})
     public IPersistentMap chargeFailed(NodeContext ctx, Event event) {
-        long attempts = number(ctx.data("charge-attempts"));
+        long attempts = Values.number(ctx.data("charge-attempts"));
         if (attempts < 2) {
             return ctx.plan()
                 .state("ORDER_CHARGE_RETRY_WAIT")

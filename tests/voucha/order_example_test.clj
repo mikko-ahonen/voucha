@@ -227,3 +227,35 @@
           (is (pos? (get shipments "DISPATCHED" 0)) "some orders shipped")
           (is (= (get shipments "DISPATCHED" 0) (get payments "CHARGED" 0)) "every shipment was paid for exactly once"))
         (is (:ok? (db/in-tx [tx *ds*] (inv/check-all tx :handlers order/handlers))))))))
+
+;; --- the Java methods and the plans read from them agree ------------------------------
+
+(deftest the-extracted-plans-and-the-java-methods-produce-the-same-orders
+  ;; The same generated orders through the real adapters twice: once with the
+  ;; plans the kernel runs, once with the plans dropped so the Java methods run.
+  ;; Every order ends in the same state and the tables say the same.
+  (let [as-code (update order/definition :transitions (fn [ts] (mapv #(dissoc % :plan :plan-source) ts)))
+        run! (fn [definition]
+               (tdb/clean-db
+                (fn []
+                  (with-example-tables!)
+                  (let [r (real-rt)
+                        aid (db/in-tx [tx *ds*]
+                              (let [a (compiler/compile-definition definition)]
+                                (artifact/insert! tx a) (:artifact-id a)))
+                        placed (order-data/place-orders! *ds* aid {:n 12 :seed 11})]
+                    (runtime/settle! *ds* r 400)
+                    {:states (into (sorted-map)
+                                   (map (fn [{:keys [tree-id order-id]}]
+                                          [order-id (:local-state (db/in-tx [tx *ds*] (node/fetch tx tree-id order-id)))])
+                                        placed))
+                     :data (into (sorted-map)
+                                 (map (fn [{:keys [tree-id order-id]}]
+                                        [order-id (dissoc (:local-data (db/in-tx [tx *ds*] (node/fetch tx tree-id order-id))) :counters :child-count)])
+                                      placed))
+                     :report (order-data/report *ds*)}))))
+        with-plans (run! order/definition)
+        with-code (run! as-code)]
+    (is (= (:states with-plans) (:states with-code)))
+    (is (= (:data with-plans) (:data with-code)) "the same patches, field for field")
+    (is (= (:report with-plans) (:report with-code)))))

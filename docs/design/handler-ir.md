@@ -166,8 +166,11 @@ to the code, because the code is the IR.
 - **B. The model over IR.** Typed data and payloads in P; handler functions; the payload-driven
   driver; the abstraction kept only for code handlers. The SEPA model checks clean with exact
   handlers, and the two fault-injection tests keep finding their bugs.
-- **C. Later, out of this plan.** A Java extractor from the annotated-method subset into the
-  same IR; SMT contracts over a plan; a TLA+ backend for exhaustive bounded checking.
+- **C. The Java extractor** -- implemented 2026-10-27 (`voucha.sdk.java-plan`): annotated
+  methods in a declared subset are read from source with JavaParser into the same IR, private
+  helpers inlined, `code = true` opting a method out; the order example is all plans, and a
+  differential test runs the same orders through the methods and the plans. Still out of this
+  plan: SMT contracts over a plan; a TLA+ backend for exhaustive bounded checking.
 
 ## 8. Risks and the answers to them
 

@@ -27,7 +27,8 @@
   `resolve` is the one place the kernel, the reference model and replay choose
   what runs for a transition: its plan, else its registered function, else the
   kernel's own mover. A function registered under a planned transition's
-  symbol is not called; `conflicts` lists such registrations."
+  symbol is not called; `conflicts` lists such registrations, except where the
+  plan was extracted from that very function (`:plan-source`)."
   (:require [clojure.string :as str]
             [voucha.plan :as plan]))
 
@@ -64,10 +65,16 @@
         :get (get (arg 0) (second args))
         :select (select-keys (arg 0) (second args))
         :count (count (arg 0))
-        :sum (reduce + 0 (map #(get % (second args)) (arg 0)))
+        :sum (if (= 2 (count args))
+               (reduce + 0 (map #(get % (second args)) (arg 0)))
+               ;; [:sum :x coll term]: the term over each element bound as :x
+               (let [[sym coll term] args]
+                 (reduce + 0 (map #(eval-expr (assoc-in env [:vars sym] %) term) (eval-expr env coll)))))
         :map (mapv #(get % (second args)) (arg 0))
         :+ (+ (arg 0) (arg 1))
         :- (- (arg 0) (arg 1))
+        :* (* (arg 0) (arg 1))
+        :if (if (truthy? (arg 0)) (arg 1) (arg 2))
         :str (apply str (map #(eval-expr env %) args))
         := (= (arg 0) (arg 1))
         :< (let [a (arg 0) b (arg 1)] (and (nums? a b) (< a b)))
@@ -155,14 +162,14 @@
   plan runs, the function would not."
   [definition handlers]
   (vec (distinct (for [t (:transitions definition)
-                       :when (and (:plan t) (:handler t) (contains? handlers (:handler t)))]
+                       :when (and (:plan t) (:handler t) (not (:plan-source t)) (contains? handlers (:handler t)))]
                    (:handler t)))))
 
 ;; --- static reading: validation and derivation --------------------------------
 
 (def ^:private exprs
-  {:data :fields :payload :fields :node-id 0 :counter 1 :var 1 :get 2 :select 2 :count 1 :sum 2 :map 2
-   :+ 2 :- 2 :str :any := 2 :< 2 :<= 2 :> 2 :>= 2 :and :any :or :any :not 1 :nil? 1 :opaque :any})
+  {:data :fields :payload :fields :node-id 0 :counter 1 :var 1 :get 2 :select 2 :count 1 :sum :any :map 2
+   :+ 2 :- 2 :* 2 :str :any := 2 :< 2 :<= 2 :> 2 :>= 2 :and :any :or :any :not 1 :nil? 1 :if 3 :opaque :any})
 
 (defn- check-expr
   "Errors in an expression; `scope` is the set of bound variable names."
@@ -179,8 +186,16 @@
         [(str (pr-str op) " takes " arity " argument(s)")]
         (= :var op) (when-not (contains? scope (first args)) [(str "unbound variable " (pr-str (first args)))])
         (= :counter op) (when-not (keyword? (first args)) [":counter needs a keyword"])
-        (#{:get :sum :map} op) (concat (check-expr scope (first args))
-                                       (when-not (keyword? (second args)) [(str (pr-str op) " needs a keyword field")]))
+        (#{:get :map} op) (concat (check-expr scope (first args))
+                                  (when-not (keyword? (second args)) [(str (pr-str op) " needs a keyword field")]))
+        (= :sum op) (case (count args)
+                      2 (concat (check-expr scope (first args))
+                                (when-not (keyword? (second args)) [":sum needs a keyword field"]))
+                      3 (let [[sym coll term] args]
+                          (concat (when-not (keyword? sym) [":sum needs a keyword to bind"])
+                                  (check-expr scope coll)
+                                  (check-expr (conj scope sym) term)))
+                      [":sum takes a collection and a field, or a binding, a collection and a term"])
         (= :select op) (concat (check-expr scope (first args))
                                (when-not (and (vector? (second args)) (every? keyword? (second args)))
                                  [":select needs a vector of keyword fields"]))

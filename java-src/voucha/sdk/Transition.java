@@ -63,6 +63,13 @@ public @interface Transition {
      */
     boolean auto() default false;
 
+    /**
+     * The handler is code: it is not read as a plan, and the model checker
+     * abstracts it to what the annotation declares. Default: the method is read
+     * as a plan and must be written in the extractor's subset.
+     */
+    boolean code() default false;
+
     /** Child node types the handler creates, for the model checker (`voucha model`). */
     String[] creates() default {};
 

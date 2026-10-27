@@ -156,6 +156,9 @@
 
 (declare expr->p)
 
+;; sums with a term become Kernel functions, collected while a plan is translated
+(def ^:dynamic ^:private *sums* nil)
+
 (defn- get-chain [base ks] (reduce (fn [acc k] (format "Get(%s, %s)" acc (p-str (name k)))) base ks))
 
 (def ^:private bool-ops #{:= :< :<= :> :>= :and :not :nil? :opaque})
@@ -184,10 +187,16 @@
         :get (format "Get(%s, %s)" (a 0) (p-str (name (second args))))
         :select (let [e (a 0)] (map-call (map (fn [k] [k (format "Get(%s, %s)" e (p-str (name k)))]) (second args))))
         :count (format "Count(%s)" (a 0))
-        :sum (format "SumField(%s, %s)" (a 0) (p-str (name (second args))))
+        :sum (if (= 2 (count args))
+               (format "SumField(%s, %s)" (a 0) (p-str (name (second args))))
+               (let [[sym coll term] args
+                     n (count (swap! *sums* conj {:sym sym :term term}))]
+                 (format "Sum_%d(node, d0, payload, ToSeq(%s))" n (expr->p coll))))
         :map (format "MapField(%s, %s)" (a 0) (p-str (name (second args))))
         :+ (format "(ToInt(%s) + ToInt(%s))" (a 0) (a 1))
         :- (format "(ToInt(%s) - ToInt(%s))" (a 0) (a 1))
+        :* (format "(ToInt(%s) * ToInt(%s))" (a 0) (a 1))
+        :if (format "IfVal(%s, %s, %s)" (cond->p (first args)) (a 1) (a 2))
         :str (format "format(%s, %s)" (p-str (apply str (map #(str "{" % "}") (range (count args)))))
                      (str/join ", " (map expr->p args)))
         := (format "(%s == %s)" (a 0) (a 1))
@@ -282,10 +291,24 @@
          body
          "  }\n")))
 
+(defn- sum-fun
+  "A Kernel function summing a term over a collection, for `[:sum :x coll term]`."
+  [n {:keys [sym term]}]
+  (str (format "  fun Sum_%d(node: string, d0: map[string, any], payload: map[string, any], s: seq[any]): int {\n" n)
+       "    var i: int;\n    var t: int;\n"
+       (format "    var v_%s: any;\n" (ident (name sym)))
+       "    i = 0;\n    t = 0;\n    while (i < sizeof(s)) {\n"
+       (format "      v_%s = s[i];\n" (ident (name sym)))
+       (format "      t = t + ToInt(%s);\n" (expr->p term))
+       "      i = i + 1;\n    }\n    return t;\n  }\n"))
+
 (defn- plan-funs [specs]
   (let [eidx (effect-index specs)
-        planned (keep-indexed (fn [i t] (when (:plan t) [i t])) (:transitions specs))]
-    (str (str/join "\n" (map (fn [[i t]] (plan-fun eidx i t)) planned))
+        planned (keep-indexed (fn [i t] (when (:plan t) [i t])) (:transitions specs))
+        sums (atom [])
+        funs (binding [*sums* sums] (mapv (fn [[i t]] (plan-fun eidx i t)) planned))]
+    (str (str/join "\n" funs)
+         (str/join (map-indexed (fn [i s] (sum-fun (inc i) s)) @sums))
          "\n  fun RunPlan(ti: int, node: string, payload: map[string, any]) {\n"
          (str/join (map (fn [[i _]] (format "    if (ti == %d) { Plan_%d(node, payload, ti); return; }\n" i i)) planned))
          "    assert false, format(\"no plan for transition {0}\", ti);\n  }\n")))
@@ -308,6 +331,7 @@ fun Truthy(v: any): bool {
   return true;
 }
 fun Or2(a: any, b: any): any { if (Truthy(a)) return a; return b; }
+fun IfVal(c: bool, a: any, b: any): any { if (c) return a; return b; }
 fun ToInt(v: any): int { if (v == null) return 0; return v as int; }
 fun ToStr(v: any): string { if (v == null) return \"\"; return format(\"{0}\", v); }
 fun ToSeq(v: any): seq[any] { var e: seq[any]; if (v == null) return e; return v as seq[any]; }
