@@ -21,14 +21,14 @@ stateDiagram-v2
       [*] --> BATCH_NEW
       state BATCH_PROCESSING {
         [*] --> BATCH_PREPARING
+        BATCH_PREPARING --> BATCH_PAYING : TransactionFailedSettled (guarded)
+        BATCH_PREPARING --> BATCH_PAYING : TransactionReady (guarded)
       }
       BATCH_COMPLETED --> [*]
       BATCH_REJECTED --> [*]
       BATCH_NEW --> BATCH_VALIDATING : BatchStartCommanded (guarded)
       BATCH_VALIDATING --> BATCH_PROCESSING : BatchValidated
       BATCH_VALIDATING --> BATCH_REJECTED : BatchRejected ^BatchSettled
-      BATCH_PREPARING --> BATCH_PAYING : TransactionFailedSettled (guarded)
-      BATCH_PREPARING --> BATCH_PAYING : TransactionReady (guarded)
       BATCH_PROCESSING --> BATCH_COMPLETED : BatchNoPendingWork ^BatchSettled
       BATCH_PAYING --> BATCH_COMPLETED : TransactionFailedSettled ^BatchSettled (guarded)
       BATCH_PAYING --> BATCH_COMPLETED : TransactionPaid ^BatchSettled (guarded)
@@ -37,9 +37,13 @@ stateDiagram-v2
         [*] --> TX_NEW
         state TX_SCREENING {
           [*] --> TX_SCREENING_CHECKING
+          TX_SCREENING_CHECKING --> TX_SCREENING_RETRY_WAIT : TransactionScreeningFailed
+          TX_SCREENING_RETRY_WAIT --> TX_SCREENING_CHECKING : TransactionScreeningRetry / screening.check
         }
         state TX_PAYING {
           [*] --> TX_PAYING_ATTEMPTING
+          TX_PAYING_ATTEMPTING --> TX_PAYING_RETRY_WAIT : AttemptFailed
+          TX_PAYING_RETRY_WAIT --> TX_PAYING_ATTEMPTING : TransactionRetry (guarded)
         }
         TX_COMPLETED --> [*]
         TX_FAILED --> [*]
@@ -47,15 +51,11 @@ stateDiagram-v2
         TX_VALIDATING --> TX_VALIDATED : TransactionValidated
         TX_VALIDATING --> TX_FAILED : TransactionValidationFailed ^TransactionFailedSettled
         TX_VALIDATED --> TX_SCREENING : TransactionScreeningStart / screening.check
-        TX_SCREENING_CHECKING --> TX_SCREENING_RETRY_WAIT : TransactionScreeningFailed
         TX_SCREENING_CHECKING --> TX_SCREENED : TransactionScreeningCleared ^TransactionReady
         TX_SCREENING --> TX_FAILED : TransactionCancelled ^TransactionFailedSettled
-        TX_SCREENING_RETRY_WAIT --> TX_SCREENING_CHECKING : TransactionScreeningRetry / screening.check
         TX_SCREENING_RETRY_WAIT --> TX_FAILED : TransactionScreeningGaveUp ^TransactionFailedSettled
         TX_SCREENED --> TX_PAYING : TransactionPayCommanded (guarded)
-        TX_PAYING_ATTEMPTING --> TX_PAYING_RETRY_WAIT : AttemptFailed
         TX_PAYING_ATTEMPTING --> TX_COMPLETED : AttemptSucceeded ^TransactionPaid
-        TX_PAYING_RETRY_WAIT --> TX_PAYING_ATTEMPTING : TransactionRetry (guarded)
         TX_PAYING_RETRY_WAIT --> TX_FAILED : TransactionGaveUp ^TransactionFailedSettled
         --
         state "each Attempt (0..n)" as Attempt {

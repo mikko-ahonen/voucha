@@ -86,51 +86,69 @@
        (when-let [up (seq (filter bubbling emit))] (str " ^" (str/join " ^" up)))
        (when (seq requires) " (guarded)")))
 
-(defn- state-lines
-  "The states of a tree (leaves and composites, nested), as lines."
-  [tree initial terminal pad]
-  (mapcat (fn [s]
-            (if (map? s)
-              (concat [(str pad "state " (:name s) " {")
-                       (str pad "  [*] --> " (:initial s))]
-                      (state-lines (:states s) nil terminal (str pad "  "))
-                      [(str pad "}")])
-              (cond-> []
-                (= s initial) (conj (str pad "[*] --> " s))
-                (contains? terminal s) (conj (str pad s " --> [*]")))))
-          tree))
+(defn- ancestry
+  "For every state name in a tree, the chain of composites above it, outermost
+  first; a composite's own chain stops at its parent."
+  [tree]
+  (letfn [(walk [entries chain acc]
+            (reduce (fn [acc e]
+                      (if (map? e)
+                        (walk (:states e) (conj chain (:name e)) (assoc acc (:name e) chain))
+                        (assoc acc e chain)))
+                    acc entries))]
+    (walk tree [] {})))
 
-(defn- edge-lines
-  "Transitions as edges. Those expanded from a composite are drawn once, from
-  the composite; those into a composite point at the composite."
-  [specs nt bubbling pad]
-  (let [{:keys [states state-tree]} (get-in specs [:node-types nt])
-        leaf-order (into {} (map-indexed (fn [i s] [s i])) states)
-        composites (letfn [(walk [tree] (mapcat #(when (map? %) (cons % (walk (:states %)))) tree))]
-                     (walk (or state-tree states)))
-        ;; A composite sorts where its initial sub-state does.
-        order (into leaf-order (map (fn [c] [(:name c) (leaf-order (:initial c) -1)])) composites)
-        ts (filter #(= nt (:node-type %)) (:transitions specs))
-        drawn (distinct (map (fn [t] (-> t
-                                         (assoc :from (or (:from-composite t) (:from t))
-                                                :to (or (:to-composite t) (:to t)))
-                                         (select-keys [:from :to :on :effects :requires :emit])))
-                             ts))]
-    (for [t (sort-by (juxt #(order (:from %) -1) #(order (:to %) -1) :on) drawn)]
-      (str pad (:from t) " --> " (:to t) " : " (transition-label t bubbling)))))
+(defn- common-prefix [a b]
+  (vec (map first (take-while (fn [[x y]] (= x y)) (map vector a b)))))
+
+(defn- drawn-transitions
+  "Transitions as the author declared them: one from a composite, not one per
+  leaf; into a composite, not into its initial."
+  [specs nt]
+  (distinct (map (fn [t] (-> t
+                             (assoc :from (or (:from-composite t) (:from t))
+                                    :to (or (:to-composite t) (:to t)))
+                             (select-keys [:from :to :on :effects :requires :emit])))
+                 (filter #(= nt (:node-type %)) (:transitions specs)))))
+
+(defn- tree-lines
+  "The states of one tree level and the edges that belong at this level: an
+  edge is drawn inside the innermost composite that contains both its ends, so
+  a composite's block holds its own machine and renders as a container."
+  [entries here edges-at initial terminal order pad]
+  (concat
+   (mapcat (fn [s]
+             (if (map? s)
+               (let [inner (conj here (:name s))]
+                 (concat [(str pad "state " (:name s) " {")
+                          (str pad "  [*] --> " (:initial s))]
+                         (tree-lines (:states s) inner edges-at nil terminal order (str pad "  "))
+                         [(str pad "}")]))
+               (cond-> []
+                 (= s initial) (conj (str pad "[*] --> " s))
+                 (contains? terminal s) (conj (str pad s " --> [*]")))))
+           entries)
+   (for [t (sort-by (juxt #(order (:from %) -1) #(order (:to %) -1) :on) (edges-at here))]
+     (str pad (:from t) " --> " (:to t) " : " (transition-label t (:bubbling (meta edges-at)))))))
 
 (defn- machine-lines
-  "One node type as a composite state: its own machine, then one region per
-  contained type, recursively."
+  "One node type as a composite state: its own machine with sub-states nested,
+  then one region per contained type, recursively."
   [specs nt title depth]
   (let [{:keys [state-tree states terminal-states initial-state may-contain]} (get-in specs [:node-types nt])
         pad (apply str (repeat (* 2 depth) " "))
         in (str pad "  ")
-        tree (or state-tree states)]
+        tree (or state-tree states)
+        anc (ancestry tree)
+        leaf-order (into {} (map-indexed (fn [i s] [s i])) states)
+        composites (letfn [(walk [t] (mapcat #(when (map? %) (cons % (walk (:states %)))) t))] (walk tree))
+        order (into leaf-order (map (fn [c] [(:name c) (leaf-order (:initial c) -1)])) composites)
+        by-level (group-by (fn [t] (common-prefix (anc (:from t) []) (anc (:to t) [])))
+                           (drawn-transitions specs nt))
+        edges-at (with-meta (fn [here] (get by-level here [])) {:bubbling (bubbling-events specs nt)})]
     (concat
      [(format "%sstate \"%s\" as %s {" pad title nt)]
-     (state-lines tree initial-state (set terminal-states) in)
-     (edge-lines specs nt (bubbling-events specs nt) in)
+     (tree-lines tree [] edges-at initial-state (set terminal-states) order in)
      (mapcat (fn [child]
                (cons (str in "--")
                      (machine-lines specs child (str "each " child " (0..n)") (inc depth))))

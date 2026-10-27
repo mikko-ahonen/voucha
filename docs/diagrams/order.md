@@ -9,6 +9,8 @@ stateDiagram-v2
     [*] --> ORDER_NEW
     state ORDER_CHARGING {
       [*] --> CHARGE_CALLING
+      CHARGE_CALLING --> CHARGE_RETRY_WAIT : PaymentFailed
+      CHARGE_RETRY_WAIT --> CHARGE_CALLING : ChargeRetry / payment.charge
     }
     ORDER_COMPLETED --> [*]
     ORDER_CANCELLED --> [*]
@@ -20,10 +22,8 @@ stateDiagram-v2
     ORDER_RESERVING --> ORDER_DECIDING : ItemSettled (guarded)
     ORDER_DECIDING --> ORDER_CHARGING : OrderAllReserved / payment.charge
     ORDER_DECIDING --> ORDER_RELEASING : OrderShort / inventory.release
-    CHARGE_CALLING --> CHARGE_RETRY_WAIT : PaymentFailed
     CHARGE_CALLING --> ORDER_SHIPPING : PaymentCharged / shipping.dispatch
     ORDER_CHARGING --> ORDER_RELEASING : OrderCancelRequested / inventory.release
-    CHARGE_RETRY_WAIT --> CHARGE_CALLING : ChargeRetry / payment.charge
     CHARGE_RETRY_WAIT --> ORDER_RELEASING : ChargeGaveUp / inventory.release
     ORDER_SHIPPING --> ORDER_COMPLETED : OrderShipped
     ORDER_SHIPPING --> ORDER_SHIPPING_FAILED : ShippingFailed
