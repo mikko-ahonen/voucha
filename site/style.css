@@ -23,6 +23,6 @@
         font-size: 0.9rem; line-height: 1.5; }
   footer { margin-top: 3rem; padding-top: 1.25rem; border-top: 1px solid var(--line);
            color: var(--muted); font-size: 0.9rem; text-align: center; }
-  .mermaid { background: rgba(127,127,127,0.06); border-radius: 6px; padding: 0.5rem; overflow-x: auto; margin: 0 0 1.5rem; }
-  .mermaid svg { max-width: 100%; height: auto; }
+  .diagram { background: #fff; border-radius: 6px; padding: 0.5rem; overflow-x: auto; margin: 0 0 1.5rem; }
+  .diagram img { max-width: 100%; height: auto; display: block; margin: 0 auto; }
   .small { font-size: 0.9rem; color: var(--muted); }

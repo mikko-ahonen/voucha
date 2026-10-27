@@ -126,60 +126,7 @@ effects, written in Java (`java-src/example/OrderProfile.java` and `OrderHandler
 line reserves its stock; when every line has settled, the order either charges the customer and
 ships, or releases what was reserved and is cancelled.
 
-```mermaid
-stateDiagram-v2
-  direction TB
-  state "Order" as Order {
-    state "Order new" as ORDER_NEW
-    [*] --> ORDER_NEW
-    state "Order validating" as ORDER_VALIDATING
-    state "Order reserving" as ORDER_RESERVING {
-      state "Item" as Item {
-        state "New" as ITEM_NEW
-        [*] --> ITEM_NEW
-        state "Reserving" as ITEM_RESERVING
-        state "Reserved" as ITEM_RESERVED
-        ITEM_RESERVED --> [*]
-        state "Unavailable" as ITEM_UNAVAILABLE
-        ITEM_UNAVAILABLE --> [*]
-        ITEM_NEW --> ITEM_RESERVING : ItemReserveCommanded / inventory.reserve (guarded)
-        ITEM_RESERVING --> ITEM_RESERVED : ItemReserved ^ItemSettled
-        ITEM_RESERVING --> ITEM_UNAVAILABLE : ItemOutOfStock ^ItemSettled
-      }
-    }
-    state "Order deciding" as ORDER_DECIDING
-    state "Order charging" as ORDER_CHARGING {
-      [*] --> CHARGE_CALLING
-      state "Charge calling" as CHARGE_CALLING
-      state "Charge retry wait" as CHARGE_RETRY_WAIT
-      CHARGE_CALLING --> CHARGE_RETRY_WAIT : PaymentFailed
-      CHARGE_RETRY_WAIT --> CHARGE_CALLING : ChargeRetry / payment.charge
-    }
-    state "Order shipping" as ORDER_SHIPPING
-    state "Order releasing" as ORDER_RELEASING
-    state "Order completed" as ORDER_COMPLETED
-    ORDER_COMPLETED --> [*]
-    state "Order cancelled" as ORDER_CANCELLED
-    ORDER_CANCELLED --> [*]
-    state "Order rejected" as ORDER_REJECTED
-    ORDER_REJECTED --> [*]
-    state "Order shipping failed" as ORDER_SHIPPING_FAILED
-    ORDER_SHIPPING_FAILED --> [*]
-    ORDER_NEW --> ORDER_VALIDATING : OrderPlaced
-    ORDER_VALIDATING --> ORDER_RESERVING : OrderValid
-    ORDER_VALIDATING --> ORDER_REJECTED : OrderRejected
-    ORDER_RESERVING --> ORDER_DECIDING : ItemSettled (guarded)
-    ORDER_DECIDING --> ORDER_CHARGING : OrderAllReserved / payment.charge
-    ORDER_DECIDING --> ORDER_RELEASING : OrderShort / inventory.release
-    CHARGE_CALLING --> ORDER_SHIPPING : PaymentCharged / shipping.dispatch
-    ORDER_CHARGING --> ORDER_RELEASING : OrderCancelRequested / inventory.release
-    CHARGE_RETRY_WAIT --> ORDER_RELEASING : ChargeGaveUp / inventory.release
-    ORDER_SHIPPING --> ORDER_COMPLETED : OrderShipped
-    ORDER_SHIPPING --> ORDER_SHIPPING_FAILED : ShippingFailed
-    ORDER_RELEASING --> ORDER_CANCELLED : StockReleaseFailed
-    ORDER_RELEASING --> ORDER_CANCELLED : StockReleased
-  }
-```
+<p align="center"><img src="docs/diagrams/order.svg" alt="The order example as a hierarchical state machine" width="700"></p>
 
 `voucha.profiles.file-batch-transaction` and `voucha.example.batch` are the full-size one, in
 Clojure: a SEPA credit-transfer file as a debtor bank processes it, four levels deep, with
@@ -187,10 +134,10 @@ control-sum validation per batch, sanctions screening per transaction, and per p
 debtor-account debit, a send over SCT Inst or SCT, and a reversal if the rail rejects. Every term
 in it is public ISO 20022 and EPC vocabulary. It is the fixture for most of the test suite.
 
-Its state diagram, four levels of nested machines, is in [docs/diagrams/sepa.md](docs/diagrams/sepa.md).
+Its state diagram, four levels of nested machines, is [docs/diagrams/sepa.svg](docs/diagrams/sepa.svg).
 
-Both diagrams are generated from the compiled definitions by `voucha graph --mermaid`; `--plantuml`
-produces the same diagram as PlantUML.
+Both diagrams are generated from the compiled definitions by `voucha graph --plantuml` and rendered
+with PlantUML; `--mermaid` produces the same diagram for renderers that prefer it.
 
 ## Status
 
