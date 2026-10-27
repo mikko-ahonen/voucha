@@ -33,7 +33,7 @@ allow=(
   src tests dev/voucha java-src resources test-resources
   deps.edn build.clj README.md LICENSE
   bin/voucha
-  .github/workflows/ci.yml
+  .github/workflows/ci.yml .github/workflows/pages.yml site
   docs/getting-started.md docs/concepts.md docs/sdk-guide.md docs/testing.md
   docs/operator-guide.md docs/intro.md
   docs/hand-rolled-state-machine.md docs/reference docs/voucha-logo.png

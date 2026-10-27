@@ -16,7 +16,7 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - uses: DeLaGuardo/setup-clojure@v13
+      - uses: DeLaGuardo/setup-clojure@13.7.0
         with:
           cli: latest
 
