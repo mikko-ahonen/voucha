@@ -52,10 +52,10 @@ public final class BatchTransitions {
      * no downward-command primitive).
      */
     @Transition(nodeType = "Batch", from = "BATCH_VALIDATING", on = "BatchValidated",
-                to = "BATCH_PREPARING")
+                to = "BATCH_PROCESSING")
     public IPersistentMap prepare(NodeContext ctx, Event event) {
         Object txns = ctx.data("transactions");
-        var plan = ctx.plan().state("BATCH_PREPARING");
+        var plan = ctx.plan().state("BATCH_SCREEN_TRANSACTIONS");   // the composite's initial sub-state
         List<Object> childIds = new ArrayList<>();
         for (Object t : (Iterable<?>) txns) {
             String id = (String) ((ILookup) t).valAt(kw("tx-id"));
@@ -106,8 +106,9 @@ public final class BatchTransitions {
      * upward to the file. The aggregate rule guarding this transition stays
      * declared in the profile; the annotation supplies the handler.
      */
-    @Transition(nodeType = "Batch", from = "BATCH_PAYING", on = "TransactionPaid",
-                to = "BATCH_COMPLETED", emit = {"BatchSettled"})
+    @Transition(nodeType = "Batch", from = "BATCH_PAY_TRANSACTIONS", on = "AllTransactionsSettled",
+                to = "BATCH_COMPLETED", emit = {"BatchSettled"},
+                auto = true, countersCoverChildren = {"tx-paid", "tx-failed"})
     public IPersistentMap completed(NodeContext ctx, Event event) {
         return ctx.plan()
             .state("BATCH_COMPLETED")

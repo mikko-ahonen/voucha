@@ -32,12 +32,12 @@ an embedded PostgreSQL per run, and `voucha init` generates a test that does the
 
 (deftest a-transaction-cannot-pay-before-its-batch-is-paying
   (-> (h/for-artifact *ds* definition {:handlers handlers})
-      (h/given-tree [{:id "F1"  :type "File"        :state "PROCESSING_BATCHES"}
-                     {:id "B1"  :type "Batch"       :state "BATCH_PREPARING" :parent "F1"}
+      (h/given-tree [{:id "F1"  :type "File"        :state "FILE_PROCESS_BATCH"}
+                     {:id "B1"  :type "Batch"       :state "BATCH_SCREENING" :parent "F1"}
                      {:id "TX1" :type "Transaction" :state "TX_SCREENED"     :parent "B1"}
                      {:id "TX2" :type "Transaction" :state "TX_VALIDATING"   :parent "B1"}])
       (h/when-event "TX1" "TransactionPayCommanded")
-      (h/expect-rejected-transition #"parent is BATCH_PREPARING, must be one of")
+      (h/expect-rejected-transition #"parent is BATCH_SCREENING, must be one of")
       (h/expect-state "TX1" "TX_SCREENED")))
 ```
 
@@ -118,7 +118,7 @@ and on each quiescent world that the root is terminal. `sim/random-walk` does se
 larger workloads.
 
 What it finds is the class of bug the compiler cannot see: a handler that lands in a wait state
-and never emits the event that leaves it, or a phase entered with nothing left to wait for. The
+and never emits the event that leaves it, or a wait that nothing will ever end. The
 example profile's own liveness bug of that kind was found by this tool on its first run.
 
 ## Workloads

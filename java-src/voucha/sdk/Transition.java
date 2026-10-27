@@ -42,8 +42,24 @@ public @interface Transition {
 
     /**
      * An aggregation rule: the named counters on this node must together cover
-     * every child (a :counters-cover-children rule). The transition is usually
-     * reached by an event bubbled up from a child.
+     * every child (a :counters-cover-children rule).
      */
     String[] countersCoverChildren() default {};
+
+    /**
+     * A counter rule: {@code counter} compared with {@code counterValue} using
+     * {@code counterOp}, one of "=", "<", "<=", ">", ">=".
+     */
+    String counter() default "";
+    String counterOp() default "=";
+    long counterValue() default 0;
+
+    /**
+     * An auto transition fires on entering its {@code from} state when its
+     * rules hold, with {@code on} as the event the kernel raises. The first auto
+     * transition declared from a state whose rules hold is the one taken, so a
+     * decision state is a set of auto transitions with exclusive rules and a
+     * last one without.
+     */
+    boolean auto() default false;
 }

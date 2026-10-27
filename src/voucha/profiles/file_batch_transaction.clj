@@ -38,10 +38,11 @@
     * A worker-owned step is an effect: its completion or failure event drives the
       next transition. A platform-owned step is an internal self-emit or an
       aggregate.
-    * A phase entered with nothing left to wait for moves itself on
-      (`BatchNoPendingWork`, `FileNoPendingWork`): an aggregate that no child will
-      ever trigger is a dead tree with every invariant intact (found by the
-      simulator, D16)."
+    * 'Are all the children done?' is a decision state with auto transitions
+      over the kernel's counters, not a check in handler code. Entered with
+      nothing to wait for, it moves on at once; otherwise it waits in the state
+      that hosts the children, and every child's settle event brings it back to
+      decide again."
   (:require [voucha.profile :as profile]))
 
 (def profile-name "file-batch-transaction")
@@ -50,10 +51,11 @@
 (def events
   #{;; --- File ----------------------------------------------------------------
     "FileReceived" "ReceiveFileWritten" "ReceiveFileWriteFailed"
-    "BatchSettled" "FileNoPendingWork" "ResultFileWritten" "ResultFileWriteFailed"
+    "BatchSettled" "AllBatchesProcessed" "BatchesPending" "ResultFileWritten" "ResultFileWriteFailed"
     ;; --- Batch ---------------------------------------------------------------
     "BatchStartCommanded" "BatchValidated" "BatchRejected"
-    "TransactionReady" "TransactionPaid" "TransactionFailedSettled" "BatchNoPendingWork"
+    "TransactionReady" "TransactionPaid" "TransactionFailedSettled"
+    "AllTransactionsScreened" "ScreeningPending" "AllTransactionsSettled" "PaymentsPending"
     ;; --- Transaction ---------------------------------------------------------
     "TransactionStartCommanded" "TransactionValidated" "TransactionValidationFailed"
     "TransactionScreeningStart" "TransactionScreeningCleared" "TransactionScreeningFailed"
@@ -137,18 +139,23 @@
 ;; A transaction may pay only while its batch is actively paying, and an attempt
 ;; may run only while its transaction is paying -- the constraints that stop a
 ;; late callback from moving a node under a finished parent (design 16).
-(def ^:private under-paying-batch {:constraint :parent-state :allowed ["BATCH_PAYING"]})
+(def ^:private under-paying-batch {:constraint :parent-state :allowed ["BATCH_PAY_TRANSACTIONS" "BATCH_PAYING"]})
 (def ^:private under-paying-transaction {:constraint :parent-state :allowed ["TX_PAYING"]})   ; the composite: both sub-states
 
 (def node-types
   {"File"
    {:may-contain ["Batch"]
     :initial-state "FILE_NEW"
-    :states ["FILE_NEW" "WRITING_RECEIVE_FILE" "PROCESSING_BATCHES"
-             "WRITING_RESULT_FILE" "FILE_COMPLETED" "FILE_PERMANENT_FAILURE"]
+    ;; FILE_PROCESS_BATCHES is the decision: all batches processed, or some still
+    ;; pending? Its auto transitions choose, from the counters, between
+    ;; FILE_BATCHES_PROCESSED and FILE_PROCESS_BATCH, where the batches run and
+    ;; whose every settle event brings the file back to decide again.
+    :states ["FILE_NEW" "WRITING_RECEIVE_FILE" "FILE_PROCESS_BATCHES" "FILE_PROCESS_BATCH"
+             "FILE_BATCHES_PROCESSED" "FILE_COMPLETED" "FILE_PERMANENT_FAILURE"]
     :terminal-states ["FILE_COMPLETED" "FILE_PERMANENT_FAILURE"]
     :failure-state "FILE_PERMANENT_FAILURE"
     :may-emit-effects ["file.writeReceive" "file.writeResult"]
+    :hosts {"Batch" "FILE_PROCESS_BATCH"}
     :counters {:batches-completed {:child-type "Batch" :when-child-enters ["BATCH_COMPLETED"]}
                :batches-rejected  {:child-type "Batch" :when-child-enters ["BATCH_REJECTED"]}}
     :child-states-allowed {"FILE_COMPLETED" {"Batch" ["BATCH_COMPLETED" "BATCH_REJECTED"]}}}
@@ -156,15 +163,18 @@
    "Batch"
    {:may-contain ["Transaction"]
     :initial-state "BATCH_NEW"
-    ;; BATCH_PROCESSING is a composite state: preparing, then paying. A batch
-    ;; with nothing left to wait for leaves it from either sub-state with one
-    ;; transition declared on the composite.
+    ;; BATCH_PROCESSING is a composite of two phases, each a decision state and
+    ;; a waiting state: screen every transaction, then pay the survivors. The
+    ;; decisions are auto transitions over the counters; every transaction's
+    ;; settle event returns the batch to the phase's decision state.
     :states ["BATCH_NEW" "BATCH_VALIDATING"
-             {:name "BATCH_PROCESSING" :initial "BATCH_PREPARING" :states ["BATCH_PREPARING" "BATCH_PAYING"]}
+             {:name "BATCH_PROCESSING" :initial "BATCH_SCREEN_TRANSACTIONS"
+              :states ["BATCH_SCREEN_TRANSACTIONS" "BATCH_SCREENING" "BATCH_PAY_TRANSACTIONS" "BATCH_PAYING"]}
              "BATCH_COMPLETED" "BATCH_REJECTED"]
     :terminal-states ["BATCH_COMPLETED" "BATCH_REJECTED"]
     :failure-state "BATCH_REJECTED"
     :may-emit-effects []
+    :hosts {"Transaction" "BATCH_PROCESSING"}
     :counters {:tx-ready  {:child-type "Transaction" :when-child-enters ["TX_SCREENED"]}
                :tx-paid   {:child-type "Transaction" :when-child-enters ["TX_COMPLETED"]}
                :tx-failed {:child-type "Transaction" :when-child-enters ["TX_FAILED"]}}
@@ -205,22 +215,26 @@
    {:node-type "File" :from "FILE_NEW" :on "FileReceived" :to "WRITING_RECEIVE_FILE"
     :handler 'file/received
     :effects ["file.writeReceive"] :await ["ReceiveFileWritten"]}
-   {:node-type "File" :from "WRITING_RECEIVE_FILE" :on "ReceiveFileWritten" :to "PROCESSING_BATCHES"
+   {:node-type "File" :from "WRITING_RECEIVE_FILE" :on "ReceiveFileWritten" :to "FILE_PROCESS_BATCHES"
     :handler 'file/start-batches}
    {:node-type "File" :from "WRITING_RECEIVE_FILE" :on "ReceiveFileWriteFailed" :to "FILE_PERMANENT_FAILURE"
     :handler 'file/fail}
-   ;; Aggregate: every batch has completed or been rejected.
-   {:node-type "File" :from "PROCESSING_BATCHES" :on "BatchSettled" :to "WRITING_RESULT_FILE"
-    :handler 'file/write-result
-    :effects ["file.writeResult"] :await ["ResultFileWritten"]
-    :requires [{:constraint :counters-cover-children :counters [:batches-completed :batches-rejected]}]}
-   ;; A file with no batches has nothing to wait for.
-   {:node-type "File" :from "PROCESSING_BATCHES" :on "FileNoPendingWork" :to "WRITING_RESULT_FILE"
+   ;; The decision, taken on entry: every batch completed or rejected, or not yet.
+   ;; A file with no batches satisfies the rule at once and never waits.
+   {:node-type "File" :from "FILE_PROCESS_BATCHES" :on "AllBatchesProcessed" :to "FILE_BATCHES_PROCESSED"
+    :auto true
+    :requires [{:constraint :counters-cover-children :counters [:batches-completed :batches-rejected]}]
     :handler 'file/write-result
     :effects ["file.writeResult"] :await ["ResultFileWritten"]}
-   {:node-type "File" :from "WRITING_RESULT_FILE" :on "ResultFileWritten" :to "FILE_COMPLETED"
+   {:node-type "File" :from "FILE_PROCESS_BATCHES" :on "BatchesPending" :to "FILE_PROCESS_BATCH"
+    :auto true}
+   ;; A batch settling brings the file back to decide; one settling while the
+   ;; file is already deciding makes it decide again.
+   {:node-type "File" :from "FILE_PROCESS_BATCH" :on "BatchSettled" :to "FILE_PROCESS_BATCHES"}
+   {:node-type "File" :from "FILE_PROCESS_BATCHES" :on "BatchSettled" :to "FILE_PROCESS_BATCHES"}
+   {:node-type "File" :from "FILE_BATCHES_PROCESSED" :on "ResultFileWritten" :to "FILE_COMPLETED"
     :handler 'file/complete}
-   {:node-type "File" :from "WRITING_RESULT_FILE" :on "ResultFileWriteFailed" :to "FILE_PERMANENT_FAILURE"
+   {:node-type "File" :from "FILE_BATCHES_PROCESSED" :on "ResultFileWriteFailed" :to "FILE_PERMANENT_FAILURE"
     :handler 'file/fail}
 
    ;; ============================ Batch =================================
@@ -235,28 +249,31 @@
    {:node-type "Batch" :from "BATCH_VALIDATING" :on "BatchRejected" :to "BATCH_REJECTED"
     :handler 'batch/rejected
     :emit ["BatchSettled"]}
-   ;; Aggregate: every transaction is screened (ready) or has failed.
-   {:node-type "Batch" :from "BATCH_PREPARING" :on "TransactionReady" :to "BATCH_PAYING"
-    :handler 'batch/start-paying
-    :requires [{:constraint :counters-cover-children :counters [:tx-ready :tx-failed]}]}
-   {:node-type "Batch" :from "BATCH_PREPARING" :on "TransactionFailedSettled" :to "BATCH_PAYING"
-    :handler 'batch/start-paying
-    :requires [{:constraint :counters-cover-children :counters [:tx-ready :tx-failed]}]}
-   ;; Aggregate: every transaction is paid or failed.
-   {:node-type "Batch" :from "BATCH_PAYING" :on "TransactionPaid" :to "BATCH_COMPLETED"
-    :handler 'batch/completed
-    :emit ["BatchSettled"]
-    :requires [{:constraint :counters-cover-children :counters [:tx-paid :tx-failed]}]}
-   {:node-type "Batch" :from "BATCH_PAYING" :on "TransactionFailedSettled" :to "BATCH_COMPLETED"
-    :handler 'batch/completed
-    :emit ["BatchSettled"]
-    :requires [{:constraint :counters-cover-children :counters [:tx-paid :tx-failed]}]}
-   ;; Nothing left to wait for: an empty batch, or every transaction already
-   ;; settled before the paying phase. Declared on the composite, so it applies
-   ;; in both BATCH_PREPARING and BATCH_PAYING.
-   {:node-type "Batch" :from "BATCH_PROCESSING" :on "BatchNoPendingWork" :to "BATCH_COMPLETED"
+   ;; Phase 1, screening. Decision: every transaction screened or failed? Then
+   ;; command the survivors to pay; otherwise wait, and decide again on each one.
+   {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "AllTransactionsScreened" :to "BATCH_PAY_TRANSACTIONS"
+    :auto true
+    :requires [{:constraint :counters-cover-children :counters [:tx-ready :tx-failed]}]
+    :handler 'batch/start-paying}
+   {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "ScreeningPending" :to "BATCH_SCREENING"
+    :auto true}
+   {:node-type "Batch" :from "BATCH_SCREENING" :on "TransactionReady" :to "BATCH_SCREEN_TRANSACTIONS"}
+   {:node-type "Batch" :from "BATCH_SCREENING" :on "TransactionFailedSettled" :to "BATCH_SCREEN_TRANSACTIONS"}
+   {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "TransactionReady" :to "BATCH_SCREEN_TRANSACTIONS"}
+   {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "TransactionFailedSettled" :to "BATCH_SCREEN_TRANSACTIONS"}
+   ;; Phase 2, paying. Decision: every transaction paid or failed? Then the batch
+   ;; is complete -- at once, if nothing was left to pay.
+   {:node-type "Batch" :from "BATCH_PAY_TRANSACTIONS" :on "AllTransactionsSettled" :to "BATCH_COMPLETED"
+    :auto true
+    :requires [{:constraint :counters-cover-children :counters [:tx-paid :tx-failed]}]
     :handler 'batch/completed
     :emit ["BatchSettled"]}
+   {:node-type "Batch" :from "BATCH_PAY_TRANSACTIONS" :on "PaymentsPending" :to "BATCH_PAYING"
+    :auto true}
+   {:node-type "Batch" :from "BATCH_PAYING" :on "TransactionPaid" :to "BATCH_PAY_TRANSACTIONS"}
+   {:node-type "Batch" :from "BATCH_PAYING" :on "TransactionFailedSettled" :to "BATCH_PAY_TRANSACTIONS"}
+   {:node-type "Batch" :from "BATCH_PAY_TRANSACTIONS" :on "TransactionPaid" :to "BATCH_PAY_TRANSACTIONS"}
+   {:node-type "Batch" :from "BATCH_PAY_TRANSACTIONS" :on "TransactionFailedSettled" :to "BATCH_PAY_TRANSACTIONS"}
 
    ;; ========================= Transaction =============================
    {:node-type "Transaction" :from "TX_NEW" :on "TransactionStartCommanded" :to "TX_VALIDATING"
@@ -391,12 +408,12 @@
              :active-states ["BATCH_NEW" "BATCH_VALIDATING"]
              :complete-states ["BATCH_PROCESSING" "BATCH_COMPLETED"]
              :failed-states ["BATCH_REJECTED"]}
-            {:name "Prepare"
-             :active-states ["BATCH_PREPARING"]
-             :complete-states ["BATCH_PAYING" "BATCH_COMPLETED"]
+            {:name "Screen"
+             :active-states ["BATCH_SCREEN_TRANSACTIONS" "BATCH_SCREENING"]
+             :complete-states ["BATCH_PAY_TRANSACTIONS" "BATCH_PAYING" "BATCH_COMPLETED"]
              :progress-counters [:tx-ready :tx-failed]}
             {:name "Pay"
-             :active-states ["BATCH_PAYING"]
+             :active-states ["BATCH_PAY_TRANSACTIONS" "BATCH_PAYING"]
              :complete-states ["BATCH_COMPLETED"]
              :progress-counters [:tx-paid :tx-failed]}]}})
 

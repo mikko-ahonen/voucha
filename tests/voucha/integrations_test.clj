@@ -110,7 +110,7 @@
   (receive-file! [{:batch-id "B1" :transactions [{:tx-id "TX1" :amount 100 :payment-type "INST"}]}])
   (kernel/drain! *ds* r)          ; F1 -> WRITING_RECEIVE_FILE
   (dispatcher/run-once! *ds* r)   ; receive-file write commits
-  (kernel/drain! *ds* r))         ; F1 -> PROCESSING_BATCHES, B1 validates and prepares, TX1 -> TX_SCREENING
+  (kernel/drain! *ds* r))         ; F1 -> FILE_PROCESS_BATCH, B1 validates and prepares, TX1 -> TX_SCREENING
 
 (defn- an-inst-attempt!
   "Drive an instant transaction down to an Attempt whose rail.inst.send intent is

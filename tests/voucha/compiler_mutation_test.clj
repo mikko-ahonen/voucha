@@ -21,8 +21,8 @@
    ["a transition emitting an undeclared event"
     #(update-transition % (fn [t] (= 'tx/paid (:handler t))) (fn [t] (assoc t :emit ["Nobody"])))
     :unknown-event]
-   ["a transition without a handler"
-    #(update-transition % (fn [t] (= 'file/complete (:handler t))) (fn [t] (dissoc t :handler)))
+   ["a transition that creates an effect without a handler to decide it"
+    #(update-transition % (fn [t] (= 'file/received (:handler t))) (fn [t] (dissoc t :handler)))
     :missing-handler]
    ["a transition out of a terminal state"
     #(update % :transitions conj {:node-type "Attempt" :from "ATTEMPT_FAILED" :on "AttemptFailed"

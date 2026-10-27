@@ -46,6 +46,14 @@
   are cached by their content-addressed id -- the kernel no longer transfers and re-parses the
   profile on every event -- and the receipt-order claim probe has a composite index for large
   backlogs.
+- Auto transitions: a transition marked `:auto` fires on entering its state when its rules
+  hold, the first declared one winning, so "are all the children done?" is a decision state
+  with declared conditions rather than a check in handler code. The kernel raises the
+  transition's event, keeps one decision request pending per node, and re-decides from the
+  counters as they are when the request is processed. A transition that only moves the node
+  needs no handler. Node types may declare `:hosts`, the state in which a child type's
+  instances live. Both examples are reshaped around decision states; the no-pending-work
+  events and the handler-side zero checks are gone.
 - Composite states (`voucha.substates`): a node type's states may nest. Entering a composite
   enters its initial sub-state; a transition declared on a composite applies in every sub-state
   under it unless a more specific one is declared; anywhere a state is named a composite stands

@@ -101,7 +101,7 @@ exist when the plan is written, but the kernel creates it before delivering the 
                   (plan/child tx-id "Transaction")
                   (plan/emit-to tx-id "TransactionStartCommanded" t)))
             (-> (plan/plan)
-                (plan/state "BATCH_PREPARING")
+                (plan/state "BATCH_SCREEN_TRANSACTIONS")
                 (plan/patch (list 'assoc-in [:children] (mapv :tx-id txns))))
             txns)))
 ```
@@ -127,32 +127,45 @@ Have the child bubble an event when it reaches the state the parent cares about:
   (-> (plan/plan) (plan/state "TX_SCREENED") (plan/emit "TransactionReady")))
 ```
 
-Route the event upward and guard the parent's transition with an aggregation rule:
+Route the event upward, and make the question "are they all done?" a **decision state**: a
+state whose outgoing transitions are marked `:auto` and fire on entry, the first whose rules
+hold. The children run while the parent waits in a second state, and each child's event brings
+the parent back to the decision:
 
 ```clojure
 :routing [{:event "TransactionReady" :from-node-type "Transaction" :to-node-type "Batch"
            :scope :upward :on-unsatisfied :ignore}]
 
-:transitions [{:node-type "Batch" :from "BATCH_PREPARING" :on "TransactionReady" :to "BATCH_PAYING"
-               :handler 'batch/start-paying
-               :requires [{:constraint :counters-cover-children :counters [:tx-ready :tx-failed]}]}]
+:transitions
+[;; the decision, taken on entry from the kernel's counters
+ {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "AllTransactionsScreened" :to "BATCH_PAY_TRANSACTIONS"
+  :auto true
+  :requires [{:constraint :counters-cover-children :counters [:tx-ready :tx-failed]}]
+  :handler 'batch/start-paying}
+ {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "ScreeningPending" :to "BATCH_SCREENING"
+  :auto true}
+ ;; a child settling brings the batch back to decide; one settling while it is
+ ;; already deciding makes it decide again
+ {:node-type "Batch" :from "BATCH_SCREENING" :on "TransactionReady" :to "BATCH_SCREEN_TRANSACTIONS"}
+ {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "TransactionReady" :to "BATCH_SCREEN_TRANSACTIONS"}]
 ```
 
-Each child's event is ignored until the counters cover every child; the last one moves the
-batch. The handler then reads the counters it needs from `[:node :local-data :counters]`. Never
-increment a counter yourself.
+A transition that only moves the node needs no handler; the kernel supplies one. The decision's
+rules are evaluated when the state is entered and again on every re-entry, so a batch with no
+transactions, or one whose every transaction has already failed, passes straight through: there
+is no "nothing to wait for" case to write in code. The handler that does run, `batch/start-paying`,
+reads the counters it needs from `[:node :local-data :counters]`. Never increment a counter
+yourself.
 
-A phase a node enters with nothing left to wait for must move itself on. An empty batch, or a
-batch whose every transaction already failed, will never receive a child's event, so the
-example's handler emits an event to its own node in that case. The simulator finds this class of
-bug; the compiler cannot.
+Declare where the children live with `:hosts {"Transaction" "BATCH_PROCESSING"}` on the node
+type, so diagrams draw the child machine inside that state.
 
 ## Guarding a transition with the hierarchy
 
 A transition may require things of its ancestors:
 
 ```clojure
-{:constraint :parent-state   :allowed ["BATCH_PAYING"]}                 ; or :forbidden [...]
+{:constraint :parent-state   :allowed ["BATCH_PAY_TRANSACTIONS" "BATCH_PAYING"]}   ; or :forbidden [...]
 {:constraint :ancestor-state :node-type "File" :forbidden ["FILE_PERMANENT_FAILURE"]}
 {:constraint :counter        :counter :tx-failed :op :<= :value 5}
 {:constraint :counters-cover-children :counters [:tx-paid :tx-failed]}
@@ -432,21 +445,25 @@ idempotency key of tree and node, and the retry-safe policy; `query(statusQuery)
 A transition:
 
 ```java
-@Transition(nodeType = "Order", from = "ORDER_RESERVING", on = "ItemSettled", to = "ORDER_DECIDING",
-            emit = {"OrderAllReserved", "OrderShort"},
-            countersCoverChildren = {"items-reserved", "items-unavailable"})
-public IPersistentMap decide(NodeContext ctx, Event event) {
-    boolean allReserved = ctx.counter("items-unavailable") == 0;
-    return ctx.plan()
-        .state("ORDER_DECIDING")
-        .emitTo(ctx.nodeId(), allReserved ? "OrderAllReserved" : "OrderShort")
-        .build();
+// The decision, taken by the kernel on entering ORDER_RESERVE_ITEMS from its counters:
+// every line settled and none unavailable means charge.
+@Transition(nodeType = "Order", from = "ORDER_RESERVE_ITEMS", on = "AllItemsReserved", to = "ORDER_CHARGING",
+            effects = {"payment.charge"}, await = {"PaymentCharged"},
+            auto = true, countersCoverChildren = {"items-reserved", "items-unavailable"},
+            counter = "items-unavailable", counterOp = "=", counterValue = 0)
+public IPersistentMap charge(NodeContext ctx, Event event) { ... }
+
+// Otherwise lines are still pending: wait where the items run.
+@Transition(nodeType = "Order", from = "ORDER_RESERVE_ITEMS", on = "ItemsPending", to = "ORDER_RESERVING", auto = true)
+public IPersistentMap waitForItems(NodeContext ctx, Event event) {
+    return ctx.plan().state("ORDER_RESERVING").build();
 }
 ```
 
-The annotation carries the handler, `effects`, `await`, `emit`, and the two common hierarchy
-rules: `parentState` (and `parentStateForbidden`) and `countersCoverChildren`. Other rules can
-be added to the assembled definition in Clojure.
+The annotation carries the handler, `effects`, `await`, `emit`, `auto`, and the common hierarchy
+rules: `parentState` (and `parentStateForbidden`), `countersCoverChildren`, and a `counter`
+comparison. Other rules can be added to the assembled definition in Clojure. `hosts(child,
+state)` on the builder says where a child type's instances live.
 
 `NodeContext` gives `nodeId()`, `nodeType()`, `localState()`, `data(key)`, `counter(name)`,
 `childCount()` and `parentState()`. `Plan` has `state`, `set`, `setIn`, `remove`, `increment`,

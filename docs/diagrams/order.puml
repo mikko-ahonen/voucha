@@ -4,6 +4,7 @@ state "Order" as Order #F2F4F8 {
   state "ORDER_NEW" as ORDER_NEW #F2F4F8
   [*] --> ORDER_NEW
   state "ORDER_VALIDATING" as ORDER_VALIDATING #F2F4F8
+  state "ORDER_RESERVE_ITEMS" as ORDER_RESERVE_ITEMS #F2F4F8
   state "ORDER_RESERVING" as ORDER_RESERVING #F2F4F8 {
     state " " as Item_start <<start>>
     state " " as Item_end <<end>>
@@ -18,7 +19,6 @@ state "Order" as Order #F2F4F8 {
     ITEM_RESERVING --> ITEM_RESERVED : ItemReserved ^ItemSettled
     ITEM_RESERVING --> ITEM_UNAVAILABLE : ItemOutOfStock ^ItemSettled
   }
-  state "ORDER_DECIDING" as ORDER_DECIDING #F2F4F8
   state "ORDER_CHARGING" as ORDER_CHARGING #F2F4F8 {
     [*] --> ORDER_CHARGE_CALLING
     state "ORDER_CHARGE_CALLING" as ORDER_CHARGE_CALLING #F2F4F8
@@ -37,11 +37,13 @@ state "Order" as Order #F2F4F8 {
   state "ORDER_SHIPPING_FAILED" as ORDER_SHIPPING_FAILED #F2F4F8
   ORDER_SHIPPING_FAILED --> [*]
   ORDER_NEW --> ORDER_VALIDATING : OrderPlaced
-  ORDER_VALIDATING --> ORDER_RESERVING : OrderValid
+  ORDER_VALIDATING --> ORDER_RESERVE_ITEMS : OrderValid
   ORDER_VALIDATING --> ORDER_REJECTED : OrderRejected
-  ORDER_RESERVING --> ORDER_DECIDING : ItemSettled (guarded)
-  ORDER_DECIDING --> ORDER_CHARGING : OrderAllReserved / payment.charge
-  ORDER_DECIDING --> ORDER_RELEASING : OrderShort / inventory.release
+  ORDER_RESERVE_ITEMS --> ORDER_RESERVE_ITEMS : ItemSettled
+  ORDER_RESERVE_ITEMS --> ORDER_RESERVING : ItemsPending (auto)
+  ORDER_RESERVE_ITEMS --> ORDER_CHARGING : AllItemsReserved / payment.charge (auto, guarded)
+  ORDER_RESERVE_ITEMS --> ORDER_RELEASING : SomeItemsUnavailable / inventory.release (auto, guarded)
+  ORDER_RESERVING --> ORDER_RESERVE_ITEMS : ItemSettled
   ORDER_CHARGE_CALLING --> ORDER_SHIPPING : PaymentCharged / shipping.dispatch
   ORDER_CHARGING --> ORDER_RELEASING : OrderCancelRequested / inventory.release
   ORDER_CHARGE_RETRY_WAIT --> ORDER_RELEASING : ChargeGaveUp / inventory.release

@@ -19,7 +19,7 @@ public final class OrderProfile implements ProcessProfile {
         p.profile("order", "v1")
 
          .events("OrderPlaced", "OrderValid", "OrderRejected",
-                 "ItemSettled", "OrderAllReserved", "OrderShort",
+                 "ItemSettled", "AllItemsReserved", "SomeItemsUnavailable", "ItemsPending",
                  "PaymentCharged", "PaymentFailed", "ChargeRetry", "ChargeGaveUp",
                  "OrderCancelRequested",
                  "OrderShipped", "ShippingFailed",
@@ -57,7 +57,11 @@ public final class OrderProfile implements ProcessProfile {
 
          .nodeType("Order")
              .mayContain("Item")
-             .states("ORDER_NEW", "ORDER_VALIDATING", "ORDER_RESERVING", "ORDER_DECIDING")
+             // ORDER_RESERVE_ITEMS is the decision: every line settled and all reserved,
+             // every line settled with some unavailable, or lines still pending. Its
+             // auto transitions choose from the counters; ORDER_RESERVING is where the
+             // items run, and each settling line brings the order back to decide.
+             .states("ORDER_NEW", "ORDER_VALIDATING", "ORDER_RESERVE_ITEMS", "ORDER_RESERVING")
              // Charging is a composite state: entering it starts a charge, a failed
              // charge waits and retries inside it, and an operator may cancel the
              // order from anywhere inside it with one transition.
@@ -71,6 +75,7 @@ public final class OrderProfile implements ProcessProfile {
              // What the order knows about its items: how many reserved, how many could not.
              .counter("items-reserved", "Item", "ITEM_RESERVED")
              .counter("items-unavailable", "Item", "ITEM_UNAVAILABLE")
+             .hosts("Item", "ORDER_RESERVING")
 
          .nodeType("Item")
              .states("ITEM_NEW", "ITEM_RESERVING", "ITEM_RESERVED", "ITEM_UNAVAILABLE")

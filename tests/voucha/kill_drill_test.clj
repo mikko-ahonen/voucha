@@ -73,12 +73,12 @@
 
     (testing "the transition that was in flight when the JVM died rolled back"
       (is (= "RECEIVED" (status-of "e2")) "still pending, nothing half-applied")
-      (is (not= "PROCESSING_BATCHES" (state-of "F1"))))
+      (is (not= "FILE_PROCESS_BATCH" (state-of "F1"))))
 
     (testing "a fresh runtime resumes from the checkpoint and finishes the work"
       (let [rt {:handlers app/handlers :event {:max-attempts 3}}]
         (kernel/drain! *ds* rt)
-        (is (= "WRITING_RESULT_FILE" (state-of "F1"))
+        (is (= "FILE_BATCHES_PROCESSED" (state-of "F1"))
             "the in-flight event completed on restart (and, with no batches, the file moved on to its result write)")
         (is (= "PROCESSED" (status-of "e2")))
         (is (= 1 (count (receive-checkpoints)))

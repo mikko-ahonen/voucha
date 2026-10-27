@@ -88,6 +88,14 @@ public final class ProfileBuilder {
         return this;
     }
 
+    /** Declare the state in which this type's children of {@code childType} live; diagrams draw them there. */
+    @SuppressWarnings("unchecked")
+    public ProfileBuilder hosts(String childType, String state) {
+        ((Map<String, Object>) nodeTypes.get(current).computeIfAbsent("hosts", k -> new LinkedHashMap<String, Object>()))
+            .put(childType, state);
+        return this;
+    }
+
     /** Declare an aggregate counter over children entering the given states. */
     @SuppressWarnings("unchecked")
     public ProfileBuilder counter(String counterName, String childType, String... whenChildEnters) {

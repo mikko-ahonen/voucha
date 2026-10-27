@@ -106,7 +106,7 @@
 
 (deftest a-handler-cannot-land-in-a-state-its-transition-did-not-declare
   ;; The artifact declares `File WRITING_RECEIVE_FILE --ReceiveFileWritten-->
-  ;; PROCESSING_BATCHES`. A handler that returns FILE_PERMANENT_FAILURE instead
+  ;; FILE_PROCESS_BATCH`. A handler that returns FILE_PERMANENT_FAILURE instead
   ;; reaches a state the artifact defines, so the old `:invalid-target-state`
   ;; check passed it -- and then everything derived from the declared edge was a
   ;; lie: the reachability analysis, the graph export, the chain view, and (since
@@ -130,8 +130,8 @@
   (testing "an event declared, emitted, and consumed by nobody is flagged"
     (let [d (-> fbt/definition
                 (update :events conj "NobodyListens")
-                (update :transitions conj {:node-type "File" :from "PROCESSING_BATCHES"
-                                           :on "ResultFileWritten" :to "WRITING_RESULT_FILE"
+                (update :transitions conj {:node-type "File" :from "FILE_PROCESS_BATCH"
+                                           :on "ResultFileWritten" :to "FILE_BATCHES_PROCESSED"
                                            :handler 'file/write-result
                                            :emit ["NobodyListens"]}))
           {:keys [warnings]} (compiler/compile-definition d)]

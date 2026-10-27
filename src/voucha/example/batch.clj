@@ -49,16 +49,16 @@
       (plan/await* "ReceiveFileWritten")))
 
 (defn file-start-batches
-  "Create one Batch child per batch in the file and set each one going. A file
-  with no batches has nothing to wait for, so it moves itself on."
+  "Create one Batch child per batch in the file and set each one going. Whether
+  there is anything to wait for is the decision state's business, not this
+  handler's."
   [ctx _ev]
   (let [batches (:batches (data ctx))]
-    (cond-> (-> (plan/plan)
-                (plan/state "PROCESSING_BATCHES")
-                (plan/patch (list 'assoc-in [:children] (mapv :batch-id batches)))
-                (create-and-command batches "Batch" "BatchStartCommanded"
-                                    :batch-id (fn [b] (select-keys b [:transactions :control-sum :count]))))
-      (empty? batches) (plan/emit-to (node-id ctx) "FileNoPendingWork"))))
+    (-> (plan/plan)
+        (plan/state "FILE_PROCESS_BATCHES")
+        (plan/patch (list 'assoc-in [:children] (mapv :batch-id batches)))
+        (create-and-command batches "Batch" "BatchStartCommanded"
+                            :batch-id (fn [b] (select-keys b [:transactions :control-sum :count]))))))
 
 (defn file-write-result
   "Every batch is terminal (the artifact's aggregate rule holds). Write the
@@ -66,7 +66,7 @@
   [ctx _ev]
   (let [{:keys [counters]} (data ctx)]
     (-> (plan/plan)
-        (plan/state "WRITING_RESULT_FILE")
+        (plan/state "FILE_BATCHES_PROCESSED")
         (plan/store "file.writeResult" {:completed (get counters :batches-completed 0)
                                         :rejected (get counters :batches-rejected 0)})
         (plan/await* "ResultFileWritten"))))
@@ -102,16 +102,15 @@
                         "BatchRejected")))))
 
 (defn batch-prepare
-  "Validated: create a Transaction child per record and start each. An empty
-  batch has nothing to wait for, so it moves itself on."
+  "Validated: create a Transaction child per record and start each, entering the
+  screening phase's decision state."
   [ctx _ev]
   (let [txns (:transactions (data ctx))]
-    (cond-> (-> (plan/plan)
-                (plan/state "BATCH_PREPARING")
-                (plan/patch (list 'assoc-in [:children] (mapv :tx-id txns)))
-                (create-and-command txns "Transaction" "TransactionStartCommanded"
-                                    :tx-id identity))
-      (empty? txns) (plan/emit-to (node-id ctx) "BatchNoPendingWork"))))
+    (-> (plan/plan)
+        (plan/state "BATCH_SCREEN_TRANSACTIONS")
+        (plan/patch (list 'assoc-in [:children] (mapv :tx-id txns)))
+        (create-and-command txns "Transaction" "TransactionStartCommanded"
+                            :tx-id identity))))
 
 (defn batch-rejected
   [_ctx _ev]
@@ -121,15 +120,13 @@
       (plan/emit "BatchSettled")))
 
 (defn batch-start-paying
-  "Every transaction is screened or has failed: command the survivors to pay. If
-  none survived, no payment will ever settle, so the batch moves itself on --
-  the kernel's `tx-ready` counter says how many are waiting to pay."
+  "Every transaction is screened or has failed: command the survivors to pay,
+  entering the paying phase's decision state. Whether any survived is that
+  state's decision."
   [ctx _ev]
-  (cond-> (-> (plan/plan)
-              (plan/state "BATCH_PAYING")
-              (command-each (:children (data ctx)) "TransactionPayCommanded"))
-    (zero? (get-in (data ctx) [:counters :tx-ready] 0))
-    (plan/emit-to (node-id ctx) "BatchNoPendingWork")))
+  (-> (plan/plan)
+      (plan/state "BATCH_PAY_TRANSACTIONS")
+      (command-each (:children (data ctx)) "TransactionPayCommanded")))
 
 (defn batch-completed
   [ctx _ev]

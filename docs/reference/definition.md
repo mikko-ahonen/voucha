@@ -71,6 +71,7 @@ A map from node type name to its specification.
 | `:may-emit-effects` | yes | effects a transition of this type may create; `[]` for none |
 | `:counters` | no | see below |
 | `:child-states-allowed` | no | see below |
+| `:hosts` | no | `{"Batch" "FILE_PROCESS_BATCH"}`: the state in which this type's children of that type live; diagrams draw the child machine there |
 
 **Composite states.** An entry in `:states` may be a map `{:name "TX_SCREENING" :initial
 "TX_SCREENING_CHECKING" :states [...]}` whose `:states` nest the same way. A node is always in
@@ -110,7 +111,8 @@ event) triple.
 | Key | Required | Meaning |
 |---|---|---|
 | `:node-type`, `:from`, `:on`, `:to` | yes | which node type, in which state, on which event, moves to which state |
-| `:handler` | yes | a symbol naming the handler in the handlers map |
+| `:handler` | if the transition creates effects or awaits an event | a symbol naming the handler in the handlers map; omitted, the kernel supplies one that only moves the node |
+| `:auto` | no | `true` for a transition that fires on entering its from-state when its rules hold; see below |
 | `:effects` | no | effects the handler may create; each must be in the node type's `:may-emit-effects` |
 | `:await` | no | events the node expects next; each must be an outcome event of one of the transition's effects, or any declared event |
 | `:emit` | no | events the handler may emit |
@@ -118,6 +120,18 @@ event) triple.
 | `:policies` | no | names from the top-level `:policies` map |
 
 A from-state may not be terminal. The to-state must be one of the node type's states.
+
+### Auto transitions
+
+An auto transition is taken by the kernel, not by an event from outside. On entering a state,
+its auto transitions are evaluated in declared order, and the first whose rules hold is taken;
+the kernel raises `:on` as the event, so the log reads like any other transition. If none holds,
+nothing happens. A decision state is therefore a set of auto transitions with exclusive rules,
+usually ending with one that has no rules at all. The rules are evaluated again every time the
+state is entered, including a transition from the state to itself, which is how a parent
+re-decides when another child settles. Only one such decision request is kept pending per node,
+and it decides from the counters as they are when it is processed, so a decision cannot go
+stale while it waits.
 
 ### Rules (`:requires`)
 
@@ -155,9 +169,9 @@ A named progress view over one node type, shown by `voucha chain` and the admin 
 {"BatchChain"
  {:node-type "Batch"
   :steps [{:name "Validate" :active-states ["BATCH_NEW" "BATCH_VALIDATING"]
-           :complete-states ["BATCH_PREPARING" "BATCH_PAYING" "BATCH_COMPLETED"]
+           :complete-states ["BATCH_PROCESSING" "BATCH_COMPLETED"]
            :failed-states ["BATCH_REJECTED"]}
-          {:name "Pay" :active-states ["BATCH_PAYING"] :complete-states ["BATCH_COMPLETED"]
+          {:name "Pay" :active-states ["BATCH_PAY_TRANSACTIONS" "BATCH_PAYING"] :complete-states ["BATCH_COMPLETED"]
            :progress-counters [:tx-paid :tx-failed]}]}}
 ```
 

@@ -55,9 +55,9 @@ public final class OrderHandlers {
      * created and commanded in this same plan; the kernel creates them before the
      * command is delivered.
      */
-    @Transition(nodeType = "Order", from = "ORDER_VALIDATING", on = "OrderValid", to = "ORDER_RESERVING")
+    @Transition(nodeType = "Order", from = "ORDER_VALIDATING", on = "OrderValid", to = "ORDER_RESERVE_ITEMS")
     public IPersistentMap reserve(NodeContext ctx, Event event) {
-        var plan = ctx.plan().state("ORDER_RESERVING");
+        var plan = ctx.plan().state("ORDER_RESERVE_ITEMS");
         for (Object line : (Iterable<?>) ctx.data("items")) {
             String itemId = (String) field(line, "item-id");
             plan = plan.child(itemId, "Item")
@@ -67,28 +67,43 @@ public final class OrderHandlers {
     }
 
     /**
-     * Every item has settled. All reserved: charge. Any unavailable: release and
-     * cancel. The counters are the kernel's; the handler only reads them.
-     */
-    @Transition(nodeType = "Order", from = "ORDER_RESERVING", on = "ItemSettled", to = "ORDER_DECIDING",
-                emit = {"OrderAllReserved", "OrderShort"},
-                countersCoverChildren = {"items-reserved", "items-unavailable"})
-    public IPersistentMap decide(NodeContext ctx, Event event) {
-        boolean allReserved = ctx.counter("items-unavailable") == 0;
-        return ctx.plan()
-            .state("ORDER_DECIDING")
-            .emitTo(ctx.nodeId(), allReserved ? "OrderAllReserved" : "OrderShort")
-            .build();
-    }
-
-    /**
+     * The decision, taken by the kernel on entering ORDER_RESERVE_ITEMS from the
+     * counters it keeps: every line settled and none unavailable means charge.
      * Entering the ORDER_CHARGING composite enters its initial sub-state,
-     * CHARGE_CALLING, which is what the plan names.
+     * ORDER_CHARGE_CALLING, which is what the plan names.
      */
-    @Transition(nodeType = "Order", from = "ORDER_DECIDING", on = "OrderAllReserved", to = "ORDER_CHARGING",
-                effects = {"payment.charge"}, await = {"PaymentCharged"})
+    @Transition(nodeType = "Order", from = "ORDER_RESERVE_ITEMS", on = "AllItemsReserved", to = "ORDER_CHARGING",
+                effects = {"payment.charge"}, await = {"PaymentCharged"},
+                auto = true, countersCoverChildren = {"items-reserved", "items-unavailable"},
+                counter = "items-unavailable", counterOp = "=", counterValue = 0)
     public IPersistentMap charge(NodeContext ctx, Event event) {
         return chargeAttempt(ctx);
+    }
+
+    /** Every line settled, some unavailable: release what was reserved. */
+    @Transition(nodeType = "Order", from = "ORDER_RESERVE_ITEMS", on = "SomeItemsUnavailable", to = "ORDER_RELEASING",
+                effects = {"inventory.release"}, await = {"StockReleased"},
+                auto = true, countersCoverChildren = {"items-reserved", "items-unavailable"})
+    public IPersistentMap releaseShort(NodeContext ctx, Event event) {
+        return release(ctx, "stock unavailable");
+    }
+
+    /** Otherwise lines are still pending: wait where the items run. */
+    @Transition(nodeType = "Order", from = "ORDER_RESERVE_ITEMS", on = "ItemsPending", to = "ORDER_RESERVING", auto = true)
+    public IPersistentMap waitForItems(NodeContext ctx, Event event) {
+        return ctx.plan().state("ORDER_RESERVING").build();
+    }
+
+    /** A line settled: back to the decision. */
+    @Transition(nodeType = "Order", from = "ORDER_RESERVING", on = "ItemSettled", to = "ORDER_RESERVE_ITEMS")
+    public IPersistentMap itemSettled(NodeContext ctx, Event event) {
+        return ctx.plan().state("ORDER_RESERVE_ITEMS").build();
+    }
+
+    /** A line settled while the order was already deciding: decide again. */
+    @Transition(nodeType = "Order", from = "ORDER_RESERVE_ITEMS", on = "ItemSettled", to = "ORDER_RESERVE_ITEMS")
+    public IPersistentMap itemSettledWhileDeciding(NodeContext ctx, Event event) {
+        return ctx.plan().state("ORDER_RESERVE_ITEMS").build();
     }
 
     /** The same charge again, as a new intent: the attempt number is in its key. */
@@ -185,13 +200,6 @@ public final class OrderHandlers {
             .build();
     }
 
-    /** Stock was short: release whatever this order reserved. */
-    @Transition(nodeType = "Order", from = "ORDER_DECIDING", on = "OrderShort", to = "ORDER_RELEASING",
-                effects = {"inventory.release"}, await = {"StockReleased"})
-    public IPersistentMap releaseShort(NodeContext ctx, Event event) {
-        return release(ctx, "stock unavailable");
-    }
-
     private static IPersistentMap release(NodeContext ctx, String reason) {
         Map<String, Object> request = new HashMap<>();
         request.put("order-id", ctx.nodeId());
@@ -225,7 +233,7 @@ public final class OrderHandlers {
     /** Reserve this line's stock. Only while the order is reserving. */
     @Transition(nodeType = "Item", from = "ITEM_NEW", on = "ItemReserveCommanded", to = "ITEM_RESERVING",
                 effects = {"inventory.reserve"}, await = {"ItemReserved"},
-                parentState = {"ORDER_RESERVING"})
+                parentState = {"ORDER_RESERVE_ITEMS", "ORDER_RESERVING"})
     public IPersistentMap itemReserve(NodeContext ctx, Event event) {
         Map<String, Object> request = new HashMap<>();
         request.put("item-id", ctx.nodeId());

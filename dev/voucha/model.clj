@@ -87,7 +87,40 @@
         (first (filter #(= (:to-node-type rule) (:node-type %)) (ancestors m src-id)))))))
 
 (defn- ignorable? [m ev source-type]
-  (= :ignore (:on-unsatisfied (compiler/routing-rule (:specs m) (:event-type ev) source-type))))
+  (or (true? (get-in ev [:payload :auto]))
+      (= :ignore (:on-unsatisfied (compiler/routing-rule (:specs m) (:event-type ev) source-type)))))
+
+(defn- context-for [m node requires]
+  (let [anc (ancestors m (:node-id node))
+        scopes (into #{} (keep (fn [{:keys [constraint scope]}]
+                                 (when (= :no-outstanding-effects constraint) (if (= :subtree scope) :subtree :node))))
+                     requires)]
+    (cond-> {:node node :parent (first anc)
+             :ancestors (into {} (map (juxt :node-type identity)) anc)}
+      (seq scopes) (assoc :outstanding-effects (outstanding-effects m (:node-id node))))))
+
+(defn- decide-auto
+  "Mirror of kernel/decide-auto: the first auto transition out of the node's
+  current state whose rules hold."
+  [m node]
+  (let [candidates (compiler/auto-transitions (:specs m) (:node-type node) (:local-state node))
+        ctx (when (seq candidates) (context-for m node (mapcat :requires candidates)))]
+    (first (filter #(:ok? (constraint/evaluate-all (:requires %) ctx)) candidates))))
+
+(defn- fire-auto
+  "Mirror of kernel/fire-auto!: raise a request to decide at the node, unless
+  one is already queued."
+  [m node-id ev facts*]
+  (let [node (get-in m [:nodes node-id])
+        chosen (decide-auto m node)
+        pending? (some #(and (= node-id (:target-node-id %)) (true? (get-in % [:payload :auto]))) (:queue m))]
+    (if (and chosen (not pending?))
+      (let [m (update m :seq inc)]
+        (update m :queue conj {:event-id (facts/next-id facts*) :target-node-id node-id
+                               :event-type (:on chosen)
+                               :payload {:auto true :source-node-id node-id :source-node-type (:node-type node)}
+                               :causation-id (:event-id ev) :seq (:seq m) :attempts 0}))
+      m)))
 
 ;; --- validation, mirroring validate-plan-against-artifact! ----------------------------------
 
@@ -188,7 +221,9 @@
               (if (seq deltas)
                 (update-in m [:nodes (:node-id parent) :local-data] patch/apply-patch deltas)
                 m))
-            m)]
+            m)
+        m (fire-auto m (:node-id node) ev facts*)
+        m (reduce (fn [m {:keys [node-id]}] (fire-auto m node-id ev facts*)) m (:child p))]
     [m {:outcome :transitioned :node-id (:node-id node) :from-state (:local-state node) :to-state to-state}]))
 
 (defn process-event
@@ -205,7 +240,9 @@
            {:outcome :rejected :reason "no target node for event"})]
 
       :else
-      (let [t (compiler/transition-for specs (:node-type target) (:local-state target) (:event-type ev))]
+      (let [t (if (true? (get-in ev [:payload :auto]))
+                (decide-auto m target)
+                (compiler/transition-for specs (:node-type target) (:local-state target) (:event-type ev)))]
         (cond
           (nil? t)
           [m (if (ignorable? m ev source-type)
@@ -228,12 +265,13 @@
                    {:outcome :ignored :node-id (:node-id target) :blocked-by failures}
                    {:outcome :rejected :blocked-by failures})]
               (try
-                (let [handler (or (get handlers (:handler t))
-                                  (throw (ex-info "missing handler" {:type :missing-handler})))
+                (let [handler (if-let [h (:handler t)]
+                                (or (get handlers h) (throw (ex-info "missing handler" {:type :missing-handler})))
+                                (fn [_ _] (plan/state (plan/plan) (:to t))))
                       facts* (facts/facts (Instant/now) (:event-id ev))
                       p (-> (handler (assoc ctx :facts facts* :event ev) ev)
                             plan/validate!
-                            (assoc :handler (:handler t)))
+                            (assoc :handler (or (:handler t) 'kernel/move)))
                       _ (validate-plan! m target t p)
                       _ (when-not (parent-allows? specs parent (:node-type target) (:state p))
                           (throw (ex-info "child state not allowed" {:type :child-state-not-allowed})))]

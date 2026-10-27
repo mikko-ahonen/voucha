@@ -184,14 +184,14 @@
   ;; while its batch is actively paying (BATCH_PAYING). Its sibling not yet being
   ;; screened, the batch is still preparing, so the hierarchy forbids the pay.
   (new-tree! 2)
-  (set-state! "B1" "BATCH_PREPARING")
+  (set-state! "B1" "BATCH_SCREENING")
   (ready! "TX0")
   (is (= "TX_SCREENED" (state-of "TX0")))
-  (is (= "BATCH_PREPARING" (state-of "B1")) "one of two transactions screened: the batch waits")
+  (is (= "BATCH_SCREENING" (state-of "B1")) "one of two transactions screened: the batch waits")
 
   (let [[outcome] (send! "TX0" "TransactionPayCommanded")]
     (is (= :rejected (:outcome outcome)))
-    (is (re-find #"parent is BATCH_PREPARING, must be one of BATCH_PAYING" (:reason outcome)))
+    (is (re-find #"parent is BATCH_SCREENING, must be one of BATCH_PAYING, BATCH_PAY_TRANSACTIONS" (:reason outcome)))
     (is (= "TX_SCREENED" (state-of "TX0")) "the transaction did not move"))
 
   (testing "once the batch is paying, the same event succeeds"
@@ -228,7 +228,7 @@
       (is (= :rejected (:outcome outcome)))
       (is (= 2 (count (:blocked-by outcome)))
           "an operator asking why a node is stuck sees all blocking rules, not just the first")
-      (is (re-find #"parent is BATCH_NEW, must be one of BATCH_PAYING" (:reason outcome)))
+      (is (re-find #"parent is BATCH_NEW, must be one of BATCH_PAYING, BATCH_PAY_TRANSACTIONS" (:reason outcome)))
       (is (re-find #"File ancestor is FILE_NEW, must be one of FILE_COMPLETED" (:reason outcome))))))
 
 (deftest an-attempt-cannot-run-under-a-failed-transaction
@@ -254,16 +254,16 @@
 
 (deftest child-completion-bubbles-and-updates-parent-counters
   (new-tree! 3)
-  (set-state! "B1" "BATCH_PREPARING")
+  (set-state! "B1" "BATCH_SCREENING")
 
   (ready! "TX0")
   (is (= 1 (get-in (data-of "B1") [:counters :tx-ready])))
-  (is (= "BATCH_PREPARING" (state-of "B1"))
+  (is (= "BATCH_SCREENING" (state-of "B1"))
       "the batch waits: one of three transactions is screened")
 
   (ready! "TX1")
   (is (= 2 (get-in (data-of "B1") [:counters :tx-ready])))
-  (is (= "BATCH_PREPARING" (state-of "B1")))
+  (is (= "BATCH_SCREENING" (state-of "B1")))
 
   (ready! "TX2")
   (is (= 3 (get-in (data-of "B1") [:counters :tx-ready])))
@@ -290,16 +290,19 @@
     (is (= 1 (+ (:tx-ready counters 0) (:tx-paid counters 0) (:tx-failed counters 0)))
         "exactly one child is accounted for, not two")))
 
-(deftest an-aggregating-event-that-does-not-satisfy-its-constraint-is-not-an-error
+(deftest a-child-settling-before-its-siblings-makes-the-parent-decide-and-wait-again
+  ;; The batch is a decision state and a waiting state: one of two transactions
+  ;; screened brings it back to decide, and the declared rule, not handler code,
+  ;; sends it back to wait. Nothing is rejected and nothing is ignored.
   (new-tree! 2)
-  (set-state! "B1" "BATCH_PREPARING")
-  (let [outcomes (ready! "TX0")
-        bubble (last outcomes)]
-    (is (= :ignored (:outcome bubble))
-        "a batch that is not yet fully screened waits; that is progress, not a rejection")
-    (is (seq (:blocked-by bubble)) "and it still explains what it is waiting for")
-    (is (= 1 (get-in (data-of "B1") [:counters :tx-ready]))
-        "the counter advanced even though the parent transition did not")))
+  (set-state! "B1" "BATCH_SCREENING")
+  (let [outcomes (ready! "TX0")]
+    (is (every? #(= :transitioned (:outcome %)) outcomes) (pr-str (map :outcome outcomes)))
+    (is (= "BATCH_SCREENING" (state-of "B1")) "decided: still pending, so it waits again")
+    (is (= 1 (get-in (data-of "B1") [:counters :tx-ready])))
+    (is (some #(= "ScreeningPending" (:event_type %))
+              (db/in-tx [tx *ds*] (db/execute! tx ["SELECT event_type FROM event_log WHERE target_node_id = 'B1'"])))
+        "the decision was raised by the kernel from the rules")))
 
 (deftest a-file-completes-only-when-every-batch-is-terminal
   (install-artifact!)
@@ -308,18 +311,18 @@
       (kernel/create-tree! tx {:tree-id "T" :artifact-id aid :root-node-id "F1" :root-node-type "File"})
       (kernel/add-child! tx {:tree-id "T" :parent-node-id "F1" :node-id "B1" :node-type "Batch"})
       (kernel/add-child! tx {:tree-id "T" :parent-node-id "F1" :node-id "B2" :node-type "Batch"})))
-  (set-state! "F1" "PROCESSING_BATCHES")
+  (set-state! "F1" "FILE_PROCESS_BATCH")
 
   ;; An empty batch validates, has nothing to prepare, and settles straight to
   ;; BATCH_COMPLETED, bubbling BatchSettled up to the file.
   (send! "B1" "BatchStartCommanded" {:transactions []})
   (is (= "BATCH_COMPLETED" (state-of "B1")))
-  (is (= "PROCESSING_BATCHES" (state-of "F1")) "one batch terminal, one still open")
+  (is (= "FILE_PROCESS_BATCH" (state-of "F1")) "one batch terminal, one still open")
   (is (= 1 (get-in (data-of "F1") [:counters :batches-completed])))
 
   (send! "B2" "BatchStartCommanded" {:transactions []})
-  (is (= "WRITING_RESULT_FILE" (state-of "F1"))
-      "both batches terminal, so the file leaves PROCESSING_BATCHES")
+  (is (= "FILE_BATCHES_PROCESSED" (state-of "F1"))
+      "both batches terminal, so the file leaves FILE_PROCESS_BATCH")
   (send! "F1" "ResultFileWritten")
   (is (= "FILE_COMPLETED" (state-of "F1")) "and then finalizes"))
 
@@ -481,7 +484,7 @@
     ;; Transaction effect is aborted, and nothing it planned lands.
     (let [bad (assoc runtime :handlers
                      (assoc handlers 'file/start-batches
-                            (fn [_ _] (-> (plan/plan) (plan/state "PROCESSING_BATCHES")
+                            (fn [_ _] (-> (plan/plan) (plan/state "FILE_PROCESS_BATCH")
                                           (plan/call "screening.check" {})))))]
       (db/in-tx [tx *ds*]
         (kernel/submit-event! tx {:event-id "illegal-effect" :tree-id "T" :target-node-id "F1"

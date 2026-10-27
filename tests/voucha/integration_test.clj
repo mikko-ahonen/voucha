@@ -110,7 +110,7 @@
         txns (mapv (fn [id] {:tx-id id :amount 100 :payment-type "SCT"}) tx-ids)]
     (receive-file! [{:batch-id "B1" :transactions txns}])
     (kernel/drain! *ds* r)              ; F1 -> WRITING_RECEIVE_FILE
-    (send! r "F1" "ReceiveFileWritten") ; F1 -> PROCESSING_BATCHES, B1 validates and prepares;
+    (send! r "F1" "ReceiveFileWritten") ; F1 -> FILE_PROCESS_BATCH, B1 validates and prepares;
     tx-ids))                            ; children cascade to TX_SCREENING
 
 ;; --- concurrency -------------------------------------------------------------------
@@ -177,7 +177,7 @@
     (receive-file! [{:batch-id "B1" :transactions [{:tx-id "TX0" :amount 100 :payment-type "SCT"}]}])
     (kernel/drain! *ds* r)          ; F1 -> WRITING_RECEIVE_FILE
     (dispatcher/run-once! *ds* r)   ; file.writeReceive completes
-    (kernel/drain! *ds* r)          ; F1 -> PROCESSING_BATCHES, B1 prepares, TX0 -> TX_SCREENING
+    (kernel/drain! *ds* r)          ; F1 -> FILE_PROCESS_BATCH, B1 prepares, TX0 -> TX_SCREENING
     (is (= "TX_SCREENING_CHECKING" (state-of "TX0")))
 
     (mapv deref (repeatedly 4 #(future (dispatcher/dispatch-once! *ds* r))))
@@ -213,8 +213,8 @@
     (receive-file! [{:batch-id "B1" :transactions [{:tx-id "TX0" :amount 100 :payment-type "SCT"}]}])
     (kernel/drain! *ds* r)          ; F1 -> WRITING_RECEIVE_FILE (store intent created)
     (dispatcher/run-once! *ds* r)   ; the receive-file write commits
-    (kernel/drain! *ds* r)          ; F1 -> PROCESSING_BATCHES
-    (is (= "PROCESSING_BATCHES" (state-of "F1")))
+    (kernel/drain! *ds* r)          ; F1 -> FILE_PROCESS_BATCH
+    (is (= "FILE_PROCESS_BATCH" (state-of "F1")))
     (is (= 1 (count (fake/writes store))))
 
     (testing "a fresh runtime resumes without redoing completed work"
@@ -223,7 +223,7 @@
         (dispatcher/run-once! *ds* r2)
         (dispatcher/run-once! *ds* r2)
         (is (= 1 (count (fake/writes store))) "the store effect was not rewritten")
-        (is (= "PROCESSING_BATCHES" (state-of "F1")) "and the file did not move backwards")))))
+        (is (= "FILE_PROCESS_BATCH" (state-of "F1")) "and the file did not move backwards")))))
 
 (deftest an-interrupted-drain-leaves-no-partial-transition
   (let [r (rt)

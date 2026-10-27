@@ -185,7 +185,7 @@ state, an event and two transitions to the domain layer:
    [{:node-type "File" :from "WRITING_RECEIVE_FILE" :on "FileApprovalRequired"
      :to "FILE_AWAITING_APPROVAL" :handler 'file/hold-for-approval}
     {:node-type "File" :from "FILE_AWAITING_APPROVAL" :on "FileApproved"
-     :to "PROCESSING_BATCHES" :handler 'file/start-batches}]})
+     :to "FILE_PROCESS_BATCHES" :handler 'file/start-batches}]})
 ```
 
 Write `file/hold-for-approval`, register it in the handlers map, and run the tests. If you

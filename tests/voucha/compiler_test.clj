@@ -258,7 +258,7 @@
     (testing "a transaction cannot pay unless its batch is actively paying (design 14)"
       (let [t (compiler/transition-for specs "Transaction" "TX_SCREENED" "TransactionPayCommanded")]
         (is (= [{:constraint :parent-state
-                 :allowed ["BATCH_PAYING"]}]
+                 :allowed ["BATCH_PAY_TRANSACTIONS" "BATCH_PAYING"]}]
                (:requires t)))))
 
     (testing "a batch cannot complete while a transaction is still paying (design 14, 16)"
@@ -268,7 +268,7 @@
                           "TX_PAYING_ATTEMPTING"))))
 
     (testing "a file cannot complete unless all batches are terminal (design 17)"
-      (let [t (compiler/transition-for specs "File" "PROCESSING_BATCHES" "BatchSettled")]
+      (let [t (compiler/transition-for specs "File" "FILE_PROCESS_BATCHES" "AllBatchesProcessed")]
         (is (= [{:constraint :counters-cover-children
                  :counters [:batches-completed :batches-rejected]}]
                (:requires t)))))
@@ -314,7 +314,7 @@
                 [{:node-type "File" :from "WRITING_RECEIVE_FILE" :on "FileApprovalRequired"
                   :to "FILE_AWAITING_APPROVAL" :handler 'file/hold-for-approval}
                  {:node-type "File" :from "FILE_AWAITING_APPROVAL" :on "FileApproved"
-                  :to "PROCESSING_BATCHES" :handler 'file/start-batches}]}
+                  :to "FILE_PROCESS_BATCH" :handler 'file/start-batches}]}
         d (profile/derive-definition fbt/definition domain)]
     (is (empty? (compiler/validate d)) (compiler/explain (compiler/validate d)))
     (is (contains? (set (get-in d [:node-types "File" :states])) "FILE_NEW") "the profile's states survive")

@@ -16,8 +16,8 @@ learns what its children are doing through counters the platform maintains, neve
 them.
 
 ```
-File        FILE_NEW → WRITING_RECEIVE_FILE → PROCESSING_BATCHES → WRITING_RESULT_FILE → FILE_COMPLETED
- └ Batch    BATCH_NEW → BATCH_VALIDATING → BATCH_PREPARING → BATCH_PAYING → BATCH_COMPLETED
+File        FILE_NEW → WRITING_RECEIVE_FILE → FILE_PROCESS_BATCHES ⇄ FILE_PROCESS_BATCH → FILE_BATCHES_PROCESSED → FILE_COMPLETED
+ └ Batch    BATCH_NEW → BATCH_VALIDATING → BATCH_SCREEN_TRANSACTIONS ⇄ BATCH_SCREENING → … → BATCH_COMPLETED
     └ Transaction  TX_NEW → … → TX_SCREENED → TX_PAYING → TX_COMPLETED
        └ Attempt   ATTEMPT_NEW → ATTEMPT_DEBITING → … → ATTEMPT_SUCCEEDED
 ```
@@ -127,11 +127,16 @@ A node type declares **counters** over its children: "the number of transactions
 parent's counters inside the child's transaction. Counters track current membership, so a child
 that leaves a counted state decrements it.
 
-A parent's transition can then require an aggregation rule, for instance that the counters for
-"paid" and "failed" together cover every child. The rule is evaluated against the counters, in
-one row read, however many children there are. A child that reaches a state its parent is
-waiting on bubbles an event upward; if the rule is not yet satisfied the event is ignored, and
-the last child's event is the one that moves the parent.
+The question "are all the children done?" is then a **decision state**. Its outgoing
+transitions are marked `:auto`: they fire on entering the state, the first whose rules hold,
+and the rules are aggregation rules over the counters, for instance that the counters for
+"paid" and "failed" together cover every child. If they do not hold yet, a last auto transition
+with no rules takes the parent to the state in which the children run. A child that reaches a
+state its parent cares about bubbles an event upward, and that event brings the parent back to
+the decision state to decide again. Each decision is one row read, however many children there
+are, and it is taken by the kernel from the declared rules, never by a check in handler code. A
+parent with no children, or whose children have all already finished, passes through the
+decision at once.
 
 Hierarchy rules work downward too. A transition can require its parent to be in one of some
 states, or an ancestor not to be in a failed state. That is what stops a late callback from

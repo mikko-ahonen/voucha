@@ -132,3 +132,14 @@
   (mapv ->event
         (db/execute! conn ["SELECT * FROM event_log WHERE status = ? AND tree_id = ?
                             ORDER BY received_at" status-parked tree-id])))
+
+(defn pending-auto?
+  "Is a kernel-raised decision request already waiting for this node, other
+  than the event being processed right now? One is enough: when processed it
+  decides from the current state and counters."
+  [conn tree-id node-id current-event-id]
+  (some? (db/execute-one! conn ["SELECT 1 AS one FROM event_log
+                                  WHERE tree_id = ? AND target_node_id = ? AND status = ?
+                                    AND event_id <> ?
+                                    AND (payload->>'auto') = 'true'
+                                  LIMIT 1" tree-id node-id status-received current-event-id])))

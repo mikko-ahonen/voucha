@@ -176,12 +176,12 @@
   (let [rt {:handlers app/handlers :event {:max-attempts 3}}]
     (submit! rt approver)
     (is (= "WRITING_RECEIVE_FILE" (state-of "F1")))
-    ;; File WRITING_RECEIVE_FILE --ReceiveFileWritten--> PROCESSING_BATCHES declares no policy.
+    ;; File WRITING_RECEIVE_FILE --ReceiveFileWritten--> FILE_PROCESS_BATCH declares no policy.
     (db/in-tx [tx *ds*]
       (kernel/submit-event! tx {:event-id "anon:written" :tree-id "T" :target-node-id "F1"
                                 :event-type "ReceiveFileWritten"}))
     (kernel/drain! *ds* rt)
-    (is (= "WRITING_RESULT_FILE" (state-of "F1"))
+    (is (= "FILE_BATCHES_PROCESSED" (state-of "F1"))
         "an unguarded transition needs no actor (the empty file then moves itself on)")))
 
 ;; --- the compiler pins and validates the declaration --------------------------

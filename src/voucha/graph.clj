@@ -81,11 +81,12 @@
         (:routing specs)))
 
 (defn- transition-label
-  [{:keys [on effects requires emit]} bubbling]
-  (str on
-       (when (seq effects) (str " / " (str/join ", " effects)))
-       (when-let [up (seq (filter bubbling emit))] (str " ^" (str/join " ^" up)))
-       (when (seq requires) " (guarded)")))
+  [{:keys [on effects requires emit auto]} bubbling]
+  (let [marks (cond-> [] auto (conj "auto") (seq requires) (conj "guarded"))]
+    (str on
+         (when (seq effects) (str " / " (str/join ", " effects)))
+         (when-let [up (seq (filter bubbling emit))] (str " ^" (str/join " ^" up)))
+         (when (seq marks) (str " (" (str/join ", " marks) ")")))))
 
 (defn- label-for
   "A state's label is its id, exactly as the definition names it: the level is
@@ -115,13 +116,21 @@
   (distinct (map (fn [t] (-> t
                              (assoc :from (or (:from-composite t) (:from t))
                                     :to (or (:to-composite t) (:to t)))
-                             (select-keys [:from :to :on :effects :requires :emit])))
+                             (select-keys [:from :to :on :effects :requires :emit :auto])))
                  (filter #(= nt (:node-type %)) (:transitions specs)))))
 
+(declare host-state*)
+
 (defn- host-state
-  "The parent state in which children of `child` live: the innermost state that
-  contains every parent transition consuming an event the child bubbles up.
-  Nil when the definition gives no such hint."
+  "The parent state in which children of `child` live: what the node type's
+  :hosts declares, or else the innermost state that contains every parent
+  transition consuming an event the child bubbles up. Nil when the definition
+  gives no such hint."
+  [specs parent child anc]
+  (or (get-in specs [:node-types parent :hosts child])
+      (host-state* specs parent child anc)))
+
+(defn- host-state*
   [specs parent child anc]
   (let [events (into #{} (comp (filter #(and (= child (:from-node-type %)) (= parent (:to-node-type %))))
                                (map :event))

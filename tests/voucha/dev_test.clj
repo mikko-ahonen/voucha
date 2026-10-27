@@ -140,7 +140,7 @@
                                        :transactions [{:tx-id "ST1" :amount 100 :payment-type "INST"}]}]}})
 
   (testing "the fake store adapter completes the store effect and the node resumes"
-    (is (= "PROCESSING_BATCHES" (await-state "sim-tree" "F2" "PROCESSING_BATCHES"))
+    (is (= "FILE_PROCESS_BATCH" (await-state "sim-tree" "F2" "FILE_PROCESS_BATCH"))
         "the dispatcher worker ran the fake receive-file store and its event drove the node"))
 
   (testing "the fake instant rail stops at its dispatch, as its declared lifecycle says"
@@ -166,7 +166,7 @@
   (testing "GET /chain projects the profile's chain view over the finished batch"
     (is (= "BATCH_COMPLETED" (await-state "sim-tree" "SB1" "BATCH_COMPLETED")))
     (let [{:keys [body]} (GET "/chain/sim-tree/BatchChain/SB1")]
-      (is (= ["Validate" "Prepare" "Pay"]
+      (is (= ["Validate" "Screen" "Pay"]
              (mapv :name (:steps body))))
       (is (every? #(= "complete" (:status %)) (:steps body))))))
 

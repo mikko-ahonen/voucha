@@ -17,10 +17,10 @@
   {"OrderChain"
    {:node-type "Order"
     :steps [{:name "Validate" :active-states ["ORDER_NEW" "ORDER_VALIDATING"]
-             :complete-states ["ORDER_RESERVING" "ORDER_DECIDING" "ORDER_CHARGING" "ORDER_SHIPPING"
+             :complete-states ["ORDER_RESERVE_ITEMS" "ORDER_RESERVING" "ORDER_CHARGING" "ORDER_SHIPPING"
                                "ORDER_RELEASING" "ORDER_COMPLETED" "ORDER_CANCELLED" "ORDER_SHIPPING_FAILED"]
              :failed-states ["ORDER_REJECTED"]}
-            {:name "Reserve" :active-states ["ORDER_RESERVING" "ORDER_DECIDING"]
+            {:name "Reserve" :active-states ["ORDER_RESERVE_ITEMS" "ORDER_RESERVING"]
              :complete-states ["ORDER_CHARGING" "ORDER_SHIPPING" "ORDER_COMPLETED" "ORDER_SHIPPING_FAILED"]
              :failed-states ["ORDER_RELEASING" "ORDER_CANCELLED"]
              :progress-counters [:items-reserved :items-unavailable]}

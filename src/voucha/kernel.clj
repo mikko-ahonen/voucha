@@ -398,9 +398,58 @@
 (defn- ignorable?
   "Aggregating routes advance the parent only when its constraints are met. A
   batch that is not yet fully enriched simply does not move when one of its
-  transactions finishes; that is progress, not an error."
+  transactions finishes; that is progress, not an error. An event the kernel
+  itself raised for an auto transition is ignorable too: the node may already
+  have moved on by the time it is processed."
   [specs ev source-node-type]
-  (= :ignore (:on-unsatisfied (compiler/routing-rule specs (:event-type ev) source-node-type))))
+  (or (true? (get-in ev [:payload :auto]))
+      (= :ignore (:on-unsatisfied (compiler/routing-rule specs (:event-type ev) source-node-type)))))
+
+(def ^:private default-handler-name "kernel/move")
+
+(defn- handler-for
+  "The registered handler for a transition, or, for one that declares none and
+  therefore only moves the node, the kernel's own."
+  [handlers t]
+  (if-let [h (:handler t)]
+    (or (get handlers h)
+        (throw (ex-info (format "No handler registered for %s" h)
+                        {:type ::missing-handler :handler h})))
+    (fn [_ctx _ev] (plan/state (plan/plan) (:to t)))))
+
+(defn- auto-event? [ev] (true? (get-in ev [:payload :auto])))
+
+(defn- decide-auto
+  "The auto transition a node takes now, if any: the first out of its current
+  state whose rules hold, evaluated against freshly loaded, locked context."
+  [conn specs node]
+  (let [candidates (compiler/auto-transitions specs (:node-type node) (:local-state node))]
+    (when (seq candidates)
+      (let [ctx (load-context conn specs node {:requires (vec (mapcat :requires candidates))
+                                               :from (:local-state node) :to (:local-state node)})]
+        (first (filter #(:ok? (constraint/evaluate-all (:requires %) ctx)) candidates))))))
+
+(defn- fire-auto!
+  "A state's auto transitions fire on entry: if the first whose rules hold is
+  found, an event is raised at the node, inside this same transaction, to be
+  processed like any other. The event is a request to decide, not the decision:
+  when it is processed the rules are evaluated again, against whatever the
+  counters say by then, so a decision that went stale while queued is simply
+  re-taken. Only one such event is kept pending per node."
+  [conn specs tree-id node-id ev facts*]
+  (let [node (node/fetch conn tree-id node-id)]
+    (when-let [chosen (decide-auto conn specs node)]
+      (when-not (event/pending-auto? conn tree-id node-id (:event-id ev))
+        (event/insert! conn {:event-id (facts/next-id facts*)
+                             :tree-id tree-id
+                             :target-node-id node-id
+                             :event-type (:on chosen)
+                             :artifact-id (:artifact-id ev)
+                             :causation-id (:event-id ev)
+                             :correlation-key node-id
+                             :payload {:auto true
+                                       :source-node-id node-id
+                                       :source-node-type (:node-type node)}})))))
 
 ;; --- public API --------------------------------------------------------------
 
@@ -443,7 +492,11 @@
             {:outcome :rejected :reason "no target node for event"}))
 
       :else
-      (let [t (compiler/transition-for specs (:node-type target) (:local-state target) (:event-type ev))]
+      (let [t (if (auto-event? ev)
+                ;; Decide now, from the current state and counters: the event
+                ;; named a choice that may have gone stale while it waited.
+                (decide-auto conn specs target)
+                (compiler/transition-for specs (:node-type target) (:local-state target) (:event-type ev)))]
         (cond
           (nil? t)
           (if (ignorable? specs ev source-type)
@@ -484,17 +537,14 @@
                   (do (event/mark-rejected! conn event-id reason)
                       {:outcome :rejected :reason reason :blocked-by failures})))
 
-              (let [handler (get handlers (:handler t))
-                    _ (when-not handler
-                        (throw (ex-info (format "No handler registered for %s" (:handler t))
-                                        {:type ::missing-handler :handler (:handler t)})))
+              (let [handler (handler-for handlers t)
                     ;; Before-transition seam: may rewrite the input the handler sees.
                     {ctx* :ctx ev* :event} (intercept/hit! :transition/before-handler
                                                            {:ctx (assoc ctx :facts facts* :event ev)
                                                             :event ev})
                     p0 (-> (handler ctx* ev*)
                            plan/validate!
-                           (assoc :handler (:handler t)))
+                           (assoc :handler (or (:handler t) (symbol default-handler-name))))
                     ;; After-transition seam: may rewrite the plan before it is
                     ;; validated against the artifact, so a rewritten plan is still
                     ;; held to every artifact rule.
@@ -508,6 +558,11 @@
                                                 (:node-type target) (:state p))
                                         {:type ::child-state-not-allowed})))
                     result (persist-plan! conn specs target (:parent ctx) ev facts* p read-set)
+                    ;; The state just entered, and each child just created, may have
+                    ;; an auto transition whose rules now hold.
+                    _ (fire-auto! conn specs (:tree-id target) (:node-id target) ev facts*)
+                    _ (doseq [{:keys [node-id]} (:child p)]
+                        (fire-auto! conn specs (:tree-id target) node-id ev facts*))
                     ;; Before-commit seam: everything is written but the transaction
                     ;; has not returned. Crashing here rolls the whole thing back.
                     ;; `:conn` is the transaction connection: an Observe hook may

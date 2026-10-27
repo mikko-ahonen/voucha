@@ -85,7 +85,7 @@
   ;; be TX_PAYING (design 14, 16). Neither ATTEMPT_NEW nor ATTEMPT_DEBITING is a
   ;; counted state, so the incidental parent CAS in `update-parent-counters!`
   ;; never fires and nothing else protects the read.
-  (given-nodes! [{:id "F1" :type "File" :state "PROCESSING_BATCHES"}
+  (given-nodes! [{:id "F1" :type "File" :state "FILE_PROCESS_BATCH"}
                  {:id "B1" :type "Batch" :state "BATCH_PAYING" :parent "F1"}
                  {:id "TX0" :type "Transaction" :state "TX_PAYING_ATTEMPTING" :parent "B1"}
                  {:id "A1" :type "Attempt" :state "ATTEMPT_NEW" :parent "TX0"}])
@@ -129,8 +129,8 @@
   ;; TX_NEW -> TX_VALIDATING` reads its Batch (every transition does, for the
   ;; child-state allowance in design 16) but writes none of its counters. Two such
   ;; siblings must be able to sit inside their transitions at the same moment.
-  (given-nodes! [{:id "F1" :type "File" :state "PROCESSING_BATCHES"}
-                 {:id "B1" :type "Batch" :state "BATCH_PREPARING" :parent "F1"}
+  (given-nodes! [{:id "F1" :type "File" :state "FILE_PROCESS_BATCH"}
+                 {:id "B1" :type "Batch" :state "BATCH_SCREENING" :parent "F1"}
                  {:id "TX0" :type "Transaction" :state "TX_NEW" :parent "B1"}
                  {:id "TX1" :type "Transaction" :state "TX_NEW" :parent "B1"}])
   (submit! "ev-0" "TX0" "TransactionStartCommanded")

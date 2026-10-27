@@ -4,18 +4,30 @@ state "File" as File #F2F4F8 {
   state "FILE_NEW" as FILE_NEW #F2F4F8
   [*] --> FILE_NEW
   state "WRITING_RECEIVE_FILE" as WRITING_RECEIVE_FILE #F2F4F8
-  state "PROCESSING_BATCHES" as PROCESSING_BATCHES #F2F4F8 {
+  state "FILE_PROCESS_BATCHES" as FILE_PROCESS_BATCHES #F2F4F8
+  state "FILE_PROCESS_BATCH" as FILE_PROCESS_BATCH #F2F4F8 {
     state " " as Batch_start <<start>>
     state " " as Batch_end <<end>>
     state "BATCH_NEW" as BATCH_NEW #DDE9FF
     Batch_start --> BATCH_NEW
     state "BATCH_VALIDATING" as BATCH_VALIDATING #DDE9FF
     state "BATCH_PROCESSING" as BATCH_PROCESSING #DDE9FF {
-      [*] --> BATCH_PREPARING
-      state "BATCH_PREPARING" as BATCH_PREPARING #DDE9FF
+      [*] --> BATCH_SCREEN_TRANSACTIONS
+      state "BATCH_SCREEN_TRANSACTIONS" as BATCH_SCREEN_TRANSACTIONS #DDE9FF
+      state "BATCH_SCREENING" as BATCH_SCREENING #DDE9FF
+      state "BATCH_PAY_TRANSACTIONS" as BATCH_PAY_TRANSACTIONS #DDE9FF
       state "BATCH_PAYING" as BATCH_PAYING #DDE9FF
-      BATCH_PREPARING --> BATCH_PAYING : TransactionFailedSettled (guarded)
-      BATCH_PREPARING --> BATCH_PAYING : TransactionReady (guarded)
+      BATCH_SCREEN_TRANSACTIONS --> BATCH_SCREEN_TRANSACTIONS : TransactionFailedSettled
+      BATCH_SCREEN_TRANSACTIONS --> BATCH_SCREEN_TRANSACTIONS : TransactionReady
+      BATCH_SCREEN_TRANSACTIONS --> BATCH_SCREENING : ScreeningPending (auto)
+      BATCH_SCREEN_TRANSACTIONS --> BATCH_PAY_TRANSACTIONS : AllTransactionsScreened (auto, guarded)
+      BATCH_SCREENING --> BATCH_SCREEN_TRANSACTIONS : TransactionFailedSettled
+      BATCH_SCREENING --> BATCH_SCREEN_TRANSACTIONS : TransactionReady
+      BATCH_PAY_TRANSACTIONS --> BATCH_PAY_TRANSACTIONS : TransactionFailedSettled
+      BATCH_PAY_TRANSACTIONS --> BATCH_PAY_TRANSACTIONS : TransactionPaid
+      BATCH_PAY_TRANSACTIONS --> BATCH_PAYING : PaymentsPending (auto)
+      BATCH_PAYING --> BATCH_PAY_TRANSACTIONS : TransactionFailedSettled
+      BATCH_PAYING --> BATCH_PAY_TRANSACTIONS : TransactionPaid
       state " " as Transaction_start <<start>>
       state " " as Transaction_end <<end>>
       state "TX_NEW" as TX_NEW #DDF3E1
@@ -86,21 +98,21 @@ state "File" as File #F2F4F8 {
     BATCH_NEW --> BATCH_VALIDATING : BatchStartCommanded (guarded)
     BATCH_VALIDATING --> BATCH_PROCESSING : BatchValidated
     BATCH_VALIDATING --> BATCH_REJECTED : BatchRejected ^BatchSettled
-    BATCH_PROCESSING --> BATCH_COMPLETED : BatchNoPendingWork ^BatchSettled
-    BATCH_PAYING --> BATCH_COMPLETED : TransactionFailedSettled ^BatchSettled (guarded)
-    BATCH_PAYING --> BATCH_COMPLETED : TransactionPaid ^BatchSettled (guarded)
+    BATCH_PAY_TRANSACTIONS --> BATCH_COMPLETED : AllTransactionsSettled ^BatchSettled (auto, guarded)
   }
-  state "WRITING_RESULT_FILE" as WRITING_RESULT_FILE #F2F4F8
+  state "FILE_BATCHES_PROCESSED" as FILE_BATCHES_PROCESSED #F2F4F8
   state "FILE_COMPLETED" as FILE_COMPLETED #F2F4F8
   FILE_COMPLETED --> [*]
   state "FILE_PERMANENT_FAILURE" as FILE_PERMANENT_FAILURE #F2F4F8
   FILE_PERMANENT_FAILURE --> [*]
   FILE_NEW --> WRITING_RECEIVE_FILE : FileReceived / file.writeReceive
-  WRITING_RECEIVE_FILE --> PROCESSING_BATCHES : ReceiveFileWritten
+  WRITING_RECEIVE_FILE --> FILE_PROCESS_BATCHES : ReceiveFileWritten
   WRITING_RECEIVE_FILE --> FILE_PERMANENT_FAILURE : ReceiveFileWriteFailed
-  PROCESSING_BATCHES --> WRITING_RESULT_FILE : BatchSettled / file.writeResult (guarded)
-  PROCESSING_BATCHES --> WRITING_RESULT_FILE : FileNoPendingWork / file.writeResult
-  WRITING_RESULT_FILE --> FILE_COMPLETED : ResultFileWritten
-  WRITING_RESULT_FILE --> FILE_PERMANENT_FAILURE : ResultFileWriteFailed
+  FILE_PROCESS_BATCHES --> FILE_PROCESS_BATCHES : BatchSettled
+  FILE_PROCESS_BATCHES --> FILE_PROCESS_BATCH : BatchesPending (auto)
+  FILE_PROCESS_BATCHES --> FILE_BATCHES_PROCESSED : AllBatchesProcessed / file.writeResult (auto, guarded)
+  FILE_PROCESS_BATCH --> FILE_PROCESS_BATCHES : BatchSettled
+  FILE_BATCHES_PROCESSED --> FILE_COMPLETED : ResultFileWritten
+  FILE_BATCHES_PROCESSED --> FILE_PERMANENT_FAILURE : ResultFileWriteFailed
 }
 @enduml

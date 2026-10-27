@@ -135,7 +135,7 @@
       (kernel/drain! *ds* r))
 
     (testing "a Java transition creates child nodes and reads its own patch back"
-      (is (= "BATCH_PREPARING" (state-of "B1")) "the batch validated and the Java handler prepared it")
+      (is (= "BATCH_SCREENING" (state-of "B1")) "the batch validated, the Java handler prepared it, and the decision chose to wait")
       (is (= 1 (:validated-count (data-of "B1"))))
       (is (= 1 (:child-count (data-of "B1"))))
       (is (= "TX_NEW" (state-of "TX1"))))

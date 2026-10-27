@@ -41,7 +41,11 @@
                                               {:constraint :parent-state :forbidden (vec (.parentStateForbidden ann))})
     (seq (.countersCoverChildren ann)) (update :requires (fnil conj [])
                                                {:constraint :counters-cover-children
-                                                :counters (mapv keyword (.countersCoverChildren ann))})))
+                                                :counters (mapv keyword (.countersCoverChildren ann))})
+    (seq (.counter ann)) (update :requires (fnil conj [])
+                                 {:constraint :counter :counter (keyword (.counter ann))
+                                  :op (keyword (.counterOp ann)) :value (.counterValue ann)})
+    (.auto ann) (assoc :auto true)))
 
 (defn- annotated-methods
   [^Class klass]
@@ -108,7 +112,10 @@
                        (map (fn [[nt spec]]
                               [nt (-> (keywordize-keys (into {} spec))
                                       (update :counters
-                                              #(when % (into {} (map (fn [[k v]] [(keyword k) v])) %))))]))
+                                              #(when % (into {} (map (fn [[k v]] [(keyword k) v])) %)))
+                                      ;; child type names are strings, not keywords
+                                      (update :hosts
+                                              #(when % (into {} (map (fn [[k v]] [(name k) v])) %))))]))
                        (.nodeTypes b))
      :events (set (.events b))
      :effects (into {} (map (fn [[n spec]] [n (effect-spec->clj (into {} spec))])) (.effects b))

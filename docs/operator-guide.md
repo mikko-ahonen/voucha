@@ -19,7 +19,7 @@ voucha why t1 B1-T1
 B1-T1 is in TX_SCREENED
 cannot advance on any event
   blocked: TransactionPayCommanded -> TX_PAYING
-    - parent is BATCH_PREPARING, must be one of BATCH_PAYING
+    - parent is BATCH_SCREENING, must be one of BATCH_PAYING, BATCH_PAY_TRANSACTIONS
 ```
 
 The reason comes from the same rule evaluator the kernel runs, so it cannot drift from the rule

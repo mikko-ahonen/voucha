@@ -44,11 +44,18 @@
 
 ;; --- structural validation ---------------------------------------------------
 
+(defn- all-state-names
+  "Leaves and composites alike: a host may be a composite, which flattening
+  keeps only in :state-tree."
+  [{:keys [states state-tree]}]
+  (letfn [(names [tree] (mapcat #(if (map? %) (cons (:name %) (names (:states %))) [%]) tree))]
+    (set (names (or state-tree states)))))
+
 (defn- validate-node-types
   [d errors]
   (let [known (node-type-names d)]
     (reduce
-     (fn [errors [nt {:keys [may-contain states initial-state terminal-states failure-state counters]}]]
+     (fn [errors [nt {:keys [may-contain states initial-state terminal-states failure-state counters] :as spec}]]
        (let [states (set states)
              errors (reduce (fn [errors child]
                               (if (contains? known child)
@@ -72,6 +79,15 @@
                                 (err errors :unknown-state
                                      (format "Node type %s lists terminal state %s, which is not in :states." nt s))))
                             errors terminal-states)
+             errors (reduce (fn [errors [child host]]
+                              (cond-> errors
+                                (not (some #{child} may-contain))
+                                (err :unknown-node-type
+                                     (format "Node type %s hosts %s, which it may not contain." nt child))
+                                (not (contains? (all-state-names spec) host))
+                                (err :unknown-state
+                                     (format "Node type %s hosts %s in state %s, which it does not define." nt child host))))
+                            errors (:hosts spec))
              errors (if (contains? (set terminal-states) failure-state)
                       errors
                       (err errors :missing-failure-state
@@ -249,9 +265,11 @@
                  errors (if (contains? events on) errors
                             (err errors :unknown-event
                                  (format "%s: event %s is not declared in :events." where on)))
-                 errors (if handler errors
+                 ;; A transition that only moves the node needs no handler; the
+                 ;; kernel supplies one. Effects and awaits must come from a plan.
+                 errors (if (or handler (not (or (seq (:effects t)) (seq (:await t))))) errors
                           (err errors :missing-handler
-                               (format "%s: no :handler declared." where)))
+                               (format "%s: no :handler declared, but it creates effects or awaits an event." where)))
                  errors (reduce (fn [errors e]
                                   (if (contains? events e)
                                     errors
@@ -678,6 +696,13 @@
   (contains? (set (get-in specs [:node-types nt :terminal-states])) state))
 
 (defn effect-spec [specs effect-name] (get-in specs [:effects effect-name]))
+
+(defn auto-transitions
+  "Transitions that fire on entering `state`, in declared order. The first
+  whose rules hold is taken."
+  [specs node-type state]
+  (filter #(and (:auto %) (= node-type (:node-type %)) (= state (:from %)))
+          (:transitions specs)))
 
 (defn routing-rule
   [specs event-type from-node-type]

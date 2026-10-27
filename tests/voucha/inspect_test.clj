@@ -35,10 +35,10 @@
                                     "file.writeResult"  (fake/store-adapter)}}))
 
 ;; A transaction locally ready to pay (TX_SCREENED) under a batch that is not
-;; yet paying (BATCH_PREPARING): the design-62 hierarchy example.
+;; yet paying (BATCH_SCREENING): the design-62 hierarchy example.
 (def ^:private a-tree
-  [{:id "F1" :type "File" :state "PROCESSING_BATCHES"}
-   {:id "B1" :type "Batch" :state "BATCH_PREPARING" :parent "F1"}
+  [{:id "F1" :type "File" :state "FILE_PROCESS_BATCH"}
+   {:id "B1" :type "Batch" :state "BATCH_SCREENING" :parent "F1"}
    {:id "TX1" :type "Transaction" :state "TX_SCREENED" :parent "B1"}
    {:id "TX2" :type "Transaction" :state "TX_VALIDATING" :parent "B1"}])
 
@@ -50,7 +50,7 @@
   (-> (harness)
       (h/given-tree a-tree)
       (h/when-event "TX1" "TransactionPayCommanded")
-      (h/expect-rejected-transition #"parent is BATCH_PREPARING, must be one of")
+      (h/expect-rejected-transition #"parent is BATCH_SCREENING, must be one of")
       (h/expect-state "TX1" "TX_SCREENED")))
 
 (deftest harness-derives-parent-counters-from-the-given-tree
@@ -62,8 +62,8 @@
   ;; The other design-62 example: a transaction screens itself via an external
   ;; effect and awaits the answer.
   (-> (harness)
-      (h/given-tree [{:id "F1" :type "File" :state "PROCESSING_BATCHES"}
-                     {:id "B1" :type "Batch" :state "BATCH_PREPARING" :parent "F1"}
+      (h/given-tree [{:id "F1" :type "File" :state "FILE_PROCESS_BATCH"}
+                     {:id "B1" :type "Batch" :state "BATCH_SCREENING" :parent "F1"}
                      {:id "TX1" :type "Transaction" :state "TX_VALIDATED" :parent "B1"}])
       (h/when-event "TX1" "TransactionScreeningStart")
       (h/expect-transitioned)
@@ -73,8 +73,8 @@
 
 (deftest harness-runs-fake-dispatchers
   (-> (harness)
-      (h/given-tree [{:id "F1" :type "File" :state "PROCESSING_BATCHES"}
-                     {:id "B1" :type "Batch" :state "BATCH_PREPARING" :parent "F1"}
+      (h/given-tree [{:id "F1" :type "File" :state "FILE_PROCESS_BATCH"}
+                     {:id "B1" :type "Batch" :state "BATCH_SCREENING" :parent "F1"}
                      {:id "TX1" :type "Transaction" :state "TX_VALIDATED" :parent "B1"}])
       (h/when-event "TX1" "TransactionScreeningStart")
       (h/dispatch-effects!)
@@ -95,11 +95,11 @@
     (let [[blocked] (:blocked-transitions w)]
       (is (= "TransactionPayCommanded" (:event blocked)))
       (is (= "TX_PAYING_ATTEMPTING" (:to blocked)))
-      (is (re-find #"parent is BATCH_PREPARING" (first (:blocked-by blocked)))))))
+      (is (re-find #"parent is BATCH_SCREENING" (first (:blocked-by blocked)))))))
 
 (deftest allowed-next-events-reflects-the-live-hierarchy
   (-> (harness)
-      (h/given-tree [{:id "F1" :type "File" :state "PROCESSING_BATCHES"}
+      (h/given-tree [{:id "F1" :type "File" :state "FILE_PROCESS_BATCH"}
                      {:id "B1" :type "Batch" :state "BATCH_PAYING" :parent "F1"}
                      {:id "TX1" :type "Transaction" :state "TX_SCREENED" :parent "B1"}]))
   (is (= ["TransactionPayCommanded"]
@@ -108,8 +108,8 @@
 
 (deftest inspection-reports-outstanding-effects-and-their-external-ids
   (-> (harness)
-      (h/given-tree [{:id "F1" :type "File" :state "PROCESSING_BATCHES"}
-                     {:id "B1" :type "Batch" :state "BATCH_PREPARING" :parent "F1"}
+      (h/given-tree [{:id "F1" :type "File" :state "FILE_PROCESS_BATCH"}
+                     {:id "B1" :type "Batch" :state "BATCH_SCREENING" :parent "F1"}
                      {:id "TX1" :type "Transaction" :state "TX_VALIDATED" :parent "B1"}])
       (h/when-event "TX1" "TransactionScreeningStart"))
   (let [w (db/in-tx [tx *ds*] (inspect/why-stuck tx "test-tree" "TX1"))
@@ -119,7 +119,7 @@
 
 (deftest a-file-completes-and-is-reported-terminal
   (-> (harness)
-      (h/given-tree [{:id "F1" :type "File" :state "WRITING_RESULT_FILE"}])
+      (h/given-tree [{:id "F1" :type "File" :state "FILE_BATCHES_PROCESSED"}])
       (h/when-event "F1" "ResultFileWritten")
       (h/expect-state "F1" "FILE_COMPLETED"))
   (let [w (db/in-tx [tx *ds*] (inspect/why-stuck tx "test-tree" "F1"))]
@@ -128,10 +128,10 @@
 
 (deftest history-records-the-pinned-artifact-and-read-set
   (-> (harness)
-      (h/given-tree [{:id "F1" :type "File" :state "WRITING_RESULT_FILE"}])
+      (h/given-tree [{:id "F1" :type "File" :state "FILE_BATCHES_PROCESSED"}])
       (h/when-event "F1" "ResultFileWritten"))
   (let [[entry] (db/in-tx [tx *ds*] (inspect/history tx "test-tree" "F1"))]
-    (is (= "WRITING_RESULT_FILE" (:from-state entry)))
+    (is (= "FILE_BATCHES_PROCESSED" (:from-state entry)))
     (is (= "FILE_COMPLETED" (:to-state entry)))
     (is (string? (:artifact-id entry)))))
 
@@ -139,19 +139,19 @@
 
 (deftest chain-view-projects-profile-steps-over-the-tree
   (-> (harness)
-      (h/given-tree [{:id "B1" :type "Batch" :state "BATCH_PREPARING"}
+      (h/given-tree [{:id "B1" :type "Batch" :state "BATCH_SCREENING"}
                      {:id "TX1" :type "Transaction" :state "TX_SCREENED" :parent "B1"}
                      {:id "TX2" :type "Transaction" :state "TX_FAILED" :parent "B1"}
                      {:id "TX3" :type "Transaction" :state "TX_VALIDATING" :parent "B1"}]))
   (let [v (db/in-tx [tx *ds*] (inspect/chain-view tx "test-tree" "BatchChain" "B1"))
         by-name (into {} (map (juxt :name identity)) (:steps v))]
-    (is (= "BATCH_PREPARING" (:local-state v)))
+    (is (= "BATCH_SCREENING" (:local-state v)))
     (is (= :complete (:status (by-name "Validate"))))
-    (is (= :active (:status (by-name "Prepare"))))
+    (is (= :active (:status (by-name "Screen"))))
     (is (= :pending (:status (by-name "Pay"))))
     (testing "progress counts come from the same counters the kernel maintains"
       (is (= {:total 3 :tx-ready 1 :tx-failed 1}
-             (:progress (by-name "Prepare")))))))
+             (:progress (by-name "Screen")))))))
 
 (deftest chain-view-rejects-a-mismatched-node-type
   (-> (harness) (h/given-tree a-tree))
@@ -169,7 +169,7 @@
 (deftest graph-export-renders-the-artifact
   (let [dot (graph/to-dot (:specs (compiler/compile-definition fbt/definition)))]
     (is (str/starts-with? dot "digraph artifact {"))
-    (is (str/includes? dot "\"Batch.BATCH_PAYING\" -> \"Batch.BATCH_COMPLETED\""))
+    (is (str/includes? dot "\"Batch.BATCH_PAY_TRANSACTIONS\" -> \"Batch.BATCH_COMPLETED\""))
     (is (str/includes? dot "style=dashed") "constrained transitions are drawn dashed")
     (is (str/includes? dot "peripheries=2") "terminal states are doubled"))
   (let [dot (graph/hierarchy-dot (:specs (compiler/compile-definition fbt/definition)))]
@@ -183,7 +183,7 @@
       (is (< (str/index-of mm "as File {") (str/index-of mm "as BATCH_NEW")
              (str/index-of mm "as TX_NEW") (str/index-of mm "as ATTEMPT_NEW"))
           "each contained type's machine appears inside its container, parents before children")
-      (is (< (str/index-of mm "as PROCESSING_BATCHES {") (str/index-of mm "as BATCH_NEW"))
+      (is (< (str/index-of mm "as FILE_PROCESS_BATCH {") (str/index-of mm "as BATCH_NEW"))
           "a child type's machine is drawn inside the parent state that hosts it, with no container of its own")
       (is (not (str/includes? mm "as Batch {")) "no second container around the hosted machine")
       (is (str/includes? mm "state \"TX_SCREENING_RETRY_WAIT\" as TX_SCREENING_RETRY_WAIT")
@@ -193,7 +193,8 @@
       (is (str/includes? mm "state \"TX_PAYING\" as TX_PAYING {") "a composite state is drawn as a nested state")
       (is (str/includes? mm "TX_SCREENING --> TX_FAILED : TransactionCancelled ^TransactionFailedSettled")
           "a transition declared on a composite is drawn once, from the composite")
-      (is (str/includes? mm "BATCH_PAYING --> BATCH_COMPLETED : TransactionPaid ^BatchSettled (guarded)"))
+      (is (str/includes? mm "BATCH_PAY_TRANSACTIONS --> BATCH_COMPLETED : AllTransactionsSettled ^BatchSettled (auto, guarded)")
+          "a decision is an auto transition, marked as such")
       (is (str/includes? mm "TX_VALIDATED --> TX_SCREENING : TransactionScreeningStart / screening.check"))
       (is (str/includes? mm "FILE_COMPLETED --> [*]"))
       (is (str/starts-with? pu "@startuml"))
@@ -203,19 +204,21 @@
 
 (deftest audit-replay-reconstructs-history-from-the-log
   (-> (harness)
-      (h/given-tree [{:id "F1" :type "File" :state "PROCESSING_BATCHES"}
+      (h/given-tree [{:id "F1" :type "File" :state "FILE_PROCESS_BATCH"}
                      {:id "B1" :type "Batch" :state "BATCH_NEW" :parent "F1"}])
       (h/when-event "B1" "BatchStartCommanded" {:transactions []})
       (h/dispatch-effects!))
   (let [r (db/in-tx [tx *ds*] (replay/audit tx "test-tree" "B1"))]
     (is (= "BATCH_COMPLETED" (:final-state r)))
-    (is (= ["BATCH_NEW" "BATCH_VALIDATING" "BATCH_PREPARING"] (mapv :from-state (:transitions r))))
+    (is (= ["BATCH_NEW" "BATCH_VALIDATING" "BATCH_SCREEN_TRANSACTIONS" "BATCH_PAY_TRANSACTIONS"]
+           (mapv :from-state (:transitions r)))
+        "an empty batch: validated, then both decisions taken at once, by the kernel")
     (is (= {:transactions [] :children [] :paid 0 :failed 0} (:final-data r))
         "folding the recorded patches reproduces the node's data")))
 
 (deftest deterministic-replay-reproduces-handler-output
   (-> (harness)
-      (h/given-tree [{:id "F1" :type "File" :state "PROCESSING_BATCHES"}
+      (h/given-tree [{:id "F1" :type "File" :state "FILE_PROCESS_BATCH"}
                      {:id "B1" :type "Batch" :state "BATCH_NEW" :parent "F1"}])
       (h/when-event "B1" "BatchStartCommanded")
       (h/dispatch-effects!))
@@ -232,7 +235,7 @@
   ;; The point of design 58: a handler that reads the wall clock cannot be
   ;; replayed, and replay is what proves it.
   (-> (harness)
-      (h/given-tree [{:id "F1" :type "File" :state "PROCESSING_BATCHES"}
+      (h/given-tree [{:id "F1" :type "File" :state "FILE_PROCESS_BATCH"}
                      {:id "B1" :type "Batch" :state "BATCH_NEW" :parent "F1"}])
       (h/when-event "B1" "BatchStartCommanded"))
   (let [naughty (assoc app/handlers 'batch/start-validation
@@ -247,7 +250,7 @@
 
 (deftest investigation-replay-explains-a-past-transition
   (-> (harness)
-      (h/given-tree [{:id "F1" :type "File" :state "PROCESSING_BATCHES"}
+      (h/given-tree [{:id "F1" :type "File" :state "FILE_PROCESS_BATCH"}
                      {:id "B1" :type "Batch" :state "BATCH_PAYING" :parent "F1"}
                      {:id "TX1" :type "Transaction" :state "TX_SCREENED" :parent "B1"}])
       (h/when-event "TX1" "TransactionPayCommanded")

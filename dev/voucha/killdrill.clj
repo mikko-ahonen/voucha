@@ -28,7 +28,7 @@
     (debug/kill! :transition/before-commit)
 
     ;; 3. Submit and drive the next event: the receive-file store's completion,
-    ;;    which would advance the File WRITING_RECEIVE_FILE -> PROCESSING_BATCHES.
+    ;;    which would advance the File WRITING_RECEIVE_FILE -> FILE_PROCESS_BATCH.
     ;;    Its transition reaches before-commit and the JVM halts with the
     ;;    transaction still open — the server rolls it back.
     (db/in-tx [tx ds]
