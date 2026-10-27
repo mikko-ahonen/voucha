@@ -355,15 +355,19 @@
 
 (defn cmd-prove
   "voucha prove <ns/app-var> --root <Type> <id> --event <Event> [--payload <edn|file>]
-     [--children T=n,...] [--out <dir>] [--max-repeat N] [--drop] [--check [--liveness] [--workers N]]
+     [--children T=n,...] [--symmetric field,...] [--out <dir>] [--max-repeat N] [--drop]
+     [--check [--liveness] [--workers N]]
 
   Write a TLA+ specification of the definition -- the kernel's semantics with
   the definition's tables, every planned transition translated exactly, and
   the run's root, first event and payload -- and, with `--check`, run TLC over
   it: every reachable state of that instance, deduplicated, against the
   invariants; with `--liveness`, also that a terminal node never moves and
-  that the tree finishes under weak fairness. Exit 1 on a violation, with
-  TLC's trace."
+  that the tree finishes under weak fairness. `--symmetric tx-id` makes the
+  nodes whose ids the payload's tx-id fields name interchangeable, so TLC
+  identifies states that differ only by a permutation of them; their records
+  must be identical apart from the id. Exit 1 on a violation, with TLC's
+  trace."
   [[app-sym & args]]
   (let [opts (parse-flags args)
         root-type (get opts "--root")
@@ -372,7 +376,7 @@
         event (get opts "--event")]
     (when-not (and app-sym root-type root-id event)
       (throw (ex-info (str "usage: voucha prove <ns/app-var> --root <Type> <id> --event <Event> [--payload <edn|file>] "
-                           "[--children T=n,...] [--out <dir>] [--max-repeat N] [--drop] [--check [--liveness] [--workers N]]")
+                           "[--children T=n,...] [--symmetric field,...] [--out <dir>] [--max-repeat N] [--drop] [--check [--liveness] [--workers N]]")
                       {:type ::usage})))
     (let [artifact (compiler/compile-definition (load-definition app-sym))
           children (into {} (for [kv (str/split (or (get opts "--children") "") #",") :when (seq kv)
@@ -383,7 +387,8 @@
                   :children children
                   :max-repeat (or (some-> (get opts "--max-repeat") parse-long) 3)
                   :allow-drop (boolean (get opts "--drop"))
-                  :liveness (boolean (get opts "--liveness"))}
+                  :liveness (boolean (get opts "--liveness"))
+                  :symmetric (when-let [f (get opts "--symmetric")] (str/split f #","))}
           name* (model-tla/module-name (:specs artifact))
           dir (or (get opts "--out") (str "tmp/tla/" name*))
           files (model-tla/generate artifact config)]

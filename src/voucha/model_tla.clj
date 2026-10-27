@@ -90,6 +90,7 @@
 ;; --- plans: the IR as operators --------------------------------------------------------
 
 (def ^:dynamic ^:private *aux* nil)     ; top-level operators generated for loops and sums
+(def ^:dynamic ^:private *id-vars* nil) ; variables bound to an id built with :str, already <<base, suffix>>
 (def ^:dynamic ^:private *fresh* nil)   ; a counter for names
 
 (defn- fresh [prefix] (str prefix (swap! *fresh* inc)))
@@ -132,19 +133,31 @@
                      params (concat base-params (map #(str "v_" (ident (name %))) scope))
                      body (expr->tla term (conj scope sym))]
                  (swap! *aux* conj
-                        (str "RECURSIVE " nm "(_, _" (apply str (repeat (count params) ", _")) ")\n"
-                             nm "(s, i, " (str/join ", " params) ") ==\n"
-                             "  IF i > Len(s) THEN 0\n"
-                             "  ELSE LET " v " == s[i] IN ToInt(" body ") + " nm "(s, i + 1, " (str/join ", " params) ")\n"))
-                 (str nm "(ToSeq(" (expr->tla coll scope) "), 1, " (str/join ", " params) ")")))
+                        (str "RECURSIVE " nm "(_" (apply str (repeat (count params) ", _")) ")\n"
+                             nm "(S, " (str/join ", " params) ") ==\n"
+                             "  IF S = {} THEN 0\n"
+                             "  ELSE LET " v " == CHOOSE x \\in S : TRUE IN ToInt(" body ") + " nm "(S \\ {" v "}, " (str/join ", " params) ")\n"))
+                 (str nm "(ToSet(" (expr->tla coll scope) "), " (str/join ", " params) ")")))
         :map (str "MapField(" (a 0) ", " (q (name (second args))) ")")
         :+ (str "(ToInt(" (a 0) ") + ToInt(" (a 1) "))")
         :- (str "(ToInt(" (a 0) ") - ToInt(" (a 1) "))")
         :* (str "(ToInt(" (a 0) ") * ToInt(" (a 1) "))")
-        :str (let [numeric? (fn [x] (or (number? x)
+        ;; Node ids are pairs <<base, suffix>>: the base a string or a model value (a symmetric
+        ;; node), the suffix a string. A string built from parts starting with an id extends
+        ;; its suffix; starting with anything else, that is the base. So every id compares with
+        ;; every other in TLC, and a permutation of the bases keeps them ids.
+        :str (let [[first* & rest*] args
+                   part (fn [x] (if (or (number? x)
                                         (and (vector? x) (#{:+ :- :* :count :sum :counter} (first x)))
-                                        (and (vector? x) (= :or (first x)) (number? (last x)))))]
-               (str "(" (str/join " \\o " (map #(if (numeric? %) (str "ToString(ToInt(" (expr->tla % scope) "))") (expr->tla % scope)) args)) ")"))
+                                        (and (vector? x) (= :or (first x)) (number? (last x))))
+                                  (str "ToString(ToInt(" (expr->tla x scope) "))")
+                                  (expr->tla x scope)))
+                   suffix (if (seq rest*) (str/join " \\o " (map part rest*)) "\"\"")
+                   id? (or (= [:node-id] first*)
+                           (and (vector? first*) (= :var (first first*)) (contains? @*id-vars* (second first*))))]
+               (if id?
+                 (let [f (expr->tla first* scope)] (str "<<" f "[1], " f "[2] \\o " suffix ">>"))
+                 (str "<<" (expr->tla first* scope) ", " suffix ">>")))
         := (str "Eq(" (a 0) ", " (a 1) ")")
         :< (str "Lt(" (a 0) ", " (a 1) ")")
         :<= (str "Le(" (a 0) ", " (a 1) ")")
@@ -192,23 +205,30 @@
       :emit (str "[" acc " EXCEPT !.events = Append(@, [target |-> EmitTarget(ns, node, " (q (first args)) "), evt |-> " (q (first args))
                  ", source |-> node, sourceType |-> ns[node].type, payload |-> " (payload->tla (second args) scope) "])]")
       :emit-to (let [[target event payload] args
-                     tgt (if (= :self target) "node" (e target))]
+                     tgt (cond (= :self target) "node"
+                               (and (vector? target) (= :var (first target)) (contains? @*id-vars* (second target))) (e target)
+                               :else (str "<<" (e target) ", \"\">>"))]
                  (str "[" acc " EXCEPT !.events = Append(@, [target |-> " tgt ", evt |-> " (q event)
                       ", source |-> node, sourceType |-> ns[node].type, payload |-> " (payload->tla payload scope) "])]"))
-      :child (str "[" acc " EXCEPT !.children = Append(@, [id |-> " (e (first args)) ", type |-> " (q (second args)) "])]")
+      :child (let [x (first args)
+                   id (if (and (vector? x) (= :var (first x)) (contains? @*id-vars* (second x)))
+                        (e x)
+                        (str "<<" (e x) ", \"\">>"))]
+               (str "[" acc " EXCEPT !.children = Append(@, [id |-> " id ", type |-> " (q (second args)) "])]"))
       :each (let [[sym coll & body] args
                   nm (fresh "Each_")
                   v (str "v_" (ident (name sym)))
                   params (concat base-params (map #(str "v_" (ident (name %))) scope))
                   inner (ops->tla specs t (vec body) "acc" (conj scope sym))]
               (swap! *aux* conj
-                     (str "RECURSIVE " nm "(_, _, _" (apply str (repeat (count params) ", _")) ")\n"
-                          nm "(acc, s, i, " (str/join ", " params) ") ==\n"
-                          "  IF i > Len(s) THEN acc\n"
-                          "  ELSE LET " v " == s[i] IN " nm "(" inner ", s, i + 1, " (str/join ", " params) ")\n"))
-              (str nm "(" acc ", ToSeq(" (e coll) "), 1, " (str/join ", " params) ")"))
+                     (str "RECURSIVE " nm "(_, _" (apply str (repeat (count params) ", _")) ")\n"
+                          nm "(acc, S, " (str/join ", " params) ") ==\n"
+                          "  IF S = {} THEN acc\n"
+                          "  ELSE LET " v " == CHOOSE x \\in S : TRUE IN " nm "(" inner ", S \\ {" v "}, " (str/join ", " params) ")\n"))
+              (str nm "(" acc ", ToSet(" (e coll) "), " (str/join ", " params) ")"))
       :let (let [[bindings & body] args
-                 scope* (into scope (keys bindings))]
+                 scope* (into scope (keys bindings))
+                 _ (doseq [[sym x] bindings :when (and (vector? x) (= :str (first x)))] (swap! *id-vars* conj sym))]
              (str "(LET " (str/join " " (map (fn [[sym x]] (str "v_" (ident (name sym)) " == " (expr->tla x scope))) bindings))
                   " IN " (ops->tla specs t (vec body) acc scope*) ")"))
       :when (let [[c & body] args]
@@ -229,7 +249,7 @@
 
 (defn- plan-operators [specs]
   (let [planned (keep-indexed (fn [i t] (when (:plan t) [(inc i) t])) (:transitions specs))
-        ops (binding [*aux* (atom []) *fresh* (atom 0)]
+        ops (binding [*aux* (atom []) *fresh* (atom 0) *id-vars* (atom #{})]
               (let [bodies (mapv (fn [[i t]]
                                    (str "\\* " (:node-type t) "." (:from t) " -on " (:on t) "-> " (:to t) "\n"
                                         "Plan_" i "(node, d0, payload, ns) == " (ops->tla specs t (:plan t) "Acc0(d0)" []) "\n"))
@@ -254,21 +274,21 @@ Get(m, k) == IF m = Nil THEN Nil ELSE IF k \\in DOMAIN m THEN m[k] ELSE Nil
 Truthy(v) == ToString(v) \\notin {\"Nil\", \"FALSE\"}
 Or2(a, b) == IF Truthy(a) THEN a ELSE b
 ToInt(v) == IF v = Nil THEN 0 ELSE v
-ToSeq(v) == IF v = Nil THEN <<>> ELSE v
+ToSet(v) == IF v = Nil THEN {} ELSE v
 ToMap(v) == IF v = Nil THEN EmptyMap ELSE v
 Put(m, k, v) == [x \\in (DOMAIN m) \\cup {k} |-> IF x = k THEN v ELSE m[x]]
 Put2(m, k1, k2, v) == Put(m, k1, Put(ToMap(Get(m, k1)), k2, v))
-Count(v) == Len(ToSeq(v))
+Count(v) == Cardinality(ToSet(v))
 Eq(a, b) == IF a = Nil \\/ b = Nil THEN a = b ELSE ToString(a) = ToString(b)
 Lt(a, b) == a /= Nil /\\ b /= Nil /\\ a < b
 Le(a, b) == a /= Nil /\\ b /= Nil /\\ a <= b
 Gt(a, b) == a /= Nil /\\ b /= Nil /\\ a > b
 Ge(a, b) == a /= Nil /\\ b /= Nil /\\ a >= b
 IfVal(c, a, b) == IF c THEN a ELSE b
-MapField(v, k) == [i \\in 1..Count(v) |-> Get(ToSeq(v)[i], k)]
-RECURSIVE SumFieldR(_, _, _)
-SumFieldR(s, k, i) == IF i > Len(s) THEN 0 ELSE ToInt(Get(s[i], k)) + SumFieldR(s, k, i + 1)
-SumField(v, k) == SumFieldR(ToSeq(v), k, 1)
+MapField(v, k) == {Get(x, k) : x \\in ToSet(v)}
+RECURSIVE SumFieldR(_, _)
+SumFieldR(S, k) == IF S = {} THEN 0 ELSE LET x == CHOOSE x \\in S : TRUE IN ToInt(Get(x, k)) + SumFieldR(S \\ {x}, k)
+SumField(v, k) == SumFieldR(ToSet(v), k)
 Remove(s, i) == SubSeq(s, 1, i - 1) \\o SubSeq(s, i + 1, Len(s))
 Acc0(d0) == [data |-> d0, children |-> <<>>, events |-> <<>>, effects |-> <<>>]
 ")
@@ -279,11 +299,11 @@ ChildrenIn(ns, n) == {c \\in DOMAIN ns : ns[c].parent = n}
 RECURSIVE AncestorIn(_, _, _)
 AncestorIn(ns, n, t) ==
   LET p == ns[n].parent IN
-  IF p = \"\" THEN \"\" ELSE IF ns[p].type = t THEN p ELSE AncestorIn(ns, p, t)
+  IF p = <<>> THEN <<>> ELSE IF ns[p].type = t THEN p ELSE AncestorIn(ns, p, t)
 RECURSIVE DescendsIn(_, _, _)
 DescendsIn(ns, n, a) ==
   LET p == ns[n].parent IN
-  IF p = \"\" THEN FALSE ELSE IF p = a THEN TRUE ELSE DescendsIn(ns, p, a)
+  IF p = <<>> THEN FALSE ELSE IF p = a THEN TRUE ELSE DescendsIn(ns, p, a)
 IsTerminalIn(ns, n) == ns[n].state \\in TerminalOf[ns[n].type]
 
 \\* Counters are current membership: how many children sit in the counted states.
@@ -293,7 +313,7 @@ CounterValueIn(ns, n, cname) ==
                    \\E j \\in specs : ns[c].type = Counters[j].childType /\\ ns[c].state \\in Counters[j].states})
 
 ParentAllowsIn(ns, parent, childType, childState) ==
-  parent = \"\" \\/
+  parent = <<>> \\/
   \\A j \\in 1..Len(Allowed) :
     (Allowed[j].ntype = ns[parent].type /\\ Allowed[j].pstate = ns[parent].state /\\ Allowed[j].childType = childType)
       => childState \\in Allowed[j].states
@@ -303,10 +323,13 @@ LiveEffectsIn(ns, efs, n, subtree) ==
   Cardinality({j \\in 1..Len(efs) : efs[j].status \\in Live /\\ (efs[j].owner = n \\/ (subtree /\\ DescendsIn(ns, efs[j].owner, n)))})
 
 \\* --- hierarchy rules ---
+RECURSIVE CountersSum(_, _, _, _)
+CountersSum(ns, n, cnames, i) == IF i > Len(cnames) THEN 0 ELSE CounterValueIn(ns, n, cnames[i]) + CountersSum(ns, n, cnames, i + 1)
+
 GuardHoldsIn(ns, efs, g, n) ==
   CASE g.kind \\in {\"parent\", \"ancestor\"} ->
          (LET other == IF g.kind = \"parent\" THEN ns[n].parent ELSE AncestorIn(ns, n, g.ntype)
-          IN other /= \"\"
+          IN other /= <<>>
              /\\ (g.allowed = {} \\/ ns[other].state \\in g.allowed)
              /\\ (g.forbidden = {} \\/ ns[other].state \\notin g.forbidden))
     [] g.kind = \"counter\" ->
@@ -314,8 +337,7 @@ GuardHoldsIn(ns, efs, g, n) ==
           IN (CASE g.op = \"<\" -> v < g.value [] g.op = \"<=\" -> v <= g.value [] g.op = \"=\" -> v = g.value
                 [] g.op = \">=\" -> v >= g.value [] g.op = \">\" -> v > g.value [] g.op = \"!=\" -> v /= g.value))
     [] g.kind = \"cover\" ->
-         (LET total == SumFieldR([j \\in 1..Len(g.cnames) |-> (\"n\" :> CounterValueIn(ns, n, g.cnames[j]))], \"n\", 1)
-          IN total = Cardinality(ChildrenIn(ns, n)))
+         (CountersSum(ns, n, g.cnames, 1) = Cardinality(ChildrenIn(ns, n)))
     [] g.kind = \"noeffects\" -> (LiveEffectsIn(ns, efs, n, g.subtree) = 0)
 GuardsHoldIn(ns, efs, ti, n) == \\A j \\in 1..Len(T[ti].guards) : GuardHoldsIn(ns, efs, T[ti].guards[j], n)
 
@@ -335,7 +357,7 @@ EmitTarget(ns, node, ev) ==
   IF R = {} THEN node
   ELSE LET r == Routes[CHOOSE j \\in R : TRUE]
            a == AncestorIn(ns, node, r.toType)
-       IN IF a /= \"\" THEN a ELSE IF r.ignoreUnsat THEN \"\" ELSE \"!\"
+       IN IF a /= <<>> THEN a ELSE IF r.ignoreUnsat THEN <<>> ELSE <<\"!\", \"!\">>
 
 ")
 
@@ -347,7 +369,7 @@ RECURSIVE Spawn(_, _, _, _)
 Spawn(acc, node, spawns, i) ==
   IF i > Len(spawns) THEN acc
   ELSE LET n == IF spawns[i] \\in DOMAIN ChildCount THEN ChildCount[spawns[i]] ELSE 1
-           kids == [k \\in 1..n |-> [id |-> node \\o \"-\" \\o spawns[i] \\o ToString(k), type |-> spawns[i]]]
+           kids == [k \\in 1..n |-> [id |-> <<node[1], node[2] \\o \"-\" \\o spawns[i] \\o ToString(k)>>, type |-> spawns[i]]]
        IN Spawn([acc EXCEPT !.children = @ \\o kids], node, spawns, i + 1)
 Abstract(ti, node, ns, ev) ==
   LET t == T[ti]
@@ -364,23 +386,24 @@ Abstract(ti, node, ns, ev) ==
                                              sourceType |-> ns[node].type, payload |-> EmptyMap])]
 
 \\* --- the state ---
-VARIABLES nodes, queue, effects, nextQ, bad, fired
-vars == <<nodes, queue, effects, nextQ, bad, fired>>
+VARIABLES nodes, queue, effects, bad, fired
+vars == <<nodes, queue, effects, bad, fired>>
 
 Quiescent == queue = <<>> /\\ \\A j \\in 1..Len(effects) : effects[j].status \\notin Live
-Eligible(i) == \\A j \\in 1..Len(queue) : (j /= i /\\ queue[j].target = queue[i].target) => queue[j].qid > queue[i].qid
+\\* The queue is in receipt order: an event is eligible when no earlier one waits for the same node (D19).
+Eligible(i) == \\A j \\in 1..(i - 1) : queue[j].target /= queue[i].target
 
 \\* Auto requests for the nodes in `ids`, one pending per node at most.
-RECURSIVE Pokes(_, _, _, _, _)
-Pokes(ns, efs, q, ids, nq) ==
-  IF ids = <<>> THEN [q |-> q, nq |-> nq]
+RECURSIVE Pokes(_, _, _, _)
+Pokes(ns, efs, q, ids) ==
+  IF ids = <<>> THEN q
   ELSE LET n == Head(ids)
            ti == DecideAutoIn(ns, efs, n)
            pending == \\E j \\in 1..Len(q) : q[j].target = n /\\ q[j].auto
-       IN IF ti = 0 \\/ pending THEN Pokes(ns, efs, q, Tail(ids), nq)
-          ELSE Pokes(ns, efs, Append(q, [qid |-> nq, target |-> n, evt |-> T[ti].evt, auto |-> TRUE,
+       IN IF ti = 0 \\/ pending THEN Pokes(ns, efs, q, Tail(ids))
+          ELSE Pokes(ns, efs, Append(q, [target |-> n, evt |-> T[ti].evt, auto |-> TRUE,
                                           source |-> n, sourceType |-> ns[n].type, payload |-> EmptyMap]),
-                     Tail(ids), nq + 1)
+                     Tail(ids))
 
 Apply(id, ti, payload, rest, ev) ==
   LET t == T[ti]
@@ -396,26 +419,24 @@ Apply(id, ti, payload, rest, ev) ==
                                                      THEN [effects[j] EXCEPT !.status = \"CANCELLED\"] ELSE effects[j]]
                   ELSE effects
       effects2 == effects1 \\o [j \\in 1..Len(r.effects) |-> [owner |-> id, spec |-> r.effects[j].spec, status |-> \"CREATED\", timeout |-> r.effects[j].timeout]]
-      kept == SelectSeq(r.events, LAMBDA e : e.target /= \"\")
-      unknownTarget == \\E j \\in 1..Len(kept) : kept[j].target = \"!\" \\/ kept[j].target \\notin DOMAIN nodes2
-      evs == [j \\in 1..Len(kept) |-> [qid |-> nextQ + j - 1, target |-> kept[j].target, evt |-> kept[j].evt, auto |-> FALSE,
+      kept == SelectSeq(r.events, LAMBDA e : e.target /= <<>>)
+      unknownTarget == \\E j \\in 1..Len(kept) : kept[j].target = <<\"!\", \"!\">> \\/ kept[j].target \\notin DOMAIN nodes2
+      evs == [j \\in 1..Len(kept) |-> [target |-> kept[j].target, evt |-> kept[j].evt, auto |-> FALSE,
                                       source |-> kept[j].source, sourceType |-> kept[j].sourceType, payload |-> kept[j].payload]]
       queue1 == rest \\o evs
-      p == Pokes(nodes2, effects2, queue1, <<id>> \\o [j \\in 1..Len(r.children) |-> r.children[j].id], nextQ + Len(evs))
-      key == id \\o \"#\" \\o ToString(ti)
+      key == <<id, ti>>
   IN /\\ nodes' = nodes2
-     /\\ queue' = p.q
+     /\\ queue' = Pokes(nodes2, effects2, queue1, <<id>> \\o [j \\in 1..Len(r.children) |-> r.children[j].id])
      /\\ effects' = effects2
-     /\\ nextQ' = p.nq
      /\\ fired' = IF t.hasPlan THEN fired ELSE Put(fired, key, ToInt(Get(fired, key)) + 1)
-     /\\ bad' = IF ~ParentAllowsIn(nodes, n.parent, n.type, t.dst) THEN \"child state the parent forbids: \" \\o id \\o \" to \" \\o t.dst
-               ELSE IF dup THEN \"node id created twice by \" \\o id
-               ELSE IF unknownTarget THEN \"emit to an unknown node from \" \\o id
+     /\\ bad' = IF ~ParentAllowsIn(nodes, n.parent, n.type, t.dst) THEN \"child state the parent forbids: \" \\o ToString(id) \\o \" to \" \\o t.dst
+               ELSE IF dup THEN \"node id created twice by \" \\o ToString(id)
+               ELSE IF unknownTarget THEN \"emit to an unknown node from \" \\o ToString(id)
                ELSE bad
 
 \\* The emit alternatives a code handler's step may take: one per step; after MaxRepeat firings, the last.
 EmitChoices(ti, id) ==
-  LET t == T[ti] key == id \\o \"#\" \\o ToString(ti) IN
+  LET t == T[ti] key == <<id, ti>> IN
   IF t.hasPlan \\/ t.emits = <<>> THEN {\"\"}
   ELSE IF ToInt(Get(fired, key)) >= MaxRepeat THEN {t.emits[Len(t.emits)]}
   ELSE {t.emits[j] : j \\in 1..Len(t.emits)}
@@ -429,21 +450,20 @@ ProcessEvent(i) ==
       ignorable == q.auto \\/ Ignores(n.type, n.state, q.evt) \\/ RouteIgnorable(q.evt, q.sourceType)
   IN IF ti = 0
      THEN /\\ queue' = rest
-          /\\ bad' = IF ignorable THEN bad ELSE \"rejected: \" \\o n.type \\o \" \" \\o q.target \\o \" has no transition from \" \\o n.state \\o \" on \" \\o q.evt
-          /\\ UNCHANGED <<nodes, effects, nextQ, fired>>
+          /\\ bad' = IF ignorable THEN bad ELSE \"rejected: \" \\o n.type \\o \" \" \\o ToString(q.target) \\o \" has no transition from \" \\o n.state \\o \" on \" \\o q.evt
+          /\\ UNCHANGED <<nodes, effects, fired>>
      ELSE IF ~q.auto /\\ ~GuardsHoldIn(nodes, effects, ti, q.target)
      THEN /\\ queue' = rest
-          /\\ bad' = IF RouteIgnorable(q.evt, q.sourceType) THEN bad ELSE \"rejected: \" \\o n.type \\o \" \" \\o q.target \\o \" in \" \\o n.state \\o \" on \" \\o q.evt \\o \": a hierarchy rule fails\"
-          /\\ UNCHANGED <<nodes, effects, nextQ, fired>>
+          /\\ bad' = IF RouteIgnorable(q.evt, q.sourceType) THEN bad ELSE \"rejected: \" \\o n.type \\o \" \" \\o ToString(q.target) \\o \" in \" \\o n.state \\o \" on \" \\o q.evt \\o \": a hierarchy rule fails\"
+          /\\ UNCHANGED <<nodes, effects, fired>>
      ELSE \\E ev \\in EmitChoices(ti, q.target) : Apply(q.target, ti, q.payload, rest, ev)
 
 \\* --- effects: what a dispatcher, a rail or a callback would do ---
 Outcome(i, status, ev) ==
   /\\ effects' = [effects EXCEPT ![i].status = status]
   /\\ queue' = IF ev = \"\" THEN queue
-              ELSE Append(queue, [qid |-> nextQ, target |-> effects[i].owner, evt |-> ev, auto |-> FALSE,
-                                  source |-> \"\", sourceType |-> \"\", payload |-> EmptyMap])
-  /\\ nextQ' = IF ev = \"\" THEN nextQ ELSE nextQ + 1
+              ELSE Append(queue, [target |-> effects[i].owner, evt |-> ev, auto |-> FALSE,
+                                  source |-> <<>>, sourceType |-> \"\", payload |-> EmptyMap])
   /\\ UNCHANGED <<nodes, bad, fired>>
 EffectMove(i) ==
   LET e == effects[i] es == Especs[e.spec] IN
@@ -454,10 +474,9 @@ EffectMove(i) ==
         \\/ AllowDrop /\\ Outcome(i, \"LOST\", e.timeout)
 
 Init ==
-  /\\ nodes = (RootId :> [type |-> RootType, state |-> Initial[RootType], parent |-> \"\", data |-> EmptyMap])
-  /\\ queue = << [qid |-> 1, target |-> RootId, evt |-> FirstEvent, auto |-> FALSE, source |-> \"\", sourceType |-> \"\", payload |-> FirstPayload] >>
+  /\\ nodes = (RootId :> [type |-> RootType, state |-> Initial[RootType], parent |-> <<>>, data |-> EmptyMap])
+  /\\ queue = << [target |-> RootId, evt |-> FirstEvent, auto |-> FALSE, source |-> <<>>, sourceType |-> \"\", payload |-> FirstPayload] >>
   /\\ effects = <<>>
-  /\\ nextQ = 2
   /\\ bad = \"\"
   /\\ fired = EmptyMap
 
@@ -478,22 +497,36 @@ Termination == <>(IsTerminalIn(nodes, RootId))
 
 ;; --- the driver: the first event's payload as a TLA+ value -------------------------------
 
+(def ^:dynamic ^:private *symbolic* nil)   ; {string -> model value name}, for symmetric ids
+
 (defn- value->tla [v]
   (cond
     (map? v) (tla-map (map (fn [[k x]] [(name k) (value->tla x)]) v))
-    (sequential? v) (tla-seq (map value->tla v))
-    (string? v) (q v)
+    (sequential? v) (tla-set (map value->tla v))
+    (string? v) (or (get *symbolic* v) (q v))
     (keyword? v) (q (name v))
     (nil? v) "Nil"
     (boolean? v) (tla-bool v)
     (number? v) (str (long v))
     :else (throw (ex-info (str "payload value not modelled: " (pr-str v)) {:type ::unsupported}))))
 
-(defn- driver [{:keys [root-type root-id first-event first-payload children max-repeat allow-drop]}]
+(defn- symbolic-values
+  "The string values of the payload fields named in `symmetric`, as model value
+  names: those nodes are interchangeable, and TLC may identify states that
+  differ only by a permutation of them."
+  [payload symmetric]
+  (let [fields (set (map keyword symmetric))
+        found (atom [])]
+    (letfn [(walk [v] (cond (map? v) (doseq [[k x] v] (if (and (fields k) (string? x)) (swap! found conj x) (walk x)))
+                            (sequential? v) (run! walk v)))]
+      (walk payload))
+    (into {} (map (fn [s] [s (str "sym_" (ident s))])) (distinct @found))))
+
+(defn- driver [{:keys [root-type root-id first-event first-payload children max-repeat allow-drop symmetric]}]
   (str "RootType == " (q root-type) "\n"
-       "RootId == " (q root-id) "\n"
+       "RootId == <<" (q root-id) ", \"\">>\n"
        "FirstEvent == " (q first-event) "\n"
-       "FirstPayload == " (value->tla (or first-payload {})) "\n"
+       "FirstPayload == " (binding [*symbolic* (symbolic-values first-payload symmetric)] (value->tla (or first-payload {}))) "\n"
        "ChildCount == " (tla-map (for [[nt n] (sort-by key children)] [nt (str (long n))])) "\n"
        "MaxRepeat == " (long (or max-repeat 3)) "\n"
        "AllowDrop == " (tla-bool allow-drop) "\n"))
@@ -513,14 +546,16 @@ Termination == <>(IsTerminalIn(nodes, RootId))
   (when-not (contains? (set (:events specs)) first-event)
     (throw (ex-info (str "unknown event " first-event) {:type ::bad-config})))
   (let [name* (module-name specs)
-        config (update config :root-id #(or % "root"))]
+        config (update config :root-id #(or % "root"))
+        symbols (vals (symbolic-values (:first-payload config) (:symmetric config)))]
     {(str name* ".tla")
      (str "---- MODULE " name* " ----\n"
           "\\* Generated by voucha from artifact " artifact-id "\n"
           "\\* Profile: " (get-in specs [:manifest :profile :name]) " " (get-in specs [:manifest :profile :version])
           ". Regenerate on every change.\n"
           "EXTENDS Integers, Sequences, FiniteSets, TLC\n"
-          "CONSTANT Nil\n"
+          "CONSTANTS " (str/join ", " (cons "Nil" symbols)) "\n"
+          (when (seq symbols) (str "Symm == Permutations(" (tla-set symbols) ")\n"))
           helpers "\n"
           "\\* --- the definition's tables ---\n"
           (tables specs) "\n"
@@ -533,7 +568,8 @@ Termination == <>(IsTerminalIn(nodes, RootId))
           "====\n")
      (str name* ".cfg")
      (str (if liveness "SPECIFICATION Spec\n" "INIT Init\nNEXT Next\n")
-          "CONSTANT Nil = Nil\n"
+          "CONSTANTS\n  Nil = Nil\n" (str/join (map #(str "  " % " = " % "\n") symbols))
+          (when (seq symbols) "SYMMETRY Symm\n")
           "INVARIANTS NoRejection ChildrenAllowed NotDead\n"
           (when liveness "PROPERTIES TerminalStays Termination\n"))}))
 

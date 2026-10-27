@@ -192,11 +192,19 @@ voucha prove voucha.example.order/app --root Order O1 --event OrderPlaced \
 
 Where the P checker samples schedules, TLC enumerates every reachable state of the instance,
 deduplicated and across cores, and reports the exact count, which is a bound rather than a
-statistic: the order above has 958 distinct states, all visited. The same invariants are
+statistic: the order above has 506 distinct states, all visited. The same invariants are
 checked, no rejected event, no child in a state its parent forbids, no quiescent tree with a
 live root; with `--liveness` TLC also checks that a terminal node never moves and that the tree
 finishes under weak fairness, which is the correct statement of "every tree completes". A
 violation comes with the state sequence that reaches it.
+
+Children that are alike are the lever for larger instances. `--symmetric tx-id` declares the
+nodes the payload's `tx-id` fields name interchangeable: TLC then identifies states that differ
+only by a permutation of them, which divides the state space by up to the factorial of their
+number. Their records must be identical apart from the id; TLC does not check that. The
+specification keeps collections as sets and the queue in receipt order without numbering, so
+that a permutation of ids maps a state to a state; a plan that depended on the order of a
+collection would not translate, and none does.
 
 The specification is a step toward proof. TLC checks a bounded instance; an inductive
 invariant, checked by Apalache or proven in TLAPS, would hold for every size. That needs the

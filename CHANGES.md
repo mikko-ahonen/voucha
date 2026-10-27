@@ -104,7 +104,9 @@
   it sends them. Replaces the `export-model` skeleton.
 - `voucha prove`: the model as a TLA+ specification (`voucha.model-tla`), every planned
   transition exact, checked exhaustively by TLC over the instance the run describes, with the
-  exact state count; `--liveness` adds the temporal properties under weak fairness. The image
+  exact state count; `--liveness` adds the temporal properties under weak fairness;
+  `--symmetric` declares alike children interchangeable for TLC's symmetry reduction, for which
+  node ids are base-suffix pairs, collections sets and the queue receipt-ordered. The image
   installs the TLA+ tools.
 - Java handlers read as plans (`voucha.sdk.java-plan`, phase C of the handler IR): with the
   handlers' source files given as `:sources`, every annotated method in the extractor's subset

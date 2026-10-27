@@ -34,10 +34,17 @@
       (is (str/includes? tla "IF Lt(Or2(Get(d0, \"attempts\"), 0), 3)") "the bounded retry")
       (is (str/includes? tla "RunPlan(ti, node, d0, payload, ns) ==")))
     (testing "the run"
-      (is (str/includes? tla "RootId == \"F1\""))
+      (is (str/includes? tla "RootId == <<\"F1\", \"\">>") "node ids are base-suffix pairs")
       (is (str/includes? tla "(\"control-sum\" :> 100)"))
       (is (str/includes? cfg "INVARIANTS NoRejection ChildrenAllowed NotDead")))
     (is (= files (model-tla/generate sepa sepa-config)) "deterministic")
+    (testing "symmetric ids become model values TLC may permute"
+      (let [{tla* "file_batch_transaction.tla" cfg* "file_batch_transaction.cfg"}
+            (model-tla/generate sepa (assoc sepa-config :symmetric ["tx-id"]))]
+        (is (str/includes? tla* "CONSTANTS Nil, sym_B1_T1"))
+        (is (str/includes? tla* "Symm == Permutations({sym_B1_T1})"))
+        (is (str/includes? tla* "(\"tx-id\" :> sym_B1_T1)"))
+        (is (str/includes? cfg* "SYMMETRY Symm"))))
     (testing "liveness adds the temporal properties under the fair spec"
       (let [cfg* (get (model-tla/generate sepa (assoc sepa-config :liveness true)) "file_batch_transaction.cfg")]
         (is (str/includes? cfg* "SPECIFICATION Spec"))
