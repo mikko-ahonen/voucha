@@ -99,7 +99,7 @@ fi
 # --- one commit, no history ----------------------------------------------------
 if [ "$commit" = 1 ]; then
   author_name="$(git -C "$src" config user.name)"
-  author_email="${EXPORT_AUTHOR_EMAIL:-mikko@jauzo.com}"   # the public identity, not the internal one
+  author_email="${EXPORT_AUTHOR_EMAIL:-mikko@voucha.net}"   # the public identity, not the internal one
   ( cd "$dest" && git init -q -b main && git add -A \
     && git -c "user.name=$author_name" -c "user.email=$author_email" commit -q -F - <<MSG
 voucha ${version}
