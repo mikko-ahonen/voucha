@@ -71,4 +71,5 @@ Every interleaving of a small file, in memory, and the P model of the definition
 ```bash
 bin/voucha simulate voucha.example.batch/app --root File F1 --event FileReceived --payload file.edn
 bin/voucha model voucha.example.batch/app --root File F1 --event FileReceived --payload file.edn --check
+bin/voucha prove voucha.example.batch/app --root File F1 --event FileReceived --payload file.edn --check
 ```

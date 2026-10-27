@@ -169,8 +169,14 @@ to the code, because the code is the IR.
 - **C. The Java extractor** -- implemented 2026-10-27 (`voucha.sdk.java-plan`): annotated
   methods in a declared subset are read from source with JavaParser into the same IR, private
   helpers inlined, `code = true` opting a method out; the order example is all plans, and a
-  differential test runs the same orders through the methods and the plans. Still out of this
-  plan: SMT contracts over a plan; a TLA+ backend for exhaustive bounded checking.
+  differential test runs the same orders through the methods and the plans. 
+- **D. The TLA+ backend** -- implemented 2026-10-27 (`voucha.model-tla`, `voucha prove`): the
+  same model as a TLA+ action system over dynamic values (functions from field name, a model
+  value for absence; TLC cannot ask a value its type, so the helpers compare with the model
+  value and print), plans as operators with loops and sums as recursive operators, checked
+  exhaustively by TLC with the exact state count, and liveness under weak fairness. Toward
+  proof: an inductive invariant checked by Apalache needs typed data, which is the schemas
+  deferred from section 2; that is the next step. Still out: SMT contracts over a plan.
 
 ## 8. Risks and the answers to them
 

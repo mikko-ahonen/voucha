@@ -71,6 +71,13 @@ RUN touch "$BASH_ENV" && echo '. "$BASH_ENV"' >> "$HOME/.bashrc"
 # Warm the Clojure dep cache location; deps resolve on first `clojure` run.
 ENV CLJ_CONFIG=/home/dev/.clojure
 
+# The TLA+ tools (TLC, the exhaustive model checker), for `voucha prove`: one jar.
+RUN mkdir -p "$HOME/.local/opt/tla" \
+    && curl -fsSL -o "$HOME/.local/opt/tla/tla2tools.jar" \
+        https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar \
+    && echo 'export TLA2TOOLS_JAR="$HOME/.local/opt/tla/tla2tools.jar"' >> "$BASH_ENV" \
+    && java -cp "$HOME/.local/opt/tla/tla2tools.jar" tlc2.TLC -h >/dev/null 2>&1 || true
+
 # The P tool, for the dev user: `p` lands in ~/.dotnet/tools.
 RUN dotnet tool install --global P \
     && echo 'export PATH="$HOME/.dotnet/tools:$PATH"' >> "$BASH_ENV" \

@@ -102,6 +102,10 @@
   data. A transition on a code handler is abstracted to what the definition declares it may
   do; `:creates` and `:commands` declare the children such a handler creates and the commands
   it sends them. Replaces the `export-model` skeleton.
+- `voucha prove`: the model as a TLA+ specification (`voucha.model-tla`), every planned
+  transition exact, checked exhaustively by TLC over the instance the run describes, with the
+  exact state count; `--liveness` adds the temporal properties under weak fairness. The image
+  installs the TLA+ tools.
 - Java handlers read as plans (`voucha.sdk.java-plan`, phase C of the handler IR): with the
   handlers' source files given as `:sources`, every annotated method in the extractor's subset
   becomes a `:plan` on its transition; a method outside it fails assembly by name, or stays code

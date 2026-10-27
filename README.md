@@ -71,7 +71,8 @@ PostgreSQL provides the log, the queue and the locking.
   with an operator and a reason, never SQL.
 - **Testing built in.** A harness for process tests, scripted fakes for external systems, a
   simulator that explores interleavings without a database, an invariant oracle over the
-  store, and a generated model of the definition for the P model checker.
+  store, and generated models of the definition for the P checker and, as a TLA+
+  specification, for exhaustive checking with TLC.
 - **Java and Clojure.** Annotated methods in Java and a plan API in Clojure produce the same
   artifact; the kernel cannot tell which wrote a handler. A process can be written entirely in
   either.

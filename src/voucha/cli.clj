@@ -13,6 +13,7 @@
     voucha replay     reconstruct or verify past execution
     voucha check      run the invariant oracle over the whole database
     voucha model      write a P model of a definition, and check it with the P checker
+    voucha prove      write a TLA+ specification of a definition, and check it exhaustively with TLC
     voucha simulate   explore every interleaving of a tree in memory, checking the invariants
 
   Commands that read a tree read its *pinned* artifact, so `inspect` on an old
@@ -30,6 +31,7 @@
             [voucha.invariants :as invariants]
             [voucha.kernel :as kernel]
             [voucha.model-p :as model-p]
+            [voucha.model-tla :as model-tla]
             [voucha.replay :as replay]
             [voucha.repo.artifact :as artifact]
             [voucha.repo.tree :as tree]
@@ -351,6 +353,50 @@
                       (println (format "FOUND %s BUG(S); traces under %s/PCheckerOutput/BugFinding" (:bugs r) dir))
                       (System/exit 1))))))))
 
+(defn cmd-prove
+  "voucha prove <ns/app-var> --root <Type> <id> --event <Event> [--payload <edn|file>]
+     [--children T=n,...] [--out <dir>] [--max-repeat N] [--drop] [--check [--liveness] [--workers N]]
+
+  Write a TLA+ specification of the definition -- the kernel's semantics with
+  the definition's tables, every planned transition translated exactly, and
+  the run's root, first event and payload -- and, with `--check`, run TLC over
+  it: every reachable state of that instance, deduplicated, against the
+  invariants; with `--liveness`, also that a terminal node never moves and
+  that the tree finishes under weak fairness. Exit 1 on a violation, with
+  TLC's trace."
+  [[app-sym & args]]
+  (let [opts (parse-flags args)
+        root-type (get opts "--root")
+        root-id (let [[_ _ id] (drop-while #(not= "--root" %) args)]
+                  (when (and id (not (str/starts-with? id "--"))) id))
+        event (get opts "--event")]
+    (when-not (and app-sym root-type root-id event)
+      (throw (ex-info (str "usage: voucha prove <ns/app-var> --root <Type> <id> --event <Event> [--payload <edn|file>] "
+                           "[--children T=n,...] [--out <dir>] [--max-repeat N] [--drop] [--check [--liveness] [--workers N]]")
+                      {:type ::usage})))
+    (let [artifact (compiler/compile-definition (load-definition app-sym))
+          children (into {} (for [kv (str/split (or (get opts "--children") "") #",") :when (seq kv)
+                                  :let [[t n] (str/split kv #"=")]]
+                              [t (or (some-> n parse-long) 1)]))
+          config {:root-type root-type :root-id root-id :first-event event
+                  :first-payload (or (read-payload (get opts "--payload")) {})
+                  :children children
+                  :max-repeat (or (some-> (get opts "--max-repeat") parse-long) 3)
+                  :allow-drop (boolean (get opts "--drop"))
+                  :liveness (boolean (get opts "--liveness"))}
+          name* (model-tla/module-name (:specs artifact))
+          dir (or (get opts "--out") (str "tmp/tla/" name*))
+          files (model-tla/generate artifact config)]
+      (doseq [p (model-tla/write! dir files)] (println "wrote" p))
+      (when (get opts "--check")
+        (println (format "checking %s with TLC ..." name*))
+        (let [r (model-tla/check! dir name* {:workers (or (get opts "--workers") "auto")})]
+          (cond
+            (:ok? r) (println (format "no violation: %d states generated, %d distinct" (:states r) (:distinct r)))
+            :else (do (println (:out r))
+                      (println (format "VIOLATION: %s" (:error r)))
+                      (System/exit 1))))))))
+
 (def commands
   {"init" cmd-init
    "dev" cmd-dev
@@ -366,7 +412,8 @@
    "verify" cmd-verify
    "check" cmd-check
    "model" cmd-model
-   "simulate" cmd-simulate})
+   "simulate" cmd-simulate
+   "prove" cmd-prove})
 
 (defn -main
   [& args]

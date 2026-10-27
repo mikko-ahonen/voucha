@@ -180,6 +180,29 @@ handler that does less than the definition allows may be fine where the model fi
 one that does something the definition does not declare is a bug the model cannot see. The
 simulator above runs the real handlers either way; the two complement each other.
 
+## Exhaustive checking: the TLA+ specification
+
+`voucha prove` writes the same model as a TLA+ specification and, with `--check`, runs TLC,
+the exhaustive model checker, over it:
+
+```
+voucha prove voucha.example.order/app --root Order O1 --event OrderPlaced \
+    --payload '{:customer "C-9" :items [{:item-id "O1-L1" :sku "A" :qty 2 :price 10}]}' --check
+```
+
+Where the P checker samples schedules, TLC enumerates every reachable state of the instance,
+deduplicated and across cores, and reports the exact count, which is a bound rather than a
+statistic: the order above has 958 distinct states, all visited. The same invariants are
+checked, no rejected event, no child in a state its parent forbids, no quiescent tree with a
+live root; with `--liveness` TLC also checks that a terminal node never moves and that the tree
+finishes under weak fairness, which is the correct statement of "every tree completes". A
+violation comes with the state sequence that reaches it.
+
+The specification is a step toward proof. TLC checks a bounded instance; an inductive
+invariant, checked by Apalache or proven in TLAPS, would hold for every size. That needs the
+node data typed, which is the schemas the handler IR plan defers, and is the next step on this
+path.
+
 ## The invariant oracle
 
 `voucha.invariants/check-all` checks a database for things that must never be true: an

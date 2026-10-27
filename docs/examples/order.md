@@ -95,6 +95,13 @@ curl -XPOST localhost:8710/event -d '{"tree-id":"o1","node-id":"O1","event-type"
 curl localhost:8710/tree/o1
 ```
 
+Every reachable state of it, exhaustively, with TLC:
+
+```bash
+bin/voucha prove voucha.example.order/app --root Order O1 --event OrderPlaced \
+    --payload '{:customer "C-9" :items [{:item-id "O1-L1" :sku "A" :qty 2 :price 10}]}' --check --liveness
+```
+
 Every interleaving of it, in memory:
 
 ```bash
