@@ -45,7 +45,9 @@
     (seq (.counter ann)) (update :requires (fnil conj [])
                                  {:constraint :counter :counter (keyword (.counter ann))
                                   :op (keyword (.counterOp ann)) :value (.counterValue ann)})
-    (.auto ann) (assoc :auto true)))
+    (.auto ann) (assoc :auto true)
+    (seq (.creates ann)) (assoc :creates (vec (.creates ann)))
+    (seq (.commands ann)) (assoc :commands (vec (.commands ann)))))
 
 (defn- annotated-methods
   [^Class klass]

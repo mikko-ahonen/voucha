@@ -55,7 +55,8 @@ public final class OrderHandlers {
      * created and commanded in this same plan; the kernel creates them before the
      * command is delivered.
      */
-    @Transition(nodeType = "Order", from = "ORDER_VALIDATING", on = "OrderValid", to = "ORDER_RESERVE_ITEMS")
+    @Transition(nodeType = "Order", from = "ORDER_VALIDATING", on = "OrderValid", to = "ORDER_RESERVE_ITEMS",
+                creates = {"Item"}, commands = {"ItemReserveCommanded"})
     public IPersistentMap reserve(NodeContext ctx, Event event) {
         var plan = ctx.plan().state("ORDER_RESERVE_ITEMS");
         for (Object line : (Iterable<?>) ctx.data("items")) {

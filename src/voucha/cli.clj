@@ -12,7 +12,7 @@
     voucha send-event submit an event to a node
     voucha replay     reconstruct or verify past execution
     voucha check      run the invariant oracle over the whole database
-    voucha export-model  write a P model skeleton of a compiled definition
+    voucha model      write a P model of a definition, and check it with the P checker
     voucha simulate   explore every interleaving of a tree in memory, checking the invariants
 
   Commands that read a tree read its *pinned* artifact, so `inspect` on an old
@@ -26,9 +26,9 @@
             [voucha.db :as db]
             [voucha.graph :as graph]
             [voucha.inspect :as inspect]
-            [voucha.export-p :as export-p]
             [voucha.invariants :as invariants]
             [voucha.kernel :as kernel]
+            [voucha.model-p :as model-p]
             [voucha.replay :as replay]
             [voucha.repo.artifact :as artifact]
             [voucha.repo.tree :as tree]
@@ -293,16 +293,48 @@
           (println (if (empty? (:violations r)) "no violations" "VIOLATIONS"))
           (when (seq (:violations r)) (System/exit 1)))))))
 
-(defn cmd-export-model
-  "voucha export-model <ns/definition-var> [<out-file>] -- a P model skeleton (D15)."
-  [[definition-sym out-file]]
-  (when-not definition-sym
-    (throw (ex-info "usage: voucha export-model <ns/definition-var> [<out-file>]" {:type ::usage})))
-  (let [artifact (compiler/compile-definition (load-definition definition-sym))
-        src (export-p/generate artifact)]
-    (if out-file
-      (do (spit out-file src) (println (format "wrote %s (artifact %s)" out-file (subs (:artifact-id artifact) 0 16))))
-      (println src))))
+(defn cmd-model
+  "voucha model <ns/app-var> --root <Type> --event <Event> [--children Batch=2,Transaction=2]
+     [--out <dir>] [--max-repeat N] [--drop] [--check [--schedules N]]
+
+  Write a complete P model of the definition: the kernel's semantics with the
+  definition's tables, a driver that creates one root of <Type> and sends it
+  <Event>, and the specs. `--children` says how many children a creating
+  transition makes of each type (default 1). `--drop` lets effects be lost.
+  With `--check`, compile and run the P checker (`p` on the PATH) over the
+  schedules and report; exit 1 on a bug, with the checker's trace."
+  [[app-sym & args]]
+  (let [opts (parse-flags args)
+        root-type (get opts "--root")
+        event (get opts "--event")]
+    (when-not (and app-sym root-type event)
+      (throw (ex-info (str "usage: voucha model <ns/app-var> --root <Type> --event <Event> "
+                           "[--children T=n,...] [--out <dir>] [--max-repeat N] [--drop] [--check [--schedules N]]")
+                      {:type ::usage})))
+    (let [artifact (compiler/compile-definition (load-definition app-sym))
+          children (into {} (for [kv (str/split (or (get opts "--children") "") #",") :when (seq kv)
+                                  :let [[t n] (str/split kv #"=")]]
+                              [t (or (some-> n parse-long) 1)]))
+          config {:root-type root-type :first-event event :children children
+                  :max-repeat (or (some-> (get opts "--max-repeat") parse-long) 3)
+                  :allow-drop (boolean (get opts "--drop"))}
+          name* (model-p/project-name (:specs artifact))
+          dir (or (get opts "--out") (str "tmp/model/" name*))
+          files (model-p/generate artifact config)]
+      (doseq [p (model-p/write! dir files)] (println "wrote" p))
+      (when (get opts "--check")
+        (let [schedules (or (some-> (get opts "--schedules") parse-long) 1000)
+              _ (println (format "checking %s over %d schedules ..." name* schedules))
+              r (model-p/check! dir name* {:schedules schedules})]
+          (cond
+            (:error r) (do (println (:out r)) (println (:error r)) (System/exit 1))
+            (:ok? r) (println (format "no bugs found in %d schedules" schedules))
+            :else (do (println (:out r))
+                      (when (:trace r)
+                        (println "--- trace of the first bug ---")
+                        (println (:trace r)))
+                      (println (format "FOUND %s BUG(S); traces under %s/PCheckerOutput/BugFinding" (:bugs r) dir))
+                      (System/exit 1))))))))
 
 (def commands
   {"init" cmd-init
@@ -318,7 +350,7 @@
    "replay" cmd-replay
    "verify" cmd-verify
    "check" cmd-check
-   "export-model" cmd-export-model
+   "model" cmd-model
    "simulate" cmd-simulate})
 
 (defn -main

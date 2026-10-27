@@ -70,8 +70,8 @@ PostgreSQL provides the log, the queue and the locking.
 - **Operability.** `voucha why` tells you which rule is blocking a node. Interventions are events
   with an operator and a reason, never SQL.
 - **Testing built in.** A harness for process tests, scripted fakes for external systems, a
-  simulator that explores interleavings without a database, and an invariant oracle over the
-  store.
+  simulator that explores interleavings without a database, an invariant oracle over the
+  store, and a generated model of the definition for the P model checker.
 - **Java and Clojure.** Annotated methods in Java and a plan API in Clojure produce the same
   artifact; the kernel cannot tell which wrote a handler. A process can be written entirely in
   either.

@@ -62,4 +62,13 @@ public @interface Transition {
      * last one without.
      */
     boolean auto() default false;
+
+    /** Child node types the handler creates, for the model checker (`voucha model`). */
+    String[] creates() default {};
+
+    /**
+     * Events the handler sends to the children it creates, or to every child when
+     * it creates none; for the model checker.
+     */
+    String[] commands() default {};
 }

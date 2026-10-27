@@ -94,7 +94,12 @@
   liveness at quiescence and expected states. Its first run found and led to the fix of a profile
   liveness bug: a batch (or file) entering an aggregation phase with nothing left to wait for now
   moves itself on (`BatchNoPendingWork`, `FileNoPendingWork`).
-- `voucha export-model` (D15, skeleton): a P model of the artifact's state machines and events.
+- `voucha model`: a complete P model of a definition, generated from the artifact -- the
+  kernel's semantics (event order per node, routing, counters, hierarchy rules, auto
+  transitions, effect outcomes) with the definition's tables -- plus a driver and the specs,
+  and `--check` to run the P checker on it. Handlers are abstracted to what the definition
+  declares they may do; `:creates` and `:commands` on a transition declare the children a
+  handler creates and the commands it sends them. Replaces the `export-model` skeleton.
 - `:ignores` on a node type: events a state drops as ignored instead of rejecting, as a failed
   transaction does with the batch's pay command. The Java builder has `ignores(...)`.
 - `voucha simulate`: the simulator as a command. One tree from its root's first event, every

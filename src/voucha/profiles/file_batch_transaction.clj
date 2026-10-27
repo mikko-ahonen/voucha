@@ -214,7 +214,8 @@
     :handler 'file/received
     :effects ["file.writeReceive"] :await ["ReceiveFileWritten"]}
    {:node-type "File" :from "WRITING_RECEIVE_FILE" :on "ReceiveFileWritten" :to "FILE_PROCESS_BATCHES"
-    :handler 'file/start-batches}
+    :handler 'file/start-batches
+    :creates ["Batch"] :commands ["BatchStartCommanded"]}
    {:node-type "File" :from "WRITING_RECEIVE_FILE" :on "ReceiveFileWriteFailed" :to "FILE_PERMANENT_FAILURE"
     :handler 'file/fail}
    ;; The decision, taken on entry: every batch completed or rejected, or not yet.
@@ -243,7 +244,8 @@
     :emit ["BatchValidated" "BatchRejected"]
     :requires [{:constraint :ancestor-state :node-type "File" :forbidden ["FILE_PERMANENT_FAILURE"]}]}
    {:node-type "Batch" :from "BATCH_VALIDATING" :on "BatchValidated" :to "BATCH_SCREEN_TRANSACTIONS"
-    :handler 'batch/prepare}
+    :handler 'batch/prepare
+    :creates ["Transaction"] :commands ["TransactionStartCommanded"]}
    {:node-type "Batch" :from "BATCH_VALIDATING" :on "BatchRejected" :to "BATCH_REJECTED"
     :handler 'batch/rejected
     :emit ["BatchSettled"]}
@@ -252,7 +254,8 @@
    {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "AllTransactionsScreened" :to "BATCH_PAY_TRANSACTIONS"
     :auto true
     :requires [{:constraint :counters-cover-children :counters [:tx-ready :tx-failed]}]
-    :handler 'batch/start-paying}
+    :handler 'batch/start-paying
+    :commands ["TransactionPayCommanded"]}
    {:node-type "Batch" :from "BATCH_SCREEN_TRANSACTIONS" :on "ScreeningPending" :to "BATCH_PROCESSING"
     :auto true}
    ;; Phase 2, paying. Decision: every transaction paid or failed? Then the batch
@@ -321,7 +324,8 @@
    ;; retried up to a bound.
    {:node-type "Transaction" :from "TX_SCREENED" :on "TransactionPayCommanded" :to "TX_PAYING"
     :handler 'tx/start-paying
-    :requires [under-processing-batch]}
+    :requires [under-processing-batch]
+    :creates ["Attempt"] :commands ["AttemptCommanded"]}
 
    {:node-type "Transaction" :from "TX_PAYING" :on "AttemptSucceeded" :to "TX_COMPLETED"
     :handler 'tx/paid
@@ -331,7 +335,8 @@
     :emit ["TransactionRetry" "TransactionGaveUp"]}
    {:node-type "Transaction" :from "TX_PAY_RETRY_WAIT" :on "TransactionRetry" :to "TX_PAYING"
     :handler 'tx/start-paying
-    :requires [under-processing-batch]}
+    :requires [under-processing-batch]
+    :creates ["Attempt"] :commands ["AttemptCommanded"]}
    {:node-type "Transaction" :from "TX_PAY_RETRY_WAIT" :on "TransactionGaveUp" :to "TX_FAILED"
     :handler 'tx/fail
     :emit ["TransactionFailedSettled"]}

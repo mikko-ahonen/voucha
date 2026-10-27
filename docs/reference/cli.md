@@ -22,7 +22,7 @@
 | `voucha replay <tree> [node]` | reconstruct the node's (or tree's) history from the log |
 | `voucha verify <tree> <ns/app-var>` | re-run every recorded handler and compare; exit 1 on divergence |
 | `voucha check [<ns/app-var>]` | run the invariant oracle over the whole database; with an app var, replay fidelity too; exit 1 on any violation |
-| `voucha export-model <ns/var> [file]` | write a P model skeleton of the definition's state machines |
+| `voucha model <ns/app-var> --root <Type> --event <Event> [--children T=n,...] [--out <dir>] [--max-repeat N] [--drop] [--check [--schedules N]]` | write a complete P model of the definition under `<dir>` (default `tmp/model/<profile>`): the kernel's semantics with the definition's tables, a driver that creates one root and sends it the event, and the specs; with `--check`, compile and run the P checker and exit 1 on a bug, printing its trace |
 | `voucha simulate <ns/app-var> --root <Type> <id> --event <Event> [--payload <edn\|file>] [--handlers <ns/var>] [--walks N [--steps N] [--seed N]] [--max-worlds N] [--succeed]` | explore every interleaving of one tree in memory, from the root's first event, with no database; with `--walks`, seeded random walks instead; exit 1 on any violation |
 
 An app var is a map with `:definition`, `:handlers`, `:effect-adapters` and `:store-adapters`,

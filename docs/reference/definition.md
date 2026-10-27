@@ -117,6 +117,8 @@ event) triple.
 | `:effects` | no | effects the handler may create; each must be in the node type's `:may-emit-effects` |
 | `:await` | no | events the node expects next; each must be an outcome event of one of the transition's effects, or any declared event |
 | `:emit` | no | events the handler may emit |
+| `:creates` | no | child node types the handler creates, e.g. `["Transaction"]`; for the model checker |
+| `:commands` | no | events the handler sends to the children it creates, or to every child when it creates none; for the model checker |
 | `:requires` | no | hierarchy rules, below |
 | `:policies` | no | names from the top-level `:policies` map |
 
@@ -213,6 +215,7 @@ most cases the fixes to choose from.
 | `:terminal-parent-allows-nonterminal-child` | a terminal parent state permits a live child |
 | `:invalid-transition` | a transition from a terminal state |
 | `:ambiguous-ignore` | a state both ignores an event in `:ignores` and has a transition on it |
+| `:illegal-child-type` | a transition's `:creates` names a type the node may not contain |
 | `:duplicate-transition`, `:ambiguous-event-route` | two transitions or two routes claim the same event |
 | `:missing-handler` | a transition names no handler |
 | `:effect-not-permitted` | a transition creates an effect its node type may not emit |

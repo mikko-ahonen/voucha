@@ -299,6 +299,19 @@
                                [(format "remove %s from %s's :terminal-states" from node-type)
                                 "or remove this transition"])
                           errors)
+                 ;; what the handler may create and command, for the model
+                 errors (reduce (fn [errors ct]
+                                  (if (some #{ct} (get-in d [:node-types node-type :may-contain]))
+                                    errors
+                                    (err errors :illegal-child-type
+                                         (format "%s: creates %s, which %s may not contain." where ct node-type))))
+                                errors (:creates t))
+                 errors (reduce (fn [errors e]
+                                  (if (contains? events e)
+                                    errors
+                                    (err errors :unknown-event
+                                         (format "%s: commands %s, which is not declared in :events." where e))))
+                                errors (:commands t))
                  ;; effect permissions (design 16, 35)
                  permitted (set (get-in d [:node-types node-type :may-emit-effects]))
                  errors (reduce (fn [errors e]
