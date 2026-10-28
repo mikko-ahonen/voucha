@@ -2,8 +2,8 @@
 
 ## Introduction
 
-Modern business systems are complex and fragile. Most transactions within an organization need several
-systems to interoperate, and the chain often reaches services in another organization, over
+Modern business systems are complex and often too fragile. Most transactions within an organization need several
+systems to interoperate, and the chain may reach services in another organization, over
 unreliable networks.
 
 Historically, reliable systems were built on Transaction Processing (TP) monitors on mainframes. Their
@@ -13,13 +13,13 @@ industry. A distributed transaction couples the availabilities of all participan
 enlist a third party you do not control.
 
 It was replaced by **eventual consistency**: replicas converge once updates stop, but it has weak 
-guarantees for a typical situation. There is no particular moment when a business rules such as 
+guarantees for the typical situation. There is no particular moment when a business rules such as 
 "every debit has a matching credit" holds, and every consumer of the data must be built around the
 gap. As there are typically many consumers, including frontends, the consistency problem is multiplied.
 
 The proposed remedy is the **saga**: a sequence of local transactions, each with a compensating action
 that undoes it if a later step fails. This is undermined by two facts. Firstly, compensation often does not
-exist -- money already sent, a message already delivered, a letter already posted. Secondly, sagas give
+exist -- money is already sent, a message is already delivered, a letter is already posted. Secondly, sagas give
 up isolation: between steps, every other reader sees the intermediate state and may act on it. Of the
 ACID properties, a saga can only guarantee durability.
 
@@ -27,6 +27,11 @@ Transactional message queues can close some of the gap, but the popular queues o
 Kafka transactions, for example, make a group of writes and the consumer's offset commit atomic within
 Kafka. The recipient's processing cannot participate in the transaction. End-to-end transactions 
 stop at the broker.
+
+In practice, building reliable systems using queues creates a complex implicit distributed state machine. 
+When the states are implicit, there is no way to directly inspect the state of the process becomes,
+but it has to be reasoned: for example when a message is in a dead letter queue, it has failed. You often
+need to find out from logs.
 
 There are no general solutions for the distributed failure modes which the TP monitors made impossible. They are
 rare, and most organizations absorb them with manual reconciliation and error investigation by 
