@@ -1,0 +1,14 @@
+# The P language toolchain (https://p-org.github.io/P/), for checking the
+# models `voucha export-model` writes: `p compile`, `p check`. P is a .NET
+# global tool pinned to the .NET 8 SDK, from Microsoft's Ubuntu 22.04 feed; its
+# compiler also needs a Java 11+ runtime, which the Temurin base provides.
+# The tool itself is installed per user below, since dotnet puts global tools
+# under the installing user's home.
+RUN curl -fsSL -o /tmp/packages-microsoft-prod.deb \
+        https://packages.microsoft.com/config/ubuntu/22.04/packages-microsoft-prod.deb \
+    && dpkg -i /tmp/packages-microsoft-prod.deb \
+    && rm /tmp/packages-microsoft-prod.deb \
+    && apt-get update && apt-get install --no-install-recommends -y dotnet-sdk-8.0 \
+    && rm -rf /var/lib/apt/lists/*
+ENV DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+    DOTNET_NOLOGO=1
