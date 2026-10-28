@@ -117,6 +117,16 @@
   the initial-state check passes; the step and implication checks exhaust memory at the
   bounds tried, the data being the cost, which the next step addresses. The image installs
   Apalache.
+- The typed specification abstracted and specialised: integer ids allocated fresh, scalar
+  fields only (collections are not carried; a loop over records creates a checker-chosen number
+  of children with arbitrary records, a count or a sum is an arbitrary integer), counting rules
+  as quantifiers, and one action per transition with literal states, guards and emits, no table
+  indexed symbolically, which cut a step of the SEPA specification from minutes or memory
+  exhaustion to seconds. The invariant the induction starts from carries what the runtime
+  guarantees, derived from the definition: child types and the creating parent's states, who may
+  have sent a queued event and where the sender is, effect outcomes matched to effects, one auto
+  request per node, creation commands first, and every node accepting its queued events in
+  order. `--bounds` defaults to 3,3,3.
 - Java handlers read as plans (`voucha.sdk.java-plan`, phase C of the handler IR): with the
   handlers' source files given as `:sources`, every annotated method in the extractor's subset
   becomes a `:plan` on its transition; a method outside it fails assembly by name, or stays code

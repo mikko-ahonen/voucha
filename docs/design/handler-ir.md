@@ -183,10 +183,30 @@ to the code, because the code is the IR.
   runs Apalache's bounded check and `--inductive` the three checks of the inductive invariant,
   with `--lemmas` for the application's strengthening. Measured on SEPA: type-checks, the
   initial-state check passes, the step and implication checks exhaust memory even at small
-  bounds because the typed data (nested sets of records) makes the symbolic start state huge.
-  Next: abstract the data in the typed specification to the fields rules and properties read.
-  Still out: SMT contracts over a plan; schemas on the Java builder, so the order example gets
-  a typed specification too.
+  bounds because the typed data (nested sets of records) made the symbolic start state huge.
+- **F. The abstraction and the specialisation** -- implemented 2026-10-28. The typed
+  specification keeps what a proof reads: integer ids allocated fresh; scalar fields only, with
+  collections not carried (a loop over records creates a checker-chosen number of children up
+  to the `--children` bound, each commanded with an arbitrary record; a count or a sum is an
+  arbitrary integer); counting rules as quantifiers. The definition is specialised per
+  transition: one action each with literal states, guards, destination and emits, and no table
+  indexed by a symbolic value. Measured on SEPA, one symbolic step: 279 s with the tables as
+  operators (Apalache rebuilt the 45-transition sequence at every reference, a million tuple
+  cells), out of memory with the tables as constants (Z3 compared every nested cell of the
+  records), 25 s specialised. The invariant the induction starts from carries what the runtime
+  guarantees, derived from the definition, found by reading the step check's counterexamples
+  one by one: child types and where the creating parent can be (the target state of the
+  creating transition or one reachable from it), who may have sent a queued event and where
+  the sender can be, effect outcomes matched to effects, one auto request per node, creation
+  commands first, and every node accepting its queued events in order from its state now,
+  simulated as a fold over the queue with the destination table as literal cases, which is the
+  rule a queued system needs for the step to close. With it the step check at bounds 2,2,2
+  finishes in under a minute; at 3,3,3 it did not finish in fifteen minutes, the post-state's
+  queue and tree being the cost, so 2,2,2 is the default. What remains for SEPA is the
+  application's own lemmas, in particular a progress lemma for `NotDead` (a non-terminal tree
+  always has a queued event, a live effect or an enabled auto transition somewhere), which is
+  what `--lemmas` is for. Still out: SMT contracts over a plan; schemas on the Java builder, so
+  the order example gets a typed specification too.
 
 ## 8. Risks and the answers to them
 

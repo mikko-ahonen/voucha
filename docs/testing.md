@@ -226,22 +226,42 @@ the lemmas a loop with a solver rather than a paper exercise. `--symbolic N` run
 bounded symbolic check instead, every behaviour of up to N steps, which is the same coverage
 TLC gives but reasoned rather than enumerated.
 
-Where this stands on the SEPA example, measured: the typed specification type-checks, and the
-first of the three checks passes, the initial state satisfies the invariant. The step check and
-the implication check, which start from an arbitrary well-formed state of the bounded shape,
-did not finish: at the default bounds of six they exhausted an 8 GB heap, and at bounds of two
-the solver process was killed after ten minutes with 10 GB. The cost is in the data: a node's
-record carries the file's batches, each with its transactions, and Apalache encodes every
-possible such value symbolically. The bounded symbolic check at four steps exhausted memory
-for the same reason. The route from here is an abstraction of the data in the typed
-specification, keeping only the fields the hierarchy rules and the properties read, and that
-is the next step on this path; until then, "proven for every size" is not a claim this tooling
-supports for the example, and "exhaustively checked for the instances TLC finishes" is.
+The typed specification is an abstraction of the model, kept to what a proof reads. Node ids
+are integers allocated fresh. A node's data is a record of the scalar fields of its type's
+`:data` schema and a payload a record of the scalar fields of the `:payloads` schemas;
+collections are not carried. A plan that creates one child per record of a collection creates
+instead some number of children, chosen by the checker up to the largest `--children` bound,
+each commanded with an arbitrary record of the scalars its schema declares, and a count or a sum
+over a collection is an arbitrary integer: every file is covered, and the properties hold of the
+abstraction only if they hold of every file. There is no absent value: a field has its type's
+default, and a field a handler asks about with `:nil?` is declared `[:maybe T]`. The definition
+is specialised per transition, one action each with literal states, guards, destination and
+emits, and no table indexed by a symbolic value, which is what makes a step cheap for the
+solver: a step of the SEPA specification takes seconds where the first version took minutes
+or exhausted memory.
 
-The typed specification has no absent value: a field has its type's default, and a field a
-handler asks about with `:nil?` is declared `[:maybe T]`. Loops and sums are folds, the ancestor
-walk is unrolled to the depth of the hierarchy, and node ids are triples of base, tag and
-number, which is what the plan extractor's `:str` becomes.
+The invariant the induction starts from carries what the runtime guarantees of any state,
+derived from the definition: children are of the types their parent creates, and the parent is
+in the creating transition's target state or one reachable from it; a queued event is one its
+target's type handles, from nothing (the first event, or an effect's outcome, matched to an
+effect the target owns in that status), from the target itself, its parent, or a descendant, and
+the sender is in the emitting transition's target state or beyond; an auto request names an auto
+transition and there is at most one per node; a creation command is the first event its fresh
+child sees; and each node accepts its queued events in order from its state now, which is the
+rule a queued system needs for the step to close. What is left for `--lemmas` is the
+application's own: what its guards and counters guarantee about the children.
+
+Where this stands on the SEPA example, measured at the default bounds of two: the
+specification type-checks; the initial state satisfies the invariant (23 s), the invariant
+implies the properties (24 s), and the step check reports its counterexample in 36 s. Each
+counterexample so far was a state the runtime cannot produce, which is how the rules above were
+found; the one it reports now is the application's: a file whose batches are done, with no
+result-file effect and nothing queued, so the tree goes quiet without finishing. That is the
+progress lemma `NotDead` needs, that a node in a state entered by requesting an effect still
+owns that effect or has its outcome queued, and it is what `--lemmas` is for. At bounds of three
+the step check did not finish in fifteen minutes. "Proven for every size" is a claim this
+tooling makes only when all three checks pass; "exhaustively checked for the instances TLC
+finishes" is what the example has.
 
 ## The invariant oracle
 

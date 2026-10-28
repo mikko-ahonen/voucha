@@ -1,7 +1,8 @@
 (ns voucha.model-apalache-test
-  "The typed TLA+ specification for Apalache: generated from the artifact and
-  the schemas, and, when Apalache is installed, type-checked and run through
-  the first induction check. Apalache is not assumed by CI."
+  "The typed, abstracted TLA+ specification for Apalache: generated from the
+  artifact and the schemas, one action per transition, and, when Apalache is
+  installed, type-checked and run through the first induction check. Apalache
+  is not assumed by CI."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [voucha.compiler :as compiler]
@@ -18,19 +19,28 @@
   (let [files (apa/generate sepa config)
         tla (get files "file_batch_transaction_typed.tla")]
     (is (= ["file_batch_transaction_typed.tla"] (keys files)))
-    (testing "aliases from the schemas"
-      (is (str/includes? tla "@typeAlias: id = <<Str, Str, Int>>;"))
-      (is (re-find #"@typeAlias: data = \{ .*attempts: Int.*pay_commanded: Bool.*transactions: Set\(\{ amount: Int, payment_type: Str, tx_id: Str \}\)" tla))
+    (testing "aliases from the schemas, scalars only"
+      (is (re-find #"@typeAlias: data = \{ .*attempts: Int.*pay_commanded: Bool.*\};" tla))
+      (is (not (str/includes? tla "transactions: Set(")) "a collection is not carried in the typed state")
       (is (re-find #"@typeAlias: payload = \{ .*control_sum: \{ some: Bool, v: Int \}" tla) "a maybe field is a record with a flag"))
-    (testing "plans over typed records"
-      (is (str/includes? tla "(~(payload.control_sum).some) \\/ ((payload.control_sum).v = ") "a :nil? test on a maybe field, and its value")
-      (is (str/includes? tla "ApaFoldSet(Add, 0, payload.transactions)") "a sum is a fold")
-      (is (str/includes? tla "!.children = @ \\cup {[id |-> <<(v_t).tx_id, \"\", 0>>, type |-> \"Transaction\"]}") "a child id from a record field")
-      (is (str/includes? tla "<<node[1], \"-A\", (IF d0.attempts /= 0 THEN d0.attempts ELSE 0)>>") "an attempt id built from the transaction's"))
+    (testing "plans over typed records, abstracted"
+      (is (str/includes? tla "(~(payload.control_sum).some) \\/ ((payload.control_sum).v = Gen(1))") "a :nil? test on a maybe field, and a sum over a collection as any integer")
+      (is (str/includes? tla "ApaFoldSet(Step, a16, {i \\in 1..MaxChildren : i <= kids})") "a loop over records creates some number of children")
+      (is (str/includes? tla "!.children = @ \\cup {[id |-> acc.next, type |-> \"Transaction\"]}") "a child takes the next fresh id")
+      (is (str/includes? tla "v_t == Gen(1)") "the record a loop binds is arbitrary"))
+    (testing "the definition, specialised per transition"
+      (is (str/includes? tla "Match_39(ns, id, ev) == ns[id].type = \"Transaction\" /\\ ns[id].state = \"TX_SCREENED\" /\\ ev = \"TransactionPayCommanded\""))
+      (is (str/includes? tla "Guards_39(ns, efs, n) == (LET other == ns[n].parent IN other /= NoId /\\ ns[other].state \\in {\"BATCH_SCREEN_TRANSACTIONS\"") "a parent-state guard as a literal")
+      (is (re-find #"Guards_\d+\(ns, efs, n\) == \(\\A c \\in ChildrenIn\(ns, n\) : Counted_Batch_\w+\(ns, c\)( \\/ Counted_Batch_\w+\(ns, c\))+\)" tla) "the cover rule as a quantifier")
+      (is (str/includes? tla "Ignores(nt, st, ev) == (nt = \"Transaction\" /\\ st = \"TX_FAILED\" /\\ ev = \"TransactionPayCommanded\")"))
+      (is (re-find #"\\/ \\E i \\in DOMAIN queue : Eligible\(i\) /\\ Fire_39\(i\)" tla) "one action per transition")
+      (is (not (str/includes? tla "T[ti]")) "no table indexed symbolically"))
     (testing "the run and the invariant"
-      (is (str/includes? tla "RootId == <<\"F1\", \"\", 0>>"))
-      (is (str/includes? tla "control_sum |-> [some |-> TRUE, v |-> 100]"))
-      (is (str/includes? tla "IndInv == WellFormed /\\ Properties /\\ Lemmas"))
+      (is (str/includes? tla "RootType == \"File\""))
+      (is (str/includes? tla "FirstPayload == [DefaultPayload EXCEPT !.name = \"f\"]") "the scalar fields of the first payload")
+      (is (str/includes? tla "NodeBound == 2"))
+      (is (str/includes? tla "IndInv == WellFormed /\\ Accepted /\\ Properties /\\ Lemmas"))
+      (is (str/includes? tla "AutoEventsFrom(t, s) == CASE") "the queued events are accepted in order, auto requests along auto transitions")
       (is (str/includes? tla "Lemmas == TRUE")))
     (is (= files (apa/generate sepa config)) "deterministic")))
 
