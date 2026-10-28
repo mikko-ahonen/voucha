@@ -31,6 +31,18 @@ RUN apt-get update && apt-get install --no-install-recommends -y \
     rlwrap \
     && rm -rf /var/lib/apt/lists/*
 
+# sops + age — decrypt the project-scoped secrets store (secrets.sops.json)
+# for the `secret` CLI the private-cli layer installs. The per-project age key
+# is mounted at ~/.config/sops/age/keys.txt (see compose). Same leg as the
+# django-app template; jammy ships `age` in universe.
+ARG SOPS_VERSION=3.9.4
+RUN apt-get update && apt-get install --no-install-recommends -y age \
+    && ARCH=$(dpkg --print-architecture) \
+    && curl -fsSLo /usr/local/bin/sops \
+        "https://github.com/getsops/sops/releases/download/v${SOPS_VERSION}/sops-v${SOPS_VERSION}.linux.${ARCH}" \
+    && chmod 0755 /usr/local/bin/sops \
+    && rm -rf /var/lib/apt/lists/*
+
 # Official Clojure CLI (deps.edn / tools.build tooling). Installs `clojure`
 # and `clj` into /usr/local/bin. Pinned via CLOJURE_VERSION for reproducible
 # builds; bump the ARG to upgrade.
