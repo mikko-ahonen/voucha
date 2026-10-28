@@ -206,7 +206,8 @@ to the code, because the code is the IR.
   application's own lemmas, in particular a progress lemma for `NotDead` (a non-terminal tree
   always has a queued event, a live effect or an enabled auto transition somewhere), which is
   what `--lemmas` is for. Still out: SMT contracts over a plan; schemas on the Java builder, so
-  the order example gets a typed specification too.
+  the order example gets a typed specification too; and declarative invariants, the proposal in
+  [invariants.md](invariants.md), not yet decided.
 
 ## 8. Risks and the answers to them
 
