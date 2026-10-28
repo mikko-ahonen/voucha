@@ -36,6 +36,10 @@ services:
       - ~/.ssh/voucha_tulisalama:/home/dev/.ssh/voucha_tulisalama:ro
       - ./dev/ssh_config:/home/dev/.ssh/config:ro
       - ~/.ssh/voucha_github:/home/dev/.ssh/voucha_github:ro
+      # Project-scoped age key (agent can `secret get/set`, `brain`); never
+      # the master — independent of scoped-git mode, so it sits outside that
+      # branch. Provision/rotate with `tl project-key rotate voucha`.
+      - ~/.config/sops/age/voucha.txt:/home/dev/.config/sops/age/keys.txt:ro
     environment:
       - CLAUDE_CONFIG_DIR=/workspaces/claude
       - CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1

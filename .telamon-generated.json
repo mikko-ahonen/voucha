@@ -18,7 +18,7 @@
   "dev/screen-shell.sh": "03b60dd87e36f51c07bc802fbef277b62b27a15f292ad816bf7ddef7855d71b3",
   "dev/screenrc": "a27d2859e8949d9f9b27d0ff46d4952775bdf1386115e5e79784f7750223e521",
   "dev/ssh_config": "d9b984e060450b02ee371c899450d8ec3323fde51ddafb46c7f016f5de9f5081",
-  "docker-compose.yml": "dcd9400fbd1f5d6948916dda7e8602cfc53203be5f0daca002a20e15ef677850",
+  "docker-compose.yml": "fcf3e0e09d8ae5e893132604518263dbbe3e2d41e7539e9519fae4583f7d4d86",
   "docs/claude/concept.md": "b2ddb1700c857cbfe9f1fc631d7be58fbf3cb924db8251f01dc964feb995f7ce",
   "docs/claude/design.md": "55edb62c73c4a5574090af52f2894820a0a3d55f3eaaf0a21608d9391f3c0367",
   "docs/claude/e2e.md": "25a8f2e4571888354c56d3ecbae38c8486cc9ae8fb677990f6323a28d9224c66",
