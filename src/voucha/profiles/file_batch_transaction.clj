@@ -144,10 +144,34 @@
   {:constraint :parent-state :allowed ["BATCH_SCREEN_TRANSACTIONS" "BATCH_PROCESSING" "BATCH_PAY_TRANSACTIONS"]})
 (def ^:private under-paying-transaction {:constraint :parent-state :allowed ["TX_PAYING"]})
 
+;; The shapes of the data the handlers read and write, for the typed
+;; specification (`voucha prove --inductive`): a field is :int, :str, :bool,
+;; [:set record] or [:maybe T] when a handler asks whether it is absent.
+(def ^:private transaction-record {:tx-id :str :amount :int :payment-type :str})
+(def ^:private batch-record {:batch-id :str :control-sum [:maybe :int] :count [:maybe :int]
+                             :transactions [:set transaction-record]})
+
+(def payloads
+  {"FileReceived" {:name :str :batches [:set batch-record]}
+   "BatchStartCommanded" {:transactions [:set transaction-record] :control-sum [:maybe :int] :count [:maybe :int]}
+   "TransactionStartCommanded" transaction-record
+   "AttemptCommanded" {:payment-type :str :amount :int}
+   "TransactionCancelled" {:reason :str}
+   "TransactionValidationFailed" {:reason :str}
+   "ReceiveFileWriteFailed" {:error :str}
+   "ResultFileWriteFailed" {:error :str}
+   "AccountDebitFailed" {:error :str}
+   "InstPaymentRejected" {:error :str}
+   "SctPaymentRejected" {:error :str}
+   "InstPaymentAccepted" {:rail-ref :str}
+   "SctPaymentAccepted" {:rail-ref :str}
+   "DebitReversalFailed" {:error :str}})
+
 (def node-types
   {"File"
    {:may-contain ["Batch"]
     :initial-state "FILE_NEW"
+    :data {:batches [:set batch-record] :children [:set :str] :error :str}
     ;; FILE_PROCESS_BATCHES is the decision: all batches processed, or some still
     ;; pending? Its auto transitions choose, from the counters, between
     ;; FILE_BATCHES_PROCESSED and FILE_PROCESS_BATCH, where the batches run and
@@ -165,6 +189,8 @@
    "Batch"
    {:may-contain ["Transaction"]
     :initial-state "BATCH_NEW"
+    :data {:transactions [:set transaction-record] :children [:set :str] :outcome :str :error :str
+           :pay-commanded :bool :paid :int :failed :int}
     ;; Two phases, screen every transaction then pay the survivors, each a
     ;; decision state: an auto transition over the counters. BATCH_PROCESSING is
     ;; where the transactions live, in both phases; a transaction's settle event
@@ -184,6 +210,7 @@
    "Transaction"
    {:may-contain ["Attempt"]
     :initial-state "TX_NEW"
+    :data {:amount :int :payment-type :str :screening-retries :int :attempts :int :error :str}
     ;; Screening and paying each have a call state and a retry wait. The
     ;; attempts live in TX_PAYING, one per cycle.
     :states ["TX_NEW" "TX_VALIDATING" "TX_VALIDATED" "TX_SCREENING" "TX_SCREEN_RETRY_WAIT"
@@ -200,6 +227,7 @@
 
    "Attempt"
    {:may-contain []
+    :data {:amount :int :payment-type :str :error :str :rail-ref :str :reversal-pending :bool}
     :may-emit-effects ["account.debit" "account.reverse" "rail.inst.send" "rail.sct.submit"]
     :initial-state "ATTEMPT_NEW"
     :states ["ATTEMPT_NEW" "ATTEMPT_DEBITING" "ATTEMPT_DEBITED"
@@ -506,6 +534,7 @@
    :events events
    :effects effects
    :node-types node-types
+   :payloads payloads
    :transitions transitions
    :routing routing
    :chain-views chain-views})

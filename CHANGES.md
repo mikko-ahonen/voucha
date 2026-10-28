@@ -108,6 +108,15 @@
   `--symmetric` declares alike children interchangeable for TLC's symmetry reduction, for which
   node ids are base-suffix pairs, collections sets and the queue receipt-ordered. The image
   installs the TLA+ tools.
+- `voucha prove --symbolic N` and `--inductive`: the typed TLA+ specification for Apalache
+  (`voucha.model-apalache`), from the definition's `:data` and `:payloads` schemas, with every
+  planned transition translated over typed records; Apalache's bounded symbolic check, and the
+  three checks of an inductive invariant (well-formedness, the properties, the application's
+  `--lemmas`), which hold for every size when they pass; `--bounds` sizes the step check's
+  start states. The SEPA profile declares its schemas. On it the specification type-checks and
+  the initial-state check passes; the step and implication checks exhaust memory at the
+  bounds tried, the data being the cost, which the next step addresses. The image installs
+  Apalache.
 - Java handlers read as plans (`voucha.sdk.java-plan`, phase C of the handler IR): with the
   handlers' source files given as `:sources`, every annotated method in the extractor's subset
   becomes a `:plan` on its transition; a method outside it fails assembly by name, or stays code

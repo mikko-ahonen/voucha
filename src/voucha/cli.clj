@@ -31,6 +31,7 @@
             [voucha.invariants :as invariants]
             [voucha.kernel :as kernel]
             [voucha.model-p :as model-p]
+            [voucha.model-apalache :as model-apalache]
             [voucha.model-tla :as model-tla]
             [voucha.replay :as replay]
             [voucha.repo.artifact :as artifact]
@@ -356,7 +357,7 @@
 (defn cmd-prove
   "voucha prove <ns/app-var> --root <Type> <id> --event <Event> [--payload <edn|file>]
      [--children T=n,...] [--symmetric field,...] [--out <dir>] [--max-repeat N] [--drop]
-     [--check [--liveness] [--workers N]]
+     [--check [--liveness] [--workers N]] [--symbolic N] [--inductive [--lemmas <file>] [--bounds n,q,e]]
 
   Write a TLA+ specification of the definition -- the kernel's semantics with
   the definition's tables, every planned transition translated exactly, and
@@ -366,8 +367,14 @@
   that the tree finishes under weak fairness. `--symmetric tx-id` makes the
   nodes whose ids the payload's tx-id fields name interchangeable, so TLC
   identifies states that differ only by a permutation of them; their records
-  must be identical apart from the id. Exit 1 on a violation, with TLC's
-  trace."
+  must be identical apart from the id. `--symbolic N` and `--inductive` write
+  the typed specification too, which needs the definition's :data and
+  :payloads schemas, and run Apalache: every behaviour of up to N steps, or
+  the three checks of the inductive invariant, which holds for every size
+  when they pass; `--lemmas` adds the application's own TLA+ predicate to it,
+  and `--bounds n,q,e` sizes the states the step check starts from (nodes,
+  queued events, effects; default 6 each). Exit 1 on a violation, with the
+  trace or the state."
   [[app-sym & args]]
   (let [opts (parse-flags args)
         root-type (get opts "--root")
@@ -388,7 +395,9 @@
                   :max-repeat (or (some-> (get opts "--max-repeat") parse-long) 3)
                   :allow-drop (boolean (get opts "--drop"))
                   :liveness (boolean (get opts "--liveness"))
-                  :symmetric (when-let [f (get opts "--symmetric")] (str/split f #","))}
+                  :symmetric (when-let [f (get opts "--symmetric")] (str/split f #","))
+                  :bounds (when-let [b (get opts "--bounds")]
+                            (zipmap [:nodes :queue :effects] (map parse-long (str/split b #","))))}
           name* (model-tla/module-name (:specs artifact))
           dir (or (get opts "--out") (str "tmp/tla/" name*))
           files (model-tla/generate artifact config)]
@@ -400,7 +409,36 @@
             (:ok? r) (println (format "no violation: %d states generated, %d distinct" (:states r) (:distinct r)))
             :else (do (println (:out r))
                       (println (format "VIOLATION: %s" (:error r)))
-                      (System/exit 1))))))))
+                      (System/exit 1)))))
+      ;; the typed specification, for Apalache: a bounded symbolic check, or the induction
+      (when (or (get opts "--symbolic") (get opts "--inductive"))
+        (let [typed (model-apalache/generate artifact (cond-> config
+                                                        (get opts "--lemmas") (assoc :lemmas (slurp (get opts "--lemmas")))))
+              tname (model-apalache/module-name (:specs artifact))]
+          (doseq [p (model-apalache/write! dir typed)] (println "wrote" p))
+          (let [tc (model-apalache/typecheck! dir tname)]
+            (when-not (:ok? tc) (println (:out tc)) (println "the typed specification does not type-check") (System/exit 1)))
+          (when-let [n (get opts "--symbolic")]
+            (println (format "checking %s symbolically with Apalache, every behaviour of up to %s steps ..." tname n))
+            (let [r (model-apalache/check! dir tname {:length (parse-long n)})]
+              (cond
+                (:ok? r) (println (format "no violation in any behaviour of up to %s steps" n))
+                (:violated? r) (do (println (or (:counterexample r) (:out r))) (println "VIOLATION") (System/exit 1))
+                :else (do (println (:out r)) (println (:error r)) (System/exit 1)))))
+          (when (get opts "--inductive")
+            (println (format "checking the inductive invariant of %s with Apalache ..." tname))
+            (let [{:keys [init step implies proven?]} (model-apalache/induction! dir tname)
+                  report (fn [label r]
+                           (println (format "  %s: %s" label (cond (:ok? r) "holds" (:violated? r) "FAILS" :else (str "error: " (:error r)))))
+                           (when (:violated? r) (println (or (:counterexample r) (:out r))))
+                           (when (and (not (:ok? r)) (not (:violated? r))) (println (:out r))))]
+              (report "the initial state satisfies the invariant" init)
+              (report "one step from any state in the invariant stays in it" step)
+              (report "the invariant implies the properties" implies)
+              (if proven?
+                (println "PROVEN: the properties hold in every reachable state, for every tree size the bounds admit")
+                (do (println "NOT PROVEN: strengthen the lemmas from the state shown (--lemmas <file with a TLA+ predicate>)")
+                    (System/exit 1))))))))))
 
 (def commands
   {"init" cmd-init

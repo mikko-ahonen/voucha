@@ -78,6 +78,17 @@ RUN mkdir -p "$HOME/.local/opt/tla" \
     && echo 'export TLA2TOOLS_JAR="$HOME/.local/opt/tla/tla2tools.jar"' >> "$BASH_ENV" \
     && java -cp "$HOME/.local/opt/tla/tla2tools.jar" tlc2.TLC -h >/dev/null 2>&1 || true
 
+# Apalache (the symbolic checker and the induction check behind `voucha prove --inductive`):
+# a Scala distribution with Z3 bundled, needing a JDK 17 or later, which the base provides.
+ARG APALACHE_VERSION=0.62.4
+RUN mkdir -p "$HOME/.local/opt/apalache" \
+    && curl -fsSL -o /tmp/apalache.tgz \
+        "https://github.com/apalache-mc/apalache/releases/download/v${APALACHE_VERSION}/apalache-${APALACHE_VERSION}.tgz" \
+    && tar xzf /tmp/apalache.tgz -C "$HOME/.local/opt/apalache" \
+    && rm /tmp/apalache.tgz \
+    && echo "export APALACHE_MC=\"$HOME/.local/opt/apalache/apalache-${APALACHE_VERSION}/bin/apalache-mc\"" >> "$BASH_ENV" \
+    && "$HOME/.local/opt/apalache/apalache-${APALACHE_VERSION}/bin/apalache-mc" version
+
 # The P tool, for the dev user: `p` lands in ~/.dotnet/tools.
 RUN dotnet tool install --global P \
     && echo 'export PATH="$HOME/.dotnet/tools:$PATH"' >> "$BASH_ENV" \

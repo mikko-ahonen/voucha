@@ -206,10 +206,42 @@ specification keeps collections as sets and the queue in receipt order without n
 that a permutation of ids maps a state to a state; a plan that depended on the order of a
 collection would not translate, and none does.
 
-The specification is a step toward proof. TLC checks a bounded instance; an inductive
-invariant, checked by Apalache or proven in TLAPS, would hold for every size. That needs the
-node data typed, which is the schemas the handler IR plan defers, and is the next step on this
-path.
+## Toward proof: the typed specification and Apalache
+
+TLC checks one instance. A property that holds for every tree size needs an inductive
+invariant: a predicate true of the initial state, preserved by every step, and implying the
+property. `voucha prove --inductive` generates the typed specification Apalache needs, from the
+definition's `:data` schemas per node type and `:payloads` per event, and runs the three checks:
+
+```
+voucha prove voucha.example.batch/app --root File F1 --event FileReceived --payload file.edn --inductive
+```
+
+The invariant it checks is the well-formedness of the state, the properties, and the
+application's lemmas, `TRUE` until `--lemmas <file>` supplies a TLA+ predicate. Where a step
+from a state in the invariant leaves it, Apalache prints that state: the counterexample to
+induction, which is what a lemma has to rule out. The properties as stated are rarely inductive
+on their own, so the first runs are expected to produce such states; the tooling makes finding
+the lemmas a loop with a solver rather than a paper exercise. `--symbolic N` runs Apalache's
+bounded symbolic check instead, every behaviour of up to N steps, which is the same coverage
+TLC gives but reasoned rather than enumerated.
+
+Where this stands on the SEPA example, measured: the typed specification type-checks, and the
+first of the three checks passes, the initial state satisfies the invariant. The step check and
+the implication check, which start from an arbitrary well-formed state of the bounded shape,
+did not finish: at the default bounds of six they exhausted an 8 GB heap, and at bounds of two
+the solver process was killed after ten minutes with 10 GB. The cost is in the data: a node's
+record carries the file's batches, each with its transactions, and Apalache encodes every
+possible such value symbolically. The bounded symbolic check at four steps exhausted memory
+for the same reason. The route from here is an abstraction of the data in the typed
+specification, keeping only the fields the hierarchy rules and the properties read, and that
+is the next step on this path; until then, "proven for every size" is not a claim this tooling
+supports for the example, and "exhaustively checked for the instances TLC finishes" is.
+
+The typed specification has no absent value: a field has its type's default, and a field a
+handler asks about with `:nil?` is declared `[:maybe T]`. Loops and sums are folds, the ancestor
+walk is unrolled to the depth of the hierarchy, and node ids are triples of base, tag and
+number, which is what the plan extractor's `:str` becomes.
 
 ## The invariant oracle
 

@@ -174,9 +174,19 @@ to the code, because the code is the IR.
   same model as a TLA+ action system over dynamic values (functions from field name, a model
   value for absence; TLC cannot ask a value its type, so the helpers compare with the model
   value and print), plans as operators with loops and sums as recursive operators, checked
-  exhaustively by TLC with the exact state count, and liveness under weak fairness. Toward
-  proof: an inductive invariant checked by Apalache needs typed data, which is the schemas
-  deferred from section 2; that is the next step. Still out: SMT contracts over a plan.
+  exhaustively by TLC with the exact state count, and liveness under weak fairness. 
+- **E. Symmetry and the typed specification** -- implemented 2026-10-27. `--symmetric` for TLC's
+  symmetry reduction, which required ids as base-suffix pairs, collections as sets and the queue
+  in receipt order. `voucha.model-apalache` emits the typed specification from the schemas of
+  section 2 (now in the SEPA profile as `:data` and `:payloads`, with `[:maybe T]` for a field a
+  handler tests for absence) with folds for loops and the ancestor walk unrolled; `--symbolic`
+  runs Apalache's bounded check and `--inductive` the three checks of the inductive invariant,
+  with `--lemmas` for the application's strengthening. Measured on SEPA: type-checks, the
+  initial-state check passes, the step and implication checks exhaust memory even at small
+  bounds because the typed data (nested sets of records) makes the symbolic start state huge.
+  Next: abstract the data in the typed specification to the fields rules and properties read.
+  Still out: SMT contracts over a plan; schemas on the Java builder, so the order example gets
+  a typed specification too.
 
 ## 8. Risks and the answers to them
 
