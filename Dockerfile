@@ -31,28 +31,8 @@ RUN apt-get update && apt-get install --no-install-recommends -y \
     rlwrap \
     && rm -rf /var/lib/apt/lists/*
 
-# sops + age — decrypt the project-scoped secrets store (secrets.sops.json)
-# for the `secret` CLI the private-cli layer installs. The per-project age key
-# is mounted at ~/.config/sops/age/keys.txt (see compose). Same leg as the
-# django-app template; jammy ships `age` in universe.
-ARG SOPS_VERSION=3.9.4
-RUN apt-get update && apt-get install --no-install-recommends -y age \
-    && ARCH=$(dpkg --print-architecture) \
-    && curl -fsSLo /usr/local/bin/sops \
-        "https://github.com/getsops/sops/releases/download/v${SOPS_VERSION}/sops-v${SOPS_VERSION}.linux.${ARCH}" \
-    && chmod 0755 /usr/local/bin/sops \
-    && rm -rf /var/lib/apt/lists/*
-
-# Official Clojure CLI (deps.edn / tools.build tooling). Installs `clojure`
-# and `clj` into /usr/local/bin. Pinned via CLOJURE_VERSION for reproducible
-# builds; bump the ARG to upgrade.
-ARG CLOJURE_VERSION=1.12.0.1530
-RUN curl -fsSL -O https://github.com/clojure/brew-install/releases/download/${CLOJURE_VERSION}/linux-install.sh \
-    && chmod +x linux-install.sh \
-    && ./linux-install.sh \
-    && rm linux-install.sh \
-    && clojure --version
-
+# ---- dev/Dockerfile.base.local (project-owned, spliced in by telamon: runs as
+# ---- root, after the system packages, before the dev user exists) ----
 # The P language toolchain (https://p-org.github.io/P/), for checking the
 # models `voucha export-model` writes: `p compile`, `p check`. P is a .NET
 # global tool pinned to the .NET 8 SDK, from Microsoft's Ubuntu 22.04 feed; its
@@ -67,6 +47,32 @@ RUN curl -fsSL -o /tmp/packages-microsoft-prod.deb \
     && rm -rf /var/lib/apt/lists/*
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1 \
     DOTNET_NOLOGO=1
+# ---- end dev/Dockerfile.base.local ----
+
+
+
+# sops + age — decrypt the project-scoped secrets store (secrets.sops.json)
+# for the `secret` CLI the private-cli layer installs. The per-project age key
+# is mounted at ~/.config/sops/age/keys.txt (see compose). Same leg as the
+# django-app template; jammy ships `age` in universe.
+ARG SOPS_VERSION=3.9.4
+RUN apt-get update && apt-get install --no-install-recommends -y age \
+    && ARCH=$(dpkg --print-architecture) \
+    && curl -fsSLo /usr/local/bin/sops \
+        "https://github.com/getsops/sops/releases/download/v${SOPS_VERSION}/sops-v${SOPS_VERSION}.linux.${ARCH}" \
+    && chmod 0755 /usr/local/bin/sops \
+    && rm -rf /var/lib/apt/lists/*
+
+
+# Official Clojure CLI (deps.edn / tools.build tooling). Installs `clojure`
+# and `clj` into /usr/local/bin. Pinned via CLOJURE_VERSION for reproducible
+# builds; bump the ARG to upgrade.
+ARG CLOJURE_VERSION=1.12.0.1530
+RUN curl -fsSL -O https://github.com/clojure/brew-install/releases/download/${CLOJURE_VERSION}/linux-install.sh \
+    && chmod +x linux-install.sh \
+    && ./linux-install.sh \
+    && rm linux-install.sh \
+    && clojure --version
 
 # Create non-root user
 RUN groupadd -g ${GID} dev \
@@ -83,6 +89,17 @@ RUN touch "$BASH_ENV" && echo '. "$BASH_ENV"' >> "$HOME/.bashrc"
 # Warm the Clojure dep cache location; deps resolve on first `clojure` run.
 ENV CLJ_CONFIG=/home/dev/.clojure
 
+WORKDIR /src
+
+CMD ["bash"]
+
+# ==============================================================================
+# CLAUDE - Development + Claude Code for LLM-assisted work
+# ==============================================================================
+FROM base AS claude
+
+# ---- dev/Dockerfile.claude.local (project-owned, spliced in by telamon: runs
+# ---- as the dev user at the start of the claude stage, HOME=/home/dev) ----
 # The TLA+ tools (TLC, the exhaustive model checker), for `voucha prove`: one jar.
 RUN mkdir -p "$HOME/.local/opt/tla" \
     && curl -fsSL -o "$HOME/.local/opt/tla/tla2tools.jar" \
@@ -105,15 +122,8 @@ RUN mkdir -p "$HOME/.local/opt/apalache" \
 RUN dotnet tool install --global P \
     && echo 'export PATH="$HOME/.dotnet/tools:$PATH"' >> "$BASH_ENV" \
     && "$HOME/.dotnet/tools/p" --version
+# ---- end dev/Dockerfile.claude.local ----
 
-WORKDIR /src
-
-CMD ["bash"]
-
-# ==============================================================================
-# CLAUDE - Development + Claude Code for LLM-assisted work
-# ==============================================================================
-FROM base AS claude
 
 # Node.js via nvm (for Claude Code)
 ENV NODE_VERSION=24.11.1
