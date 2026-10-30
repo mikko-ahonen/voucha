@@ -82,3 +82,17 @@
         (is (:ok? tc) (:out tc)))
       (let [r (#'apa/outcome dir (#'apa/run! dir ["check" "--init=Init" "--next=Next" "--inv=IndInv" "--length=0" (str name* ".tla")]))]
         (is (:ok? r) (:out r))))))
+
+(deftest the-provable-business-invariants-are-part-of-what-the-induction-proves
+  (let [sepa-tla (get (apa/generate sepa config) "file_batch_transaction_typed.tla")
+        order-tla (get (apa/generate (compiler/compile-definition order/definition)
+                                     {:root-type "Order" :first-event "OrderPlaced" :first-payload {:customer "C-9"}
+                                      :children {"Item" 2} :max-repeat 2 :allow-drop false})
+                       "order_typed.tla")]
+    (is (str/includes? sepa-tla "Properties == NoRejection /\\ ChildrenAllowed /\\ NotDead /\\ Inv_batch_settled_means_transactions_settled /\\ Inv_one_success_per_transaction /\\ Inv_paid_means_one_success /\\ Inv_reversal_only_after_debit /\\ Inv_success_only_after_debit"))
+    (is (str/includes? sepa-tla "Inv_one_success_per_transaction == (\\A p_tx \\in {n_ \\in DOMAIN nodes : nodes[n_].type = \"Transaction\"} : (\\A p_a, p_a_2 \\in {n_ \\in DOMAIN nodes : nodes[n_].type = \"Attempt\" /\\ nodes[n_].parent = p_tx /\\ nodes[n_].state \\in {\"ATTEMPT_SUCCEEDED\"}} : (TRUE /\\ TRUE) => p_a = p_a_2))")
+        "at most one, as a pair quantifier")
+    (is (str/includes? order-tla "\\* charged-total-is-the-lines: checkable, not provable; the simulator, the models and the oracle check it"))
+    (is (str/includes? order-tla "(~nodes[p_o].data.stock_release_pending)") "a scalar field read")
+    (is (str/includes? order-tla "Properties == NoRejection /\\ ChildrenAllowed /\\ NotDead /\\ Inv_cancelled_holds_nothing /\\ Inv_one_charge_per_order /\\ Inv_shipped_is_paid"))))
+

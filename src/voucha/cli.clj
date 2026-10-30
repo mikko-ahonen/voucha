@@ -438,7 +438,12 @@
               (report "one step from any state in the invariant stays in it" step)
               (report "the invariant implies the properties" implies)
               (if proven?
-                (println "PROVEN: the properties hold in every reachable state, for every tree size the bounds admit")
+                (let [invs (:invariants (:specs artifact))
+                      proven (sort (map name (keys (filter #(= :provable (:class (val %))) invs))))
+                      checkable (sort (map name (keys (filter #(= :checkable (:class (val %))) invs))))]
+                  (println "PROVEN: the properties hold in every reachable state, for every tree size the bounds admit")
+                  (when (seq proven) (println (str "  with the business invariants " (str/join ", " proven))))
+                  (when (seq checkable) (println (str "  not the checkable " (str/join ", " checkable) ": the simulator, the models and the oracle check those"))))
                 (do (println "NOT PROVEN: strengthen the lemmas from the state shown (--lemmas <file with a TLA+ predicate>)")
                     (System/exit 1))))))))))
 

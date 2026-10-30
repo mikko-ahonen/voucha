@@ -928,13 +928,114 @@ Init ==
   /\\ nextId = 1
 ")
 
-(def ^:private runtime-properties "
-\\* --- what must hold ---
-NoRejection == ~bad
-ChildrenAllowed == \\A n \\in DOMAIN nodes : ParentAllows(nodes, nodes[n].parent, nodes[n].type, nodes[n].state)
-NotDead == Quiescent => IsTerminal(nodes[0].type, nodes[0].state)
-Properties == NoRejection /\\ ChildrenAllowed /\\ NotDead
-")
+(defn- prop->apa
+  "A provable business invariant (docs/design/invariants.md), compiled and
+  inlined, over the typed state: a node variable is a node id, an effect
+  variable an index into `effects`. `env` binds variables to the node type
+  their collection names, when known, which a data read needs."
+  [schemas* x env]
+  (let [v (fn [sym] (str "p_" (ident (name sym))))
+        e (fn [y] (prop->apa schemas* y env))
+        node-type-of (fn [y] (when (and (vector? y) (= :var (first y))) (get env (second y))))
+        quals (fn [qs] (apply hash-map qs))
+        coll-set (fn [coll]
+                   (let [[kind x & qs] coll qs (quals qs)]
+                     (case kind
+                       :nodes (str "{n_ \\in DOMAIN nodes : nodes[n_].type = " (q x)
+                                   (when (contains? qs :under) (str " /\\ DescendsIn(nodes, n_, " (e (:under qs)) ")"))
+                                   (when (contains? qs :children-of) (str " /\\ nodes[n_].parent = " (e (:children-of qs))))
+                                   (when (contains? qs :in) (str " /\\ nodes[n_].state \\in " (tla-set (map q (:in qs)))))
+                                   "}")
+                       :effects (str "{j_ \\in DOMAIN effects : effects[j_].spec = " (q x)
+                                     (when (contains? qs :owner) (str " /\\ effects[j_].owner = " (e (:owner qs))))
+                                     (when (contains? qs :owner-under) (let [a (e (:owner-under qs))] (str " /\\ (effects[j_].owner = " a " \\/ DescendsIn(nodes, effects[j_].owner, " a "))")))
+                                     (when (contains? qs :status) (str " /\\ effects[j_].status \\in " (tla-set (map q (:status qs)))))
+                                     "}"))))
+        elem-type (fn [coll] (when (and (vector? coll) (= :nodes (first coll))) (second coll)))
+        bind (fn [sym coll] (assoc env sym (elem-type coll)))
+        body-of (fn [sym coll body alias] (prop->apa schemas* body (assoc (bind sym coll) ::alias (assoc (::alias env {}) sym alias))))
+        field-type (fn [y k] (let [t (node-type-of y)] (or (get-in schemas* [:by-type t :data k]) (get-in schemas* [:data k]))))]
+    (cond
+      (vector? x)
+      (let [[op & args] x]
+        (case op
+          (:nodes :effects) (coll-set x)
+          :forall (let [[sym coll body] args] (str "(\\A " (v sym) " \\in " (coll-set coll) " : " (prop->apa schemas* body (bind sym coll)) ")"))
+          :exists (let [[sym coll body] args]
+                    (if (nil? body) (str "(" (coll-set coll) " /= {})")
+                        (str "(\\E " (v sym) " \\in " (coll-set coll) " : " (prop->apa schemas* body (bind sym coll)) ")")))
+          :none (let [[sym coll body] args]
+                  (if (nil? body) (str "(" (coll-set coll) " = {})")
+                      (str "(~\\E " (v sym) " \\in " (coll-set coll) " : " (prop->apa schemas* body (bind sym coll)) ")")))
+          ;; cardinality as pair quantifiers: no two distinct elements satisfy the body
+          :at-most-one (let [[sym coll body] args
+                             S (coll-set coll)
+                             a (v sym) b (str (v sym) "_2")
+                             holds (fn [alias] (if (nil? body) "TRUE" (prop->apa schemas* body (assoc (bind sym coll) ::alias (assoc (::alias env {}) sym alias)))))]
+                         (str "(\\A " a ", " b " \\in " S " : (" (holds a) " /\\ " (holds b) ") => " a " = " b ")"))
+          :exactly-one (let [[sym coll body] args
+                             S (coll-set coll)
+                             a (v sym) b (str (v sym) "_2")
+                             holds (fn [alias] (if (nil? body) "TRUE" (prop->apa schemas* body (assoc (bind sym coll) ::alias (assoc (::alias env {}) sym alias)))))]
+                         (str "(\\E " a " \\in " S " : " (holds a) " /\\ (\\A " b " \\in " S " : " (holds b) " => " b " = " a "))"))
+          :implies (str "(" (e (first args)) " => " (e (second args)) ")")
+          :state-of (str "nodes[" (e (first args)) "].state")
+          :type-of (str "nodes[" (e (first args)) "].type")
+          :root? (str "(nodes[" (e (first args)) "].parent = NoId)")
+          :parent-of (str "nodes[" (e (first args)) "].parent")
+          :data-of (let [[n k] args t (field-type n k)]
+                     (when-not (scalar? t) (fail "a property over a collection field is not provable; it is checkable" x))
+                     (str "nodes[" (e n) "].data." (fname k) (when (maybe? t) ".v")))
+          :counter-of (let [[n c] args t (node-type-of n)]
+                        (when-not t (fail ":counter-of needs a node of a known type" x))
+                        (str (counter-value-name t c) "(nodes, " (e n) ")"))
+          :owner-of (str "effects[" (e (first args)) "].owner")
+          :status-of (str "effects[" (e (first args)) "].status")
+          :effect-of (str "effects[" (e (first args)) "].spec")
+          :var (get (::alias env {}) (first args) (v (first args)))
+          := (str "(" (e (first args)) " = " (e (second args)) ")")
+          :< (str "(" (e (first args)) " < " (e (second args)) ")")
+          :<= (str "(" (e (first args)) " <= " (e (second args)) ")")
+          :> (str "(" (e (first args)) " > " (e (second args)) ")")
+          :>= (str "(" (e (first args)) " >= " (e (second args)) ")")
+          :+ (str "(" (e (first args)) " + " (e (second args)) ")")
+          :- (str "(" (e (first args)) " - " (e (second args)) ")")
+          :* (str "(" (e (first args)) " * " (e (second args)) ")")
+          :and (str "(" (str/join " /\\ " (map e args)) ")")
+          :or (str "(" (str/join " \\/ " (map e args)) ")")
+          :not (str "(~" (e (first args)) ")")
+          :nil? (let [[y] args]
+                  (if (and (vector? y) (= :data-of (first y)))
+                    (let [[_ n k] y t (field-type n k)]
+                      (if (maybe? t) (str "(~nodes[" (e n) "].data." (fname k) ".some)") (str "(nodes[" (e n) "].data." (fname k) " = " (default-of t) ")")))
+                    (fail ":nil? in a property is only over a data field" x)))
+          :if (str "(IF " (e (first args)) " THEN " (e (second args)) " ELSE " (e (nth args 2)) ")")
+          (fail "property form not provable in the typed specification" x)))
+      (string? x) (q x)
+      (boolean? x) (tla-bool x)
+      (number? x) (str (long x))
+      :else (fail "literal not modelled" x))))
+
+(defn- invariant-name [n] (str "Inv_" (ident (name n))))
+
+(defn- properties
+  "The framework's properties and the definition's provable business
+  invariants, the conjunction the induction proves; a checkable property is
+  named and left out."
+  [specs schemas*]
+  (let [invs (sort-by key (:invariants specs))
+        provable (filter #(= :provable (:class (val %))) invs)]
+    (str "\\* --- what must hold ---\n"
+         "NoRejection == ~bad\n"
+         "ChildrenAllowed == \\A n \\in DOMAIN nodes : ParentAllows(nodes, nodes[n].parent, nodes[n].type, nodes[n].state)\n"
+         "NotDead == Quiescent => IsTerminal(nodes[0].type, nodes[0].state)\n"
+         (when (seq invs) "\\* the definition's business invariants (docs/design/invariants.md): the provable ones\n")
+         (str/join (for [[n {:keys [property class]}] invs]
+                     (if (= :provable class)
+                       (str (invariant-name n) " == " (prop->apa schemas* property {}) "\n")
+                       (str "\\* " (name n) ": checkable, not provable; the simulator, the models and the oracle check it\n"))))
+         "Properties == NoRejection /\\ ChildrenAllowed /\\ NotDead"
+         (str/join (map #(str " /\\ " (invariant-name (key %))) provable)) "\n")))
 
 (def ^:private runtime-induction "
 \\* --- the inductive invariant: a well-formed state, the properties, and the application's lemmas ---
@@ -1097,7 +1198,7 @@ IndInit == TypeOK /\\ IndInv
           runtime-abstract
           "\n\\* --- the transitions: guards, matches and plans ---\n"
           (transition-operators specs schemas*)
-          runtime-properties
+          (properties specs schemas*)
           "\n\\* --- the application's lemmas, for the induction ---\n"
           "Lemmas == " (or lemmas "TRUE") "\n"
           runtime-induction

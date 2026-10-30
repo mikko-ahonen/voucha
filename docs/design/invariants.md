@@ -6,7 +6,8 @@ property, predicate inlining, and the evaluator; the simulator checks the proper
 world and the runtime oracle over the rows; the examples declare their properties, each with a
 test that it catches a planted defect); step 4 implemented the same day (the P model asserts
 the properties after every step, the TLC specification checks them as invariants, both
-classes); step 5, the proof, open.
+classes); step 5 implemented 2026-10-31: the provable properties are part of what the typed
+specification proves; see section 13 for what the induction then found.
 
 ## 1. Purpose
 
@@ -305,5 +306,9 @@ method outside the extractor's subset does.
    function returning bool, quantifiers as loops over the node ids or the effects, asserted
    after every step, with a status the model lacks matching nothing.
 5. The typed generator, provable class only, and the SEPA properties through the induction's
-   lemma loop, which is where their cost shows.
+   lemma loop, which is where their cost shows. *Done 2026-10-31*: each provable property is
+   an operator `Inv_<name>` over the typed state, `:at-most-one` and `:exactly-one` as pair
+   quantifiers, a data read as the scalar field, and `Properties` is their conjunction with
+   the framework's, so the three checks cover them; a checkable property is named in a
+   comment and left out. Results: see the testing guide.
 6. The examples' properties, and a test that each catches a planted defect.

@@ -156,6 +156,9 @@
   group form. The order example's induction found a charge completing after an operator's
   cancel, which neither the simulator nor TLC had reached; the example records it for a refund
   (`chargedAfterCancel`), with a test of the scenario.
+- Business invariants in the proof: the provable ones are part of the typed specification's
+  `Properties`, so `voucha prove --inductive` proves them with the framework's, and the report
+  names them; a checkable one is left out and named.
 - Business invariants in the models: the generated P model asserts them after every step and
   the TLC specification checks them as invariants, both classes, so `voucha model --check` and
   `voucha prove --check` report a violation with the schedule or the trace to it.
