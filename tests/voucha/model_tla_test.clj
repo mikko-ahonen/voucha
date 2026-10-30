@@ -77,3 +77,30 @@
         (is (false? (:ok? r)))
         (is (= "Invariant NoRejection is violated." (:error r)))
         (is (re-find #"has no transition from TX_FAILED on TransactionPayCommanded" (str (:trace r) (:out r))))))))
+
+(def ^:private skipping-the-debit
+  ;; a handler that reports the debit done without requesting it: every framework
+  ;; property holds, the definition's own success-only-after-debit does not
+  (update fbt/definition :transitions
+          (fn [ts] (mapv #(if (= 'attempt/debit (:handler %))
+                            (-> % (assoc :plan [[:emit-to :self "AccountDebited"]]) (dissoc :effects :await :emit :creates :commands))
+                            %) ts))))
+
+(deftest the-business-invariants-are-tlc-invariants
+  (let [files (model-tla/generate (compiler/compile-definition order/definition) order-config)
+        tla (get files "order.tla")]
+    (is (str/includes? tla "Inv_one_charge_per_order == (\\A p_o \\in {n_ \\in DOMAIN nodes : nodes[n_].type = \"Order\"} : (Cardinality({p_e \\in {j_ \\in 1..Len(effects) : effects[j_].spec = \"payment.charge\" /\\ effects[j_].owner = p_o} : (~(Eq(effects[p_e].status, \"CANCELLED\") \\/ Eq(effects[p_e].status, \"FAILED\")))}) <= 1))"))
+    (is (re-find #"RECURSIVE PSum_1\(_, _\)" tla) "a sum over a data collection is a generated operator")
+    (is (str/includes? (get files "order.cfg") "INVARIANTS NoRejection ChildrenAllowed NotDead Inv_cancelled_holds_nothing Inv_charged_total_is_the_lines Inv_one_charge_per_order Inv_shipped_is_paid"))))
+
+(deftest a-business-invariant-violation-is-found-by-tlc
+  (if-not (model-tla/tla2tools)
+    (println "  [skip] tla2tools.jar not found")
+    (let [dir (str "tmp/tla-test/sepa-skip-" (System/nanoTime))
+          flawed (compiler/compile-definition skipping-the-debit)]
+      (model-tla/write! dir (model-tla/generate flawed sepa-config))
+      (let [r (model-tla/check! dir (model-tla/module-name (:specs flawed)) {:workers 2})]
+        (is (false? (:ok? r)))
+        ;; the skipped debit shows as a success without it, or as a reversal of a debit never made
+        (is (re-find #"Invariant Inv_(success|reversal)_only_after_debit is violated\." (str (:error r))))))))
+

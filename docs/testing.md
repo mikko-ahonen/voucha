@@ -285,7 +285,9 @@ with the path to the first violation, and the runtime oracle over the rows of ev
 SEPA example declares five, the order example four; each has a test that a planted defect the
 framework's properties cannot see is caught by its own property: an attempt that reports its
 debit done without requesting it is found by `success-only-after-debit` on the first world
-that pays it. The models and the proof do not evaluate them yet.
+that pays it. The P model asserts them after every step and the TLC specification checks them
+as invariants, so `voucha model --check` and `voucha prove --check` cover them too; the typed
+specification and the proof do not yet.
 
 ## The invariant oracle
 

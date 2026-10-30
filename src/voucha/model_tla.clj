@@ -247,6 +247,96 @@
       (str "(" (str/join " " (map (fn [[nm op prev]] (str "LET " nm " == " (op->tla specs t op prev scope) " IN")) steps))
            " " (last names) ")"))))
 
+(defn- prop->tla
+  "A business invariant (docs/design/invariants.md), compiled and inlined, as
+  TLA+ over the model's state: a node variable is a node id, an effect
+  variable an index into `effects`. `scope` is the vector of bound variable
+  names, for the sum operators generated alongside."
+  [x scope]
+  (let [v (fn [sym] (str "p_" (ident (name sym))))
+        e (fn [y] (prop->tla y scope))
+        quals (fn [qs] (apply hash-map qs))
+        coll-set (fn [coll]
+                   (let [[kind x & qs] coll qs (quals qs)]
+                     (case kind
+                       :nodes (str "{n_ \\in DOMAIN nodes : nodes[n_].type = " (q x)
+                                   (when (contains? qs :under) (str " /\\ DescendsIn(nodes, n_, " (e (:under qs)) ")"))
+                                   (when (contains? qs :children-of) (str " /\\ nodes[n_].parent = " (e (:children-of qs))))
+                                   (when (contains? qs :in) (str " /\\ nodes[n_].state \\in " (tla-set (map q (:in qs)))))
+                                   "}")
+                       :effects (str "{j_ \\in 1..Len(effects) : effects[j_].spec = " (q x)
+                                     (when (contains? qs :owner) (str " /\\ effects[j_].owner = " (e (:owner qs))))
+                                     (when (contains? qs :owner-under) (let [a (e (:owner-under qs))] (str " /\\ (effects[j_].owner = " a " \\/ DescendsIn(nodes, effects[j_].owner, " a "))")))
+                                     (when (contains? qs :status) (str " /\\ effects[j_].status \\in " (tla-set (map q (:status qs)))))
+                                     "}"))))
+        set-coll? (fn [coll] (and (vector? coll) (#{:nodes :effects} (first coll))))
+        over (fn [coll] (if (set-coll? coll) (coll-set coll) (str "ToSet(" (e coll) ")")))
+        bool (fn [y] (let [t (e y)] (if (and (vector? y) (#{:forall :exists :none :at-most-one :exactly-one :implies :when-quiescent :root? := :< :<= :> :>= :and :or :not :nil?} (first y))) t (str "Truthy(" t ")"))))
+        satisfying (fn [sym coll body] (if (nil? body) (over coll) (str "{" (v sym) " \\in " (over coll) " : " (prop->tla body (conj scope sym)) "}")))]
+    (cond
+      (vector? x)
+      (let [[op & args] x]
+        (case op
+          (:nodes :effects) (coll-set x)
+          :forall (let [[sym coll body] args] (str "(\\A " (v sym) " \\in " (over coll) " : " (prop->tla body (conj scope sym)) ")"))
+          :exists (let [[sym coll body] args] (if (nil? body) (str "(" (over coll) " /= {})") (str "(\\E " (v sym) " \\in " (over coll) " : " (prop->tla body (conj scope sym)) ")")))
+          :none (let [[sym coll body] args] (str "(" (satisfying sym coll body) " = {})"))
+          :at-most-one (let [[sym coll body] args] (str "(Cardinality(" (satisfying sym coll body) ") <= 1)"))
+          :exactly-one (let [[sym coll body] args] (str "(Cardinality(" (satisfying sym coll body) ") = 1)"))
+          :implies (str "(" (bool (first args)) " => " (bool (second args)) ")")
+          :when-quiescent (str "(Quiescent => " (bool (first args)) ")")
+          :state-of (str "nodes[" (e (first args)) "].state")
+          :type-of (str "nodes[" (e (first args)) "].type")
+          :root? (str "(nodes[" (e (first args)) "].parent = <<>>)")
+          :parent-of (str "nodes[" (e (first args)) "].parent")
+          :data-of (let [[n & path] args] (get-chain (str "nodes[" (e n) "].data") path))
+          :counter-of (str "CounterValueIn(nodes, " (e (first args)) ", " (q (name (second args))) ")")
+          :owner-of (str "effects[" (e (first args)) "].owner")
+          :status-of (str "effects[" (e (first args)) "].status")
+          :effect-of (str "effects[" (e (first args)) "].spec")
+          :count (if (set-coll? (first args)) (str "Cardinality(" (coll-set (first args)) ")") (str "Count(" (e (first args)) ")"))
+          :sum (let [[sym coll term] args
+                     nm (fresh "PSum_")
+                     params (map v scope)
+                     body (prop->tla term (conj scope sym))]
+                 (swap! *aux* conj
+                        (str "RECURSIVE " nm "(_" (apply str (repeat (count params) ", _")) ")\n"
+                             nm "(S" (apply str (map #(str ", " %) params)) ") ==\n"
+                             "  IF S = {} THEN 0\n"
+                             "  ELSE LET " (v sym) " == CHOOSE x \\in S : TRUE IN ToInt(" body ") + " nm "(S \\ {" (v sym) "}" (apply str (map #(str ", " %) params)) ")\n"))
+                 (str nm "(" (over coll) (apply str (map #(str ", " %) params)) ")"))
+          :var (v (first args))
+          :get (str "Get(" (e (first args)) ", " (q (name (second args))) ")")
+          := (str "Eq(" (e (first args)) ", " (e (second args)) ")")
+          :< (str "Lt(" (e (first args)) ", " (e (second args)) ")")
+          :<= (str "Le(" (e (first args)) ", " (e (second args)) ")")
+          :> (str "Gt(" (e (first args)) ", " (e (second args)) ")")
+          :>= (str "Ge(" (e (first args)) ", " (e (second args)) ")")
+          :+ (str "(ToInt(" (e (first args)) ") + ToInt(" (e (second args)) "))")
+          :- (str "(ToInt(" (e (first args)) ") - ToInt(" (e (second args)) "))")
+          :* (str "(ToInt(" (e (first args)) ") * ToInt(" (e (second args)) "))")
+          :and (str "(" (str/join " /\\ " (map bool args)) ")")
+          :or (str "(" (str/join " \\/ " (map bool args)) ")")
+          :not (str "(~" (bool (first args)) ")")
+          :nil? (str "IsNil(" (e (first args)) ")")
+          :if (str "IfVal(" (bool (first args)) ", " (e (second args)) ", " (e (nth args 2)) ")")
+          (throw (ex-info (str "property form not modelled in TLA+: " (pr-str op)) {:type ::unsupported :expr x}))))
+      (string? x) (q x)
+      (boolean? x) (tla-bool x)
+      (number? x) (str (long x))
+      :else (throw (ex-info (str "literal not modelled: " (pr-str x)) {:type ::unsupported})))))
+
+(defn- invariant-name [n] (str "Inv_" (ident (name n))))
+
+(defn- invariant-operators
+  "The definition's business invariants as TLC invariants, one operator each."
+  [specs]
+  (binding [*aux* (atom []) *fresh* (atom 0)]
+    (let [ops (mapv (fn [[n {:keys [property class]}]]
+                      (str "\\* " (name n) " (" (name class) ")\n" (invariant-name n) " == " (prop->tla property []) "\n"))
+                    (sort-by key (:invariants specs)))]
+      (str (str/join "\n" @*aux*) (when (seq @*aux*) "\n") (str/join "\n" ops)))))
+
 (defn- plan-operators [specs]
   (let [planned (keep-indexed (fn [i t] (when (:plan t) [(inc i) t])) (:transitions specs))
         ops (binding [*aux* (atom []) *fresh* (atom 0) *id-vars* (atom #{})]
@@ -565,12 +655,14 @@ Termination == <>(IsTerminalIn(nodes, RootId))
           "\\* --- the handlers that are plans ---\n"
           (plan-operators specs) "\n"
           runtime-steps
+          (when (seq (:invariants specs))
+            (str "\n\\* --- the definition's business invariants (docs/design/invariants.md) ---\n" (invariant-operators specs)))
           "====\n")
      (str name* ".cfg")
      (str (if liveness "SPECIFICATION Spec\n" "INIT Init\nNEXT Next\n")
           "CONSTANTS\n  Nil = Nil\n" (str/join (map #(str "  " % " = " % "\n") symbols))
           (when (seq symbols) "SYMMETRY Symm\n")
-          "INVARIANTS NoRejection ChildrenAllowed NotDead\n"
+          "INVARIANTS NoRejection ChildrenAllowed NotDead" (str/join (map #(str " " (invariant-name %)) (sort (keys (:invariants specs))))) "\n"
           (when liveness "PROPERTIES TerminalStays Termination\n"))}))
 
 (defn write!

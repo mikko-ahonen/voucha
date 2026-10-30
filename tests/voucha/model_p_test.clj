@@ -19,6 +19,10 @@
 (def ^:private sepa-config {:root-type "File" :root-id "F1" :first-event "FileReceived" :first-payload sepa-file
                             :children {} :max-repeat 3 :allow-drop false})
 
+(def ^:private order-config {:root-type "Order" :root-id "O1" :first-event "OrderPlaced"
+                             :first-payload {:customer "C-9" :items [{:item-id "L1" :qty 1 :price 5}]}
+                             :children {"Item" 2} :max-repeat 2 :allow-drop false})
+
 (defn- p-installed? []
   (some #(.canExecute (io/file % "p")) (str/split (System/getenv "PATH") #":")))
 
@@ -87,3 +91,25 @@
         (is (false? (:ok? r)))
         (is (pos? (or (:bugs r) 0)))
         (is (re-find #"rejected: Transaction \S+ has no transition from TX_FAILED on TransactionPayCommanded" (str (:trace r))))))))
+
+(deftest the-business-invariants-are-asserted-after-every-step
+  (let [files (model-p/generate (compiler/compile-definition order/definition) order-config)
+        kernel (get files "PSrc/Kernel.p")]
+    (is (str/includes? kernel "fun Inv_one_charge_per_order(): bool {"))
+    (is (str/includes? kernel "if (especs[e6.especRef].ename == \"payment.charge\" && e6.owner == p_o) {"))
+    (is (str/includes? kernel "assert Inv_shipped_is_paid(), \"business invariant shipped-is-paid fails\";"))))
+
+(deftest a-business-invariant-violation-is-found-by-the-checker
+  (if-not (p-installed?)
+    (println "  [skip] P toolchain not on PATH")
+    (let [dir (str "tmp/model-test/sepa-skip-" (System/nanoTime))
+          flawed (compiler/compile-definition
+                  (update fbt/definition :transitions
+                          (fn [ts] (mapv #(if (= 'attempt/debit (:handler %))
+                                            (-> % (assoc :plan [[:emit-to :self "AccountDebited"]]) (dissoc :effects :await :emit :creates :commands))
+                                            %) ts))))]
+      (model-p/write! dir (model-p/generate flawed sepa-config))
+      (let [r (model-p/check! dir (model-p/project-name (:specs flawed)) {:schedules 300})]
+        (is (false? (:ok? r)))
+        (is (re-find #"business invariant (success|reversal)-only-after-debit fails" (str (:trace r) (:out r))))))))
+

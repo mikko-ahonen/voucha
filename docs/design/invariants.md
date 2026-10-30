@@ -4,7 +4,9 @@ Specification, 2026-10-27, revised 2026-10-28 after review. Status: steps 1 to 3
 section 13 implemented 2026-10-30 (`voucha.invariant`: the forms, validation, the class of each
 property, predicate inlining, and the evaluator; the simulator checks the properties on every
 world and the runtime oracle over the rows; the examples declare their properties, each with a
-test that it catches a planted defect); steps 4 and 5, the models and the proof, open.
+test that it catches a planted defect); step 4 implemented the same day (the P model asserts
+the properties after every step, the TLC specification checks them as invariants, both
+classes); step 5, the proof, open.
 
 ## 1. Purpose
 
@@ -296,7 +298,12 @@ method outside the extractor's subset does.
    nodes and effects. *Done 2026-10-30*: `simulate/invariant-violations` and
    `invariants/business-invariants`, the latter in `check-all`, reported by the property's
    name; `:when-quiescent` is evaluated for a tree with no pending event and no live effect.
-4. The P and TLC generators, both classes.
+4. The P and TLC generators, both classes. *Done 2026-10-30*: in TLC each property is an
+   operator `Inv_<name>` over the dynamic state, quantifiers over set comprehensions of node
+   ids and effect indices, `:at-most-one` and `:exactly-one` as cardinalities, a `:sum` as a
+   generated recursive operator, listed in the configuration's INVARIANTS; in P each is a
+   function returning bool, quantifiers as loops over the node ids or the effects, asserted
+   after every step, with a status the model lacks matching nothing.
 5. The typed generator, provable class only, and the SEPA properties through the induction's
    lemma loop, which is where their cost shows.
 6. The examples' properties, and a test that each catches a planted defect.

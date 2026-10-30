@@ -151,6 +151,9 @@
   violation naming the property and the node it fails for. Each example has a test that a
   planted defect the framework's properties cannot see is caught by its own property. The
   reference model now cancels only a terminal node's live effects, as the kernel does.
+- Business invariants in the models: the generated P model asserts them after every step and
+  the TLC specification checks them as invariants, both classes, so `voucha model --check` and
+  `voucha prove --check` report a violation with the schedule or the trace to it.
 - Java handlers read as plans (`voucha.sdk.java-plan`, phase C of the handler IR): with the
   handlers' source files given as `:sources`, every annotated method in the extractor's subset
   becomes a `:plan` on its transition; a method outside it fails assembly by name, or stays code

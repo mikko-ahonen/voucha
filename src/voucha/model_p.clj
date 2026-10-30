@@ -936,6 +936,159 @@ spec Liveness observes eAllDone {
 (defn project-name [specs]
   (ident (or (get-in specs [:manifest :profile :name]) "voucha")))
 
+(def ^:dynamic ^:private *stmts* nil)
+
+(def ^:private p-statuses
+  "The effect statuses the model has; a property over another status is vacuous here."
+  {"CREATED" "ES_CREATED" "DISPATCHED" "ES_DISPATCHED" "COMPLETED" "ES_COMPLETED" "FAILED" "ES_FAILED" "CANCELLED" "ES_CANCELLED" "LOST" "ES_LOST"})
+
+(defn- prop-fun
+  "A business invariant (docs/design/invariants.md), compiled and inlined, as
+  a P function returning bool: quantifiers are loops over the node ids or the
+  effects, a node variable a node id, an effect variable an effect record."
+  [specs n property]
+  (let [decls (atom []) fresh (atom 0)
+        declare! (fn [prefix type] (let [nm (str prefix (swap! fresh inc))] (swap! decls conj (str "    var " nm ": " type ";")) nm))
+        v (fn [sym] (str "p_" (ident (name sym))))
+        type-of-var (atom {})]
+    (letfn [(value [x env]
+              ;; an expression as a P value of type any (or the bool/int/string it is)
+              (cond
+                (vector? x)
+                (let [[op & args] x]
+                  (case op
+                    :var (v (first args))
+                    :state-of (str "nodeState[" (value (first args) env) "]")
+                    :type-of (str "nodeType[" (value (first args) env) "]")
+                    :root? (str "(nodeParent[" (value (first args) env) "] == \"\")")
+                    :parent-of (str "nodeParent[" (value (first args) env) "]")
+                    :data-of (let [[e & path] args] (reduce (fn [acc k] (str "Get(" acc ", " (p-str (name k)) ")")) (str "nodeData[" (value e env) "]") path))
+                    :counter-of (str "CounterValue(" (value (first args) env) ", " (p-str (name (second args))) ")")
+                    :owner-of (str (value (first args) env) ".owner")
+                    :status-of (str (value (first args) env) ".status")
+                    :effect-of (str "especs[" (value (first args) env) ".especRef].ename")
+                    :get (str "Get(" (value (first args) env) ", " (p-str (name (second args))) ")")
+                    :+ (str "(ToInt(" (value (first args) env) ") + ToInt(" (value (second args) env) "))")
+                    :- (str "(ToInt(" (value (first args) env) ") - ToInt(" (value (second args) env) "))")
+                    :* (str "(ToInt(" (value (first args) env) ") * ToInt(" (value (second args) env) "))")
+                    :if (str "IfVal(" (truth x env) ", " (value (second args) env) ", " (value (nth args 2) env) ")")
+                    (:count :sum :forall :exists :none :at-most-one :exactly-one :implies :when-quiescent := :< :<= :> :>= :and :or :not :nil?)
+                    (statement-value x env)
+                    (throw (ex-info (str "property form not modelled in P: " (pr-str op)) {:type ::unsupported :expr x}))))
+                (string? x) (p-str x)
+                (boolean? x) (p-bool x)
+                (number? x) (str (long x))
+                :else (throw (ex-info (str "literal not modelled: " (pr-str x)) {:type ::unsupported}))))
+            (eq-literal [a b env]
+              ;; a comparison with a state, a type or a status literal uses the enum
+              (let [lit (fn [y other]
+                          (cond
+                            (and (string? y) (vector? other) (= :state-of (first other)))
+                            (let [t (get @type-of-var (second (second other)))]
+                              (if t (state-id t y) (throw (ex-info (str "state " y " compared on a node of unknown type") {:type ::unsupported}))))
+                            (and (string? y) (vector? other) (= :type-of (first other))) (type-id y)
+                            (and (string? y) (vector? other) (= :status-of (first other))) (get p-statuses y "ES_NONE_")
+                            :else nil))]
+                (or (when-let [l (lit b a)] (str "(" (value a env) " == " l ")"))
+                    (when-let [l (lit a b)] (str "(" l " == " (value b env) ")"))
+                    (str "(" (value a env) " == " (value b env) ")"))))
+            (truth [x env]
+              ;; an expression as a P bool
+              (if (vector? x)
+                (let [[op & args] x]
+                  (case op
+                    := (eq-literal (first args) (second args) env)
+                    :< (str "Lt(" (value (first args) env) ", " (value (second args) env) ")")
+                    :<= (str "Le(" (value (first args) env) ", " (value (second args) env) ")")
+                    :> (str "Gt(" (value (first args) env) ", " (value (second args) env) ")")
+                    :>= (str "Ge(" (value (first args) env) ", " (value (second args) env) ")")
+                    :and (str "(" (str/join " && " (map #(truth % env) args)) ")")
+                    :or (str "(" (str/join " || " (map #(truth % env) args)) ")")
+                    :not (str "(!" (truth (first args) env) ")")
+                    :nil? (str "(" (value (first args) env) " == null)")
+                    :root? (value x env)
+                    :implies (str "(!" (truth (first args) env) " || " (truth (second args) env) ")")
+                    :when-quiescent (str "(!Quiescent() || " (truth (first args) env) ")")
+                    (:forall :exists :none :at-most-one :exactly-one) (statement-value x env)
+                    (str "Truthy(" (value x env) ")")))
+                (str "Truthy(" (value x env) ")")))
+            (loop-over [coll env body-fn]
+              ;; statements iterating a collection, calling body-fn with the element expression
+              (let [[kind x & qs] (when (vector? coll) coll)
+                    qs (if (#{:nodes :effects} kind) (apply hash-map qs) {})]
+                (case kind
+                  :nodes (let [i (declare! "i" "int") nm (declare! "n" "string")
+                               cond* (str/join " && "
+                                              (concat [(str "nodeType[" nm "] == " (type-id x))]
+                                                      (when (contains? qs :under) [(str "Descends(" nm ", " (value (:under qs) env) ")")])
+                                                      (when (contains? qs :children-of) [(str "nodeParent[" nm "] == " (value (:children-of qs) env))])
+                                                      (when (contains? qs :in) [(str "(" (str/join " || " (map #(str "nodeState[" nm "] == " (state-id x %)) (:in qs))) ")")])))]
+                           (str "    " i " = 0;\n    while (" i " < sizeof(nodeIds)) {\n      " nm " = nodeIds[" i "];\n      if (" cond* ") {\n"
+                                (body-fn nm x) "      }\n      " i " = " i " + 1;\n    }\n"))
+                  :effects (let [i (declare! "i" "int") ef (declare! "e" "tEffect")
+                                 cond* (str/join " && "
+                                                (concat [(str "especs[" ef ".especRef].ename == " (p-str x))]
+                                                        (when (contains? qs :owner) [(str ef ".owner == " (value (:owner qs) env))])
+                                                        (when (contains? qs :owner-under) (let [a (value (:owner-under qs) env)] [(str "(" ef ".owner == " a " || Descends(" ef ".owner, " a "))")]))
+                                                        (when (contains? qs :status) [(str "(" (str/join " || " (map #(str ef ".status == " (get p-statuses % "ES_NONE_")) (:status qs))) ")")])))]
+                             (str "    " i " = 0;\n    while (" i " < sizeof(effects)) {\n      " ef " = effects[" i "];\n      if (" cond* ") {\n"
+                                  (body-fn ef nil) "      }\n      " i " = " i " + 1;\n    }\n"))
+                  ;; a data collection: a seq of values
+                  (let [i (declare! "i" "int") sq (declare! "s" "seq[any]") el (declare! "x" "any")]
+                    (str "    " sq " = ToSeq(" (value coll env) ");\n    " i " = 0;\n    while (" i " < sizeof(" sq ")) {\n      " el " = " sq "[" i "];\n"
+                         (body-fn el nil) "      " i " = " i " + 1;\n    }\n")))))
+            (statement-value [x env]
+              ;; a quantifier, a count or a sum: computed into a fresh variable by statements
+              ;; emitted before the current statement, returned as the variable's name
+              (let [[op & args] x]
+                (case op
+                  (:forall :exists :none :at-most-one :exactly-one :count :sum)
+                  (let [[sym coll body] (if (#{:count} op) [nil (first args) nil] args)
+                        term (when (= :sum op) (nth args 2))
+                        body (if (= :sum op) nil body)
+                        acc (if (#{:count :sum :at-most-one :exactly-one} op) (declare! "c" "int") (declare! "b" "bool"))
+                        init (case op :forall "true" :exists "false" :none "true" "0")
+                        elem-type (when (and (vector? coll) (= :nodes (first coll))) (second coll))
+                        _ (when sym (swap! type-of-var assoc sym elem-type))
+                        inner (fn [el _]
+                                (let [env* (if sym (assoc env sym el) env)
+                                      bind (if sym (str "        " (v sym) " = " el ";\n") "")
+                                      ;; the body's own statements go inside the loop
+                                      stmts (atom "")
+                                      test (binding [*stmts* stmts] (when body (truth body env*)))
+                                      sum-term (binding [*stmts* stmts] (when term (value term env*)))]
+                                  (str bind @stmts
+                                       (case op
+                                         :forall (str "        if (!" test ") { " acc " = false; }\n")
+                                         :exists (str "        if (" (or test "true") ") { " acc " = true; }\n")
+                                         :none (str "        if (" (or test "true") ") { " acc " = false; }\n")
+                                         (:at-most-one :exactly-one) (str "        if (" (or test "true") ") { " acc " = " acc " + 1; }\n")
+                                         :count (str "        " acc " = " acc " + 1;\n")
+                                         :sum (str "        " acc " = " acc " + ToInt(" sum-term ");\n")))))
+                        _ (when sym (swap! decls conj (str "    var " (v sym) ": " (if elem-type "string" (if (and (vector? coll) (= :effects (first coll))) "tEffect" "any")) ";")))
+                        code (str "    " acc " = " init ";\n" (loop-over coll env inner))]
+                    (swap! *stmts* str code)
+                    (case op
+                      :at-most-one (str "(" acc " <= 1)")
+                      :exactly-one (str "(" acc " == 1)")
+                      acc))
+                  (truth x env))))]
+      (let [stmts (atom "")
+            result (binding [*stmts* stmts] (truth property {}))]
+        (str "  fun Inv_" (ident (name n)) "(): bool {\n"
+             (str/join "\n" (distinct @decls)) (when (seq @decls) "\n")
+             @stmts
+             "    return " result ";\n  }\n")))))
+
+(defn- invariant-funs
+  "The definition's business invariants as P functions, and the asserts that
+  run them after every step."
+  [specs]
+  {:funs (str/join "\n" (map (fn [[n {:keys [property class]}]] (str "  // " (name n) " (" (name class) ")\n" (prop-fun specs n property)))
+                             (sort-by key (:invariants specs))))
+   :asserts (str/join (map (fn [[n _]] (str "    assert Inv_" (ident (name n)) "(), \"business invariant " (name n) " fails\";\n"))
+                           (sort-by key (:invariants specs))))})
+
 (defn generate
   "The P project for an artifact and a run configuration
   `{:root-type :root-id :first-event :first-payload :children {type n}
@@ -956,7 +1109,15 @@ spec Liveness observes eAllDone {
           "    <PFile>./PSrc/</PFile>\n    <PFile>./PSpec/</PFile>\n    <PFile>./PTst/</PFile>\n"
           "  </InputFiles>\n  <OutputDir>./PGenerated/</OutputDir>\n  <Target>PChecker</Target>\n</Project>\n")
      "PSrc/Definition.p" (str header (enums-and-names specs) preamble (helpers-source))
-     "PSrc/Kernel.p" (str header kernel-head
+     "PSrc/Kernel.p" (str header
+                          (let [{:keys [funs asserts]} (invariant-funs specs)]
+                            (-> kernel-head
+                                (str/replace "  // --- invariants, after every step ---\n"
+                                             (str "  // --- the definition's business invariants (docs/design/invariants.md) ---\n"
+                                                  "  fun Quiescent(): bool {\n    var i: int;\n    if (sizeof(queue) > 0) { return false; }\n"
+                                                  "    i = 0;\n    while (i < sizeof(effects)) { if (effects[i].status == ES_CREATED || effects[i].status == ES_DISPATCHED) { return false; } i = i + 1; }\n    return true;\n  }\n"
+                                                  funs "\n  // --- invariants, after every step ---\n"))
+                                (str/replace "    var n: string;\n    i = 0;" (str "    var n: string;\n" asserts "    i = 0;"))))
                           "\n  // --- the handlers that are plans ---\n"
                           (plan-funs specs)
                           "\n  // --- the definition's tables ---\n  fun LoadTables() {\n"
