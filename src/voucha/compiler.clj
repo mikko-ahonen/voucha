@@ -762,6 +762,17 @@
 
 ;; --- artifact lookup helpers -------------------------------------------------
 
+(defn external-events
+  "The events the definition handles but nothing in it produces: not emitted,
+  not a command, not an effect's outcome, not an auto request. They come from
+  outside, an operator or a caller, and the checkers may inject them."
+  [specs]
+  (let [ts (:transitions specs)
+        produced (into #{} (concat (mapcat :emit ts) (mapcat :commands ts)
+                                   (filter :auto (map :on ts))
+                                   (for [[_ e] (:effects specs), k [:dispatch-event :ack-event :completion-event :failure-event :timeout-event] :when (k e)] (k e))))]
+    (sort (remove produced (set (map :on (remove :auto ts)))))))
+
 (defn transition-for
   "The single transition claiming (node-type, from-state, event), or nil.
   Uniqueness is guaranteed by :duplicate-transition validation."

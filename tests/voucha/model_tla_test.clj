@@ -26,7 +26,8 @@
     (is (= #{"file_batch_transaction.tla" "file_batch_transaction.cfg"} (set (keys files))))
     (is (str/starts-with? tla "---- MODULE file_batch_transaction ----"))
     (is (str/includes? tla "ntype |-> \"Transaction\", src |-> \"TX_SCREENED\", evt |-> \"TransactionPayCommanded\""))
-    (is (str/includes? tla "Ignored == {<<\"Transaction\", \"TX_FAILED\", \"TransactionPayCommanded\">>}"))
+    (is (str/includes? tla "<<\"Transaction\", \"TX_FAILED\", \"TransactionPayCommanded\">>") "the ignores")
+    (is (str/includes? tla "External == {\"TransactionCancelled\"}") "the outside world's events, injected")
     (is (str/includes? tla "kind |-> \"cover\"") "the counters-cover rule")
     (testing "plans are operators, exact"
       (is (str/includes? tla "SumField(Get(payload, \"transactions\"), \"amount\")") "the control-sum check")
@@ -66,7 +67,8 @@
   (if-not (model-tla/tla2tools)
     (println "  [skip] tla2tools.jar not found")
     (let [dir (str "tmp/tla-test/sepa-" (System/nanoTime))
-          flawed (compiler/compile-definition (update-in fbt/definition [:node-types "Transaction"] dissoc :ignores))
+          flawed (compiler/compile-definition (update-in fbt/definition [:node-types "Transaction" :ignores "TX_FAILED"]
+                                                         (fn [evs] (vec (remove #{"TransactionPayCommanded"} evs)))))
           ;; the screening check may fail, which is what makes a transaction fail before paying
           cfg (assoc sepa-config :first-payload
                      {:name "f" :batches [{:batch-id "B1" :control-sum 300 :count 2

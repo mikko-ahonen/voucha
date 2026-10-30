@@ -33,7 +33,7 @@
       (is (str/includes? tla "Match_39(ns, id, ev) == ns[id].type = \"Transaction\" /\\ ns[id].state = \"TX_SCREENED\" /\\ ev = \"TransactionPayCommanded\""))
       (is (str/includes? tla "Guards_39(ns, efs, n) == (LET other == ns[n].parent IN other /= NoId /\\ ns[other].state \\in {\"BATCH_SCREEN_TRANSACTIONS\"") "a parent-state guard as a literal")
       (is (re-find #"Guards_\d+\(ns, efs, n\) == \(\\A c \\in ChildrenIn\(ns, n\) : Counted_Batch_\w+\(ns, c\)( \\/ Counted_Batch_\w+\(ns, c\))+\)" tla) "the cover rule as a quantifier")
-      (is (str/includes? tla "Ignores(nt, st, ev) == (nt = \"Transaction\" /\\ st = \"TX_FAILED\" /\\ ev = \"TransactionPayCommanded\")"))
+      (is (str/includes? tla "(nt = \"Transaction\" /\\ st = \"TX_FAILED\" /\\ ev = \"TransactionPayCommanded\")") "the ignores, as literals")
       (is (re-find #"\\/ \\E i \\in DOMAIN queue : Eligible\(i\) /\\ Fire_39\(i\)" tla) "one action per transition")
       (is (not (str/includes? tla "T[ti]")) "no table indexed symbolically"))
     (testing "the run and the invariant"

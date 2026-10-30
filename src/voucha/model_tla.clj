@@ -19,7 +19,8 @@
 
   Transitions on code handlers are abstracted as in the P model: every emit
   alternative is a separate step, bounded by `max-repeat`."
-  (:require [clojure.string :as str]))
+  (:require [clojure.string :as str]
+            [voucha.compiler :as compiler]))
 
 ;; --- TLA+ text ---------------------------------------------------------------------
 
@@ -476,8 +477,8 @@ Abstract(ti, node, ns, ev) ==
                                              sourceType |-> ns[node].type, payload |-> EmptyMap])]
 
 \\* --- the state ---
-VARIABLES nodes, queue, effects, bad, fired
-vars == <<nodes, queue, effects, bad, fired>>
+VARIABLES nodes, queue, effects, bad, fired, injected
+vars == <<nodes, queue, effects, bad, fired, injected>>
 
 Quiescent == queue = <<>> /\\ \\A j \\in 1..Len(effects) : effects[j].status \\notin Live
 \\* The queue is in receipt order: an event is eligible when no earlier one waits for the same node (D19).
@@ -519,6 +520,7 @@ Apply(id, ti, payload, rest, ev) ==
      /\\ queue' = Pokes(nodes2, effects2, queue1, <<id>> \\o [j \\in 1..Len(r.children) |-> r.children[j].id])
      /\\ effects' = effects2
      /\\ fired' = IF t.hasPlan THEN fired ELSE Put(fired, key, ToInt(Get(fired, key)) + 1)
+     /\\ injected' = injected
      /\\ bad' = IF ~ParentAllowsIn(nodes, n.parent, n.type, t.dst) THEN \"child state the parent forbids: \" \\o ToString(id) \\o \" to \" \\o t.dst
                ELSE IF dup THEN \"node id created twice by \" \\o ToString(id)
                ELSE IF unknownTarget THEN \"emit to an unknown node from \" \\o ToString(id)
@@ -541,11 +543,11 @@ ProcessEvent(i) ==
   IN IF ti = 0
      THEN /\\ queue' = rest
           /\\ bad' = IF ignorable THEN bad ELSE \"rejected: \" \\o n.type \\o \" \" \\o ToString(q.target) \\o \" has no transition from \" \\o n.state \\o \" on \" \\o q.evt
-          /\\ UNCHANGED <<nodes, effects, fired>>
+          /\\ UNCHANGED <<nodes, effects, fired, injected>>
      ELSE IF ~q.auto /\\ ~GuardsHoldIn(nodes, effects, ti, q.target)
      THEN /\\ queue' = rest
           /\\ bad' = IF RouteIgnorable(q.evt, q.sourceType) THEN bad ELSE \"rejected: \" \\o n.type \\o \" \" \\o ToString(q.target) \\o \" in \" \\o n.state \\o \" on \" \\o q.evt \\o \": a hierarchy rule fails\"
-          /\\ UNCHANGED <<nodes, effects, fired>>
+          /\\ UNCHANGED <<nodes, effects, fired, injected>>
      ELSE \\E ev \\in EmitChoices(ti, q.target) : Apply(q.target, ti, q.payload, rest, ev)
 
 \\* --- effects: what a dispatcher, a rail or a callback would do ---
@@ -554,7 +556,7 @@ Outcome(i, status, ev) ==
   /\\ queue' = IF ev = \"\" THEN queue
               ELSE Append(queue, [target |-> effects[i].owner, evt |-> ev, auto |-> FALSE,
                                   source |-> <<>>, sourceType |-> \"\", payload |-> EmptyMap])
-  /\\ UNCHANGED <<nodes, bad, fired>>
+  /\\ UNCHANGED <<nodes, bad, fired, injected>>
 EffectMove(i) ==
   LET e == effects[i] es == Especs[e.spec] IN
   \\/ e.status = \"CREATED\" /\\ es.dispatch /= \"\" /\\ Outcome(i, \"DISPATCHED\", es.dispatch)
@@ -569,11 +571,22 @@ Init ==
   /\\ effects = <<>>
   /\\ bad = \"\"
   /\\ fired = EmptyMap
+  /\\ injected = {}
+
+\\* --- the outside world: an event nothing in the definition produces, an operator's for instance,
+\\* injected once per node and event where the node's state handles it ---
+Inject(n, ev) ==
+  /\\ <<n, ev>> \\notin injected
+  /\\ TransitionsFor(nodes[n].type, nodes[n].state, ev) /= {}
+  /\\ queue' = Append(queue, [target |-> n, evt |-> ev, auto |-> FALSE, source |-> <<>>, sourceType |-> \"\", payload |-> EmptyMap])
+  /\\ injected' = injected \\cup {<<n, ev>>}
+  /\\ UNCHANGED <<nodes, effects, bad, fired>>
 
 Next ==
   /\\ bad = \"\"
   /\\ \\/ \\E i \\in 1..Len(queue) : Eligible(i) /\\ ProcessEvent(i)
      \\/ \\E i \\in 1..Len(effects) : EffectMove(i)
+     \\/ \\E n \\in DOMAIN nodes, ev \\in External : Inject(n, ev)
 
 Spec == Init /\\ [][Next]_vars /\\ WF_vars(Next)
 
@@ -612,14 +625,16 @@ Termination == <>(IsTerminalIn(nodes, RootId))
       (walk payload))
     (into {} (map (fn [s] [s (str "sym_" (ident s))])) (distinct @found))))
 
-(defn- driver [{:keys [root-type root-id first-event first-payload children max-repeat allow-drop symmetric]}]
+(defn- driver [specs {:keys [root-type root-id first-event first-payload children max-repeat allow-drop symmetric]}]
   (str "RootType == " (q root-type) "\n"
        "RootId == <<" (q root-id) ", \"\">>\n"
        "FirstEvent == " (q first-event) "\n"
        "FirstPayload == " (binding [*symbolic* (symbolic-values first-payload symmetric)] (value->tla (or first-payload {}))) "\n"
        "ChildCount == " (tla-map (for [[nt n] (sort-by key children)] [nt (str (long n))])) "\n"
        "MaxRepeat == " (long (or max-repeat 3)) "\n"
-       "AllowDrop == " (tla-bool allow-drop) "\n"))
+       "AllowDrop == " (tla-bool allow-drop) "\n"
+       "\\* the events nothing in the definition produces: an operator's, a caller's; injected by Next\n"
+       "External == " (tla-set (map q (remove #{first-event} (compiler/external-events specs)))) "\n"))
 
 ;; --- the project -------------------------------------------------------------------------
 
@@ -650,7 +665,7 @@ Termination == <>(IsTerminalIn(nodes, RootId))
           "\\* --- the definition's tables ---\n"
           (tables specs) "\n"
           "\\* --- the run ---\n"
-          (driver config) "\n"
+          (driver specs config) "\n"
           runtime-rules
           "\\* --- the handlers that are plans ---\n"
           (plan-operators specs) "\n"

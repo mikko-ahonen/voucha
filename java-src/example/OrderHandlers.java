@@ -203,6 +203,26 @@ public final class OrderHandlers {
     }
 
     /**
+     * An operator cancels the order just after the charge went through, before
+     * it ships: released and recorded for a refund, like a cancel the charge
+     * overtook. (Found by TLC once it injected an operator's events.)
+     */
+    @Transition(nodeType = "Order", from = "ORDER_CHARGED", on = "OrderCancelRequested", to = "ORDER_RELEASING",
+                effects = {"inventory.release"}, await = {"StockReleased"})
+    public IPersistentMap cancelAfterCharge(NodeContext ctx, Event event) {
+        String reason = event.string("reason");
+        Map<String, Object> request = new HashMap<>();
+        request.put("order-id", ctx.nodeId());
+        return ctx.plan()
+            .state("ORDER_RELEASING")
+            .set("charged-after-cancel", true)
+            .set("cancel-reason", reason == null ? "cancelled by operator" : reason)
+            .call(EffectIntent.of("inventory.release", request))
+            .await("StockReleased")
+            .build();
+    }
+
+    /**
      * The customer has been charged for an order that will not ship: the order
      * marks itself for a refund and releases its stock.
      */

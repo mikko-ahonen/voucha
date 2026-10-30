@@ -396,7 +396,7 @@
     (testing "the example: a failed transaction ignores the pay command"
       (let [{:keys [specs]} (compiler/compile-definition fbt/definition)]
         (is (compiler/ignores? specs "Transaction" "TX_FAILED" "TransactionPayCommanded"))
-        (is (not (compiler/ignores? specs "Transaction" "TX_FAILED" "TransactionCancelled")))))
+        (is (not (compiler/ignores? specs "Transaction" "TX_NEW" "TransactionCancelled")))))
     (testing "the state and the event must exist"
       (is (some #(= :unknown-state (:code %)) (compiler/validate (with-ignores {"TX_NOWHERE" ["TransactionPayCommanded"]}))))
       (is (some #(= :unknown-event (:code %)) (compiler/validate (with-ignores {"TX_FAILED" ["NoSuchEvent"]})))))

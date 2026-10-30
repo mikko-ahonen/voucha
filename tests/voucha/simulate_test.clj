@@ -28,7 +28,8 @@
 (deftest every-interleaving-of-a-two-rail-file-completes-with-the-expected-states
   (let [wl (small-workload 1 {})
         r (sim/explore (sim/world-for specs wl) app/handlers (sim/workload-script wl) (root wl)
-                       {:expected (:expected wl) :absent (:absent wl)})]
+                       ;; the workload's expected end states assume no operator steps in
+                       {:expected (:expected wl) :absent (:absent wl) :inject false})]
     (is (:complete? r) (str "explored " (:explored r) " worlds without finishing"))
     (is (> (:explored r) 1) "there is more than one interleaving")
     (is (pos? (:terminal r)) "some worlds are quiescent")
@@ -50,7 +51,7 @@
         script (sim/workload-script wl)]
     (doseq [seed (range 50)]
       (let [r (sim/random-walk (sim/world-for specs wl) app/handlers script (root wl) seed
-                               {:steps 2000 :expected (:expected wl) :absent (:absent wl)})]
+                               {:steps 2000 :expected (:expected wl) :absent (:absent wl) :inject false})]
         (is (empty? (:violations r)) (str "seed " seed ": " (pr-str (take 2 (:violations r)))))
         (is (:quiescent? r) (str "seed " seed " did not reach quiescence in " (:steps r) " steps"))))))
 
@@ -110,3 +111,31 @@
     (is (seq business) (pr-str (take 3 (:violations r))))
     (is (re-find #"success-only-after-debit fails for a = .*-A0 \(Attempt ATTEMPT_SUCCEEDED\)" (:detail (first business))))
     (is (empty? (remove #(= :success-only-after-debit (:property %)) (:violations r))) "nothing else sees it")))
+
+(deftest the-outside-worlds-events-are-injected-where-a-node-handles-them
+  ;; An operator's cancel is produced by nothing in the order definition; the simulator
+  ;; injects it once per node and event wherever the node's state handles it, so the
+  ;; cancel during a charge in flight, which only the induction check had reached, is
+  ;; explored here too. The example's earlier design, cancelling straight to releasing
+  ;; with the charge in flight, is found: the charge completes and its event is rejected.
+  (let [order-specs (:specs (compiler/compile-definition order/definition))
+        world (fn [specs] (sim/world-from specs "Order" "O1" "OrderPlaced" {:customer "C-9" :items [{:item-id "L1" :sku "A" :qty 1 :price 5}]}))
+        r (sim/explore (world order-specs) order/handlers sim/any-outcome "O1" {:max-worlds 20000})]
+    (is (= ["OrderCancelRequested" "OrderPlaced"] (compiler/external-events order-specs)) "the first event is external too; the driver sends it")
+    (is (seq (#'sim/injections (assoc-in (world order-specs) [:nodes "O1" :local-state] "ORDER_CHARGING")))
+        "a cancel is a move for an order being charged")
+    (is (:complete? r))
+    (is (empty? (:violations r)) (pr-str (take 2 (:violations r))))
+    (let [earlier-design (:specs (compiler/compile-definition
+                                  (update order/definition :transitions
+                                          (fn [ts] (mapv #(if (and (= "ORDER_CHARGING" (:from %)) (= "OrderCancelRequested" (:on %)))
+                                                            (-> % (assoc :to "ORDER_RELEASING"
+                                                                         :plan [[:set [:cancel-reason] "cancelled by operator"]
+                                                                                [:call "inventory.release" {:order-id [:node-id]}]
+                                                                                [:await "StockReleased"]])
+                                                                (dissoc :effects :await :emit :creates :commands))
+                                                            %) ts)))))
+          r* (sim/explore (world earlier-design) order/handlers sim/any-outcome "O1" {:max-worlds 20000})]
+      (is (some #(= :rejected (:property %)) (:violations r*)) (pr-str (take 2 (:violations r*))))
+      (is (some #(re-find #"no transition from ORDER_(RELEASING|CANCELLED) on Payment(Charged|Failed)" (:detail %)) (:violations r*))))))
+

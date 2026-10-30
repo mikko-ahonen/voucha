@@ -560,5 +560,5 @@
   (let [[outcome] (send! "TX0" "TransactionPayCommanded")]
     (is (= :ignored (:outcome outcome)) (pr-str outcome))
     (is (= "TX_FAILED" (state-of "TX0"))))
-  (let [[outcome] (send! "TX0" "TransactionCancelled")]
+  (let [[outcome] (send! "TX0" "TransactionStartCommanded")]
     (is (= :rejected (:outcome outcome)) "an event the state neither handles nor ignores is still refused")))

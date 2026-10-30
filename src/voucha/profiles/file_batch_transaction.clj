@@ -221,7 +221,16 @@
     :hosts {"Attempt" "TX_PAYING"}
     ;; The batch commands every transaction to pay; one that failed screening
     ;; ignores the command rather than refusing it.
-    :ignores {"TX_FAILED" ["TransactionPayCommanded"]}
+    ;; A pay command to a transaction that failed screening is the batch's stale command; a
+    ;; cancel that arrives once screening cleared is too late; a screening outcome that was
+    ;; already on its way when a cancel failed the transaction is moot: ignored, not rejected.
+    :ignores {"TX_FAILED" ["TransactionPayCommanded" "TransactionCancelled"
+                           "TransactionScreeningCleared" "TransactionScreeningFailed"
+                           "TransactionScreeningRetry" "TransactionScreeningGaveUp"]
+              "TX_SCREENED" ["TransactionCancelled"]
+              "TX_PAYING" ["TransactionCancelled"]
+              "TX_PAY_RETRY_WAIT" ["TransactionCancelled"]
+              "TX_COMPLETED" ["TransactionCancelled"]}
     :child-states-allowed {"TX_COMPLETED" {"Attempt" ["ATTEMPT_SUCCEEDED" "ATTEMPT_FAILED"]}
                            "TX_FAILED"    {"Attempt" ["ATTEMPT_SUCCEEDED" "ATTEMPT_FAILED"]}}}
 

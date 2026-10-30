@@ -237,9 +237,22 @@ to the code, because the code is the IR.
   then found a real gap: an operator's cancel while the charge is in flight, after which the
   charge completes and its event reaches a node that cannot take it; neither the simulator
   nor TLC sends operator events, the induction starts from every well-formed state. The
-  example now records a charge that completes after a cancel, for a refund. Still out: SMT
-  contracts over a plan; the business invariants in the typed specification
-  ([invariants.md](invariants.md) step 5).
+  example now defers a cancel until the charge settles and records a completed charge for a
+  refund. Six more generated rules came from the order example's counterexamples (an outcome
+  queued at most once per instance, a consumed outcome placing its owner after the transition
+  that took it, a cancelled effect under a terminal owner, a pending effect's owner in its
+  awaiting states, a self-emitted event that only an outcome produces having that outcome
+  consumed and not queued behind a pending one). With them both examples pass all three
+  checks with no lemmas: the order example's step in 570 s, SEPA's in 23 min.
+- **J. The outside world, and the business invariants proven** -- 2026-10-31. The provable
+  business invariants join the typed specification's `Properties` (invariants.md, step 5).
+  The simulator and TLC inject the events nothing in the definition produces
+  (`compiler/external-events`), once per node and event where the node's state handles it,
+  which is what the induction had and the checkers lacked; on the order example TLC found an
+  operator's cancel landing in states that had no answer to it, now a cancel path from the
+  charged state and declared ignores where it is too late, and SEPA declares the same for a
+  cancel after screening. Still out: SMT contracts over a plan; the P model injecting the
+  outside world's events.
 
 ## 8. Risks and the answers to them
 

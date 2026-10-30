@@ -11,6 +11,12 @@
   explores many. Exhaustive to a bound with de-duplication, or seeded random
   walks for larger workloads.
 
+  The outside world is in the moves too: an event the definition handles but
+  nothing in it produces, an operator's cancel for instance, is injected once
+  per node and event wherever the node's state handles it. The order example's
+  cancel during a charge in flight was found by the induction check before this
+  existed; it is in reach of the simulator now.
+
   Properties checked on every world: the in-memory invariants (child-state
   allowances, counters against children, no live effect under a terminal node),
   the definition's business invariants (docs/design/invariants.md), and, at
@@ -59,22 +65,43 @@
                   [])]
     {:kind :effect :effect-id (:id e) :effect-name (:effect-name e) :owner (:owner-node-id e) :outcome outcome}))
 
+(defn- injections
+  "An external event, one an operator or a caller sends, for a node whose state
+  handles it, once per node and event: what the definition cannot produce but
+  must take."
+  [m]
+  (let [specs (:specs m)]
+    (for [ev (compiler/external-events specs)
+          :when (not= ev (:first-event m))
+          n (vals (:nodes m))
+          :when (and (compiler/transition-for specs (:node-type n) (:local-state n) ev)
+                     (not (contains? (:injected m) [(:node-id n) ev])))]
+      {:kind :inject :event ev :target (:node-id n) :label (str "inject " ev "->" (:node-id n))})))
+
 (defn moves
-  "Everything that could happen next in this world."
-  [m script]
-  (concat (map (fn [ev] {:kind :event :event ev :label (str (:event-type ev) "->" (:target-node-id ev))})
-               (model/eligible-events m #{}))
-          (map #(assoc % :label (str (name (:outcome %)) " " (:effect-name %) "@" (:owner %)))
-               (effect-moves m script))))
+  "Everything that could happen next in this world: an eligible queued event,
+  an outcome of a live effect, and, unless `inject?` is false, an external
+  event injected."
+  ([m script] (moves m script true))
+  ([m script inject?]
+   (concat (map (fn [ev] {:kind :event :event ev :label (str (:event-type ev) "->" (:target-node-id ev))})
+                (model/eligible-events m #{}))
+           (map #(assoc % :label (str (name (:outcome %)) " " (:effect-name %) "@" (:owner %)))
+                (effect-moves m script))
+           (when inject? (injections m)))))
 
 (defn apply-move
   "The world after a move. An event move leaves its outcome on the world as
   :last-outcome, for the property that no event is rejected."
-  [m handlers max-attempts {:keys [kind event effect-id outcome]}]
+  [m handlers max-attempts {:keys [kind event effect-id outcome target]}]
   (case kind
     :event (let [[m* out] (model/step-event m handlers max-attempts event)]
              (assoc m* :last-outcome (assoc out :target (:target-node-id event))))
-    :effect (-> (model/deliver-outcome m effect-id outcome {}) (dissoc :last-outcome))))
+    :effect (-> (model/deliver-outcome m effect-id outcome {}) (dissoc :last-outcome))
+    :inject (-> (model/submit m {:event-id (str "inject:" target ":" event) :tree-id (:tree-id m) :target-node-id target
+                                 :event-type event :payload {} :operator-id "sim"})
+                (update :injected (fnil conj #{}) [target event])
+                (dissoc :last-outcome))))
 
 ;; --- properties ----------------------------------------------------------------------------
 
@@ -147,14 +174,15 @@
 (defn- world-key [m]
   [(model/nodes m)
    (sort (map (juxt :event-id :attempts) (:queue m)))
-   (sort (map (juxt :id :status) (:effects m)))])
+   (sort (map (juxt :id :status) (:effects m)))
+   (:injected m)])
 
 (defn explore
   "Depth-first over every interleaving from `m`, de-duplicating worlds, to
   `max-worlds`. Returns {:explored n :terminal n :complete? bool :violations [..]}
   where each violation carries the move path that produced it."
-  [m handlers script root-id {:keys [max-attempts max-worlds expected absent max-violations]
-                              :or {max-attempts default-max-attempts max-worlds 20000 max-violations 5}}]
+  [m handlers script root-id {:keys [max-attempts max-worlds expected absent max-violations inject]
+                              :or {max-attempts default-max-attempts max-worlds 20000 max-violations 5 inject true}}]
   (loop [stack [[m []]] seen #{} explored 0 terminal 0 violations []]
     (if (or (empty? stack) (>= explored max-worlds) (>= (count violations) max-violations))
       {:explored explored :terminal terminal :complete? (and (empty? stack) (< explored max-worlds))
@@ -164,20 +192,20 @@
           (recur stack seen explored terminal violations)
           (let [vs (concat (outcome-violations w) (invariant-violations w)
                            (quiescence-violations w root-id {:expected expected :absent absent}))
-                ms (moves w script)
+                ms (moves w script inject)
                 violations (into violations (map #(assoc % :path path)) vs)]
             (recur (into stack (map (fn [mv] [(apply-move w handlers max-attempts mv) (conj path (:label mv))]) ms))
                    (conj seen k) (inc explored) (if (empty? ms) (inc terminal) terminal) violations)))))))
 
 (defn random-walk
   "One seeded walk of up to `steps` moves. Returns {:steps n :quiescent? bool :violations [..]}."
-  [m handlers script root-id seed {:keys [max-attempts steps expected absent]
-                                   :or {max-attempts default-max-attempts steps 500}}]
+  [m handlers script root-id seed {:keys [max-attempts steps expected absent inject]
+                                   :or {max-attempts default-max-attempts steps 500 inject true}}]
   (let [r (Random. (long seed))]
     (loop [w m i 0 path []]
       (let [vs (concat (outcome-violations w) (invariant-violations w)
                        (quiescence-violations w root-id {:expected expected :absent absent}))
-            ms (vec (moves w script))]
+            ms (vec (moves w script inject))]
         (cond
           (seq vs) {:steps i :quiescent? (quiescent? w) :violations (mapv #(assoc % :path path) vs)}
           (or (empty? ms) (>= i steps)) {:steps i :quiescent? (quiescent? w) :violations []}
@@ -190,15 +218,17 @@
   "A model world of one tree: a root of `root-type` with one event submitted
   to it, which is how every tree begins."
   [specs root-type root-id event-type payload]
-  (model/submit (model/new-tree specs "sim" root-id root-type)
-                {:event-id "sim:first" :tree-id "sim" :target-node-id root-id
-                 :event-type event-type :payload payload}))
+  (-> (model/submit (model/new-tree specs "sim" root-id root-type)
+                    {:event-id "sim:first" :tree-id "sim" :target-node-id root-id
+                     :event-type event-type :payload payload})
+      (assoc :first-event event-type :tree-id "sim")))
 
 (defn world-for
   "A model world with the workload's files submitted (one tree per file is the
   kernel's shape; here the first file, as the simulator explores one tree)."
   [specs {:keys [files]}]
   (let [{:keys [tree-id root-node-id payload]} (first files)]
-    (model/submit (model/new-tree specs tree-id root-node-id "File")
-                  {:event-id (str tree-id ":received") :tree-id tree-id :target-node-id root-node-id
-                   :event-type "FileReceived" :payload payload})))
+    (-> (model/submit (model/new-tree specs tree-id root-node-id "File")
+                      {:event-id (str tree-id ":received") :tree-id tree-id :target-node-id root-node-id
+                       :event-type "FileReceived" :payload payload})
+        (assoc :first-event "FileReceived" :tree-id tree-id))))

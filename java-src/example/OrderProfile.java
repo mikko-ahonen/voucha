@@ -103,6 +103,15 @@ public final class OrderProfile implements ProcessProfile {
              .data("stock-release-pending", BOOL)
              .data("charged-after-cancel", BOOL)
              .data("cancel-requested", BOOL)
+             // The decision the charge produced may still be queued when a cancel overtakes it.
+             .ignores("ORDER_RELEASING", "ShipAfterCharge", "ReleaseAfterCharge", "ChargeRetry", "ChargeGaveUp")
+             // An operator's cancel that arrives too late, once the order ships or is already
+             // being released, is ignored, not rejected: the operator sees it recorded as such.
+             .ignores("ORDER_SHIPPING", "OrderCancelRequested")
+             .ignores("ORDER_COMPLETED", "OrderCancelRequested")
+             .ignores("ORDER_SHIPPING_FAILED", "OrderCancelRequested")
+             .ignores("ORDER_RELEASING", "OrderCancelRequested")
+             .ignores("ORDER_CANCELLED", "OrderCancelRequested")
 
          .nodeType("Item")
              .states("ITEM_NEW", "ITEM_RESERVING", "ITEM_RESERVED", "ITEM_UNAVAILABLE")

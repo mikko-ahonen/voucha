@@ -99,11 +99,15 @@ public final class ProfileBuilder {
         return this;
     }
 
-    /** Declare events a state ignores: dropped as ignored, not rejected, when no transition handles them. */
+    /** Declare events a state ignores: dropped as ignored, not rejected, when no transition handles them. Additive per state. */
     @SuppressWarnings("unchecked")
     public ProfileBuilder ignores(String state, String... events) {
-        ((Map<String, Object>) nodeTypes.get(current).computeIfAbsent("ignores", k -> new LinkedHashMap<String, Object>()))
-            .put(state, java.util.Arrays.asList(events));
+        Map<String, Object> ignores =
+            (Map<String, Object>) nodeTypes.get(current).computeIfAbsent("ignores", k -> new LinkedHashMap<String, Object>());
+        List<String> list = (List<String>) ignores.computeIfAbsent(state, k -> new ArrayList<String>());
+        for (String e : events) {
+            if (!list.contains(e)) list.add(e);
+        }
         return this;
     }
 

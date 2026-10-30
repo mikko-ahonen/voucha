@@ -192,7 +192,8 @@ voucha prove voucha.example.order/app --root Order O1 --event OrderPlaced \
 
 Where the P checker samples schedules, TLC enumerates every reachable state of the instance,
 deduplicated and across cores, and reports the exact count, which is a bound rather than a
-statistic: the order above has 506 distinct states, all visited. The same invariants are
+statistic: the order above has 219 distinct states, all visited, an operator's cancel at every
+moment among them; the SEPA file of one transaction 166,353. The same invariants are
 checked, no rejected event, no child in a state its parent forbids, no quiescent tree with a
 live root; with `--liveness` TLC also checks that a terminal node never moves and that the tree
 finishes under weak fairness, which is the correct statement of "every tree completes". A
@@ -273,6 +274,16 @@ it. At bounds of three the step check found its step and verified 26 of the inva
 conjuncts in 29 minutes, then the solver ran out of memory under a 14 GB cap; the proofs
 stand at bounds of two. `--lemmas` remains for a definition whose invariant the generator
 cannot close.
+
+## The outside world's events
+
+An event the definition handles but nothing in it produces, an operator's cancel, a caller's
+command, comes from outside. The simulator and the TLC specification inject each such event
+once per node and event wherever the node's state handles it (`compiler/external-events` lists
+them), so an operator acting at any moment is among the interleavings. The order example's
+cancel during a charge in flight, after which the charge completes and its event reached a
+node that could not take it, was found by the induction check first and is in reach of the
+simulator and TLC since; the P model does not inject yet.
 
 ## Business invariants
 

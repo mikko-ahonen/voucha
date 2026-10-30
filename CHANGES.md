@@ -156,6 +156,10 @@
   group form. The order example's induction found a charge completing after an operator's
   cancel, which neither the simulator nor TLC had reached; the example records it for a refund
   (`chargedAfterCancel`), with a test of the scenario.
+- The outside world's events: the simulator and the TLC specification inject an event nothing
+  in the definition produces (`compiler/external-events`), once per node and event where the
+  node's state handles it, so an operator's cancel at any moment is explored; the order
+  example's late-charge race is found by the simulator with the earlier design.
 - Business invariants in the proof: the provable ones are part of the typed specification's
   `Properties`, so `voucha prove --inductive` proves them with the framework's, and the report
   names them; a checkable one is left out and named.
