@@ -12,12 +12,14 @@
   walks for larger workloads.
 
   Properties checked on every world: the in-memory invariants (child-state
-  allowances, counters against children, no live effect under a terminal node)
-  and, at quiescence (nothing queued, nothing in flight), liveness -- the root
+  allowances, counters against children, no live effect under a terminal node),
+  the definition's business invariants (docs/design/invariants.md), and, at
+  quiescence (nothing queued, nothing in flight), liveness -- the root
   must be terminal -- and the workload's expected states if given. A handler
   that never emits the event its retry state waits for is invisible to the
   compiler (the transition exists) and is found here."
   (:require [voucha.compiler :as compiler]
+            [voucha.invariant :as invariant]
             [voucha.model :as model]
             [voucha.workload :as workload])
   (:import (java.util Random)))
@@ -108,7 +110,9 @@
            :when (model/live-effect? e)
            :let [owner (get-in m [:nodes (:owner-node-id e)])]
            :when (= model/status-terminal (:status owner))]
-       {:property :I4 :node-id (:owner-node-id e) :detail (str (:effect-name e) " " (:status e) " under terminal node")}))))
+       {:property :I4 :node-id (:owner-node-id e) :detail (str (:effect-name e) " " (:status e) " under terminal node")})
+     ;; the definition's own business invariants, on this world
+     (invariant/violations specs (assoc m :quiescent? (and (empty? (:queue m)) (not-any? model/live-effect? (:effects m))))))))
 
 (defn outcome-violations
   "The move that produced this world must not have been rejected: an event the

@@ -91,3 +91,22 @@
         r (sim/explore w order/handlers sim/any-outcome "O1" {})]
     (is (:complete? r))
     (is (empty? (:violations r)) (pr-str (take 3 (:violations r))))))
+
+(deftest an-attempt-that-skips-the-debit-is-caught-by-a-business-invariant
+  ;; A handler that reports the debit done without requesting it. Every state is
+  ;; declared, every child allowed, the tree finishes: the framework's properties
+  ;; are silent. The definition's own success-only-after-debit sees an attempt in
+  ;; ATTEMPT_SUCCEEDED with no completed account.debit, on the first world it reaches.
+  ;; (The compiler already refuses a mis-wired target state as unreachable; a wrong
+  ;; plan in a right state is what a business invariant is for.)
+  (let [skipping (update fbt/definition :transitions
+                         (fn [ts] (mapv #(if (= 'attempt/debit (:handler %))
+                                           (-> % (assoc :plan [[:emit-to :self "AccountDebited"]]) (dissoc :effects :await :emit :creates :commands))
+                                           %) ts)))
+        broken (:specs (compiler/compile-definition skipping))
+        wl (small-workload 5 {})
+        r (sim/explore (sim/world-for broken wl) app/handlers (sim/workload-script wl) (root wl) {:max-worlds 5000})
+        business (filter #(= :success-only-after-debit (:property %)) (:violations r))]
+    (is (seq business) (pr-str (take 3 (:violations r))))
+    (is (re-find #"success-only-after-debit fails for a = .*-A0 \(Attempt ATTEMPT_SUCCEEDED\)" (:detail (first business))))
+    (is (empty? (remove #(= :success-only-after-debit (:property %)) (:violations r))) "nothing else sees it")))

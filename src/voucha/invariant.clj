@@ -325,3 +325,119 @@
                     [n {:property (expand-states leaves-of (inline (:predicates d) prop))
                         :class (get classes n)}]))
           (:invariants d))))
+
+;; --- the evaluator -------------------------------------------------------------------------
+;;
+;; A world is what the simulator holds and the oracle loads: `{:nodes {id node} :effects
+;; [effect] :quiescent? bool}` with a node `{:node-id :parent-node-id :node-type :local-state
+;; :local-data}` (counters at [:local-data :counters name]) and an effect `{:id :owner-node-id
+;; :effect-name :status}`. The same evaluator serves both; the models translate instead.
+
+(defn- truthy? [v] (and (some? v) (not (false? v))))
+
+(defn- descends?
+  "Whether node `n` is in the subtree of `a` (not `a` itself)."
+  [nodes n a]
+  (loop [p (:parent-node-id n)]
+    (cond (nil? p) false
+          (= p (:node-id a)) true
+          :else (recur (:parent-node-id (get nodes p))))))
+
+(declare eval-form)
+
+(defn- collection
+  "The nodes or effects a collection form yields in the world."
+  [world env [kind x & quals]]
+  (let [quals (apply hash-map quals)
+        nodes (:nodes world)]
+    (case kind
+      :nodes (cond->> (filter #(= x (:node-type %)) (vals nodes))
+               (contains? quals :under) (filter (let [a (eval-form world env (:under quals))] #(descends? nodes % a)))
+               (contains? quals :children-of) (filter (let [a (eval-form world env (:children-of quals))] #(= (:node-id a) (:parent-node-id %))))
+               (contains? quals :in) (filter (let [states (set (:in quals))] #(contains? states (:local-state %)))))
+      :effects (cond->> (filter #(= x (:effect-name %)) (:effects world))
+                 (contains? quals :owner) (filter (let [a (eval-form world env (:owner quals))] #(= (:node-id a) (:owner-node-id %))))
+                 (contains? quals :owner-under) (filter (let [a (eval-form world env (:owner-under quals))]
+                                                          #(let [o (get nodes (:owner-node-id %))] (or (= (:node-id a) (:node-id o)) (descends? nodes o a)))))
+                 (contains? quals :status) (filter (let [ss (set (:status quals))] #(contains? ss (:status %))))))))
+
+(defn- eval-form
+  [world env x]
+  (cond
+    (vector? x)
+    (let [[op & args] x
+          ev (fn [e] (eval-form world env e))
+          bind (fn [sym v] (assoc-in env [:vars sym] v))
+          over (fn [coll] (if (and (vector? coll) (#{:nodes :effects} (first coll))) (collection world env coll) (ev coll)))]
+      (case op
+        (:nodes :effects) (collection world env x)
+        :forall (let [[sym coll body] args] (every? #(truthy? (eval-form world (bind sym %) body)) (over coll)))
+        :exists (let [[sym coll body] args] (boolean (some #(or (nil? body) (truthy? (eval-form world (bind sym %) body))) (over coll))))
+        :none (let [[sym coll body] args] (not-any? #(or (nil? body) (truthy? (eval-form world (bind sym %) body))) (over coll)))
+        :at-most-one (let [[sym coll body] args] (<= (count (filter #(or (nil? body) (truthy? (eval-form world (bind sym %) body))) (over coll))) 1))
+        :exactly-one (let [[sym coll body] args] (= 1 (count (filter #(or (nil? body) (truthy? (eval-form world (bind sym %) body))) (over coll)))))
+        :implies (or (not (truthy? (ev (first args)))) (truthy? (ev (second args))))
+        :when-quiescent (or (not (:quiescent? world)) (truthy? (ev (first args))))
+        :state-of (:local-state (ev (first args)))
+        :type-of (:node-type (ev (first args)))
+        :root? (nil? (:parent-node-id (ev (first args))))
+        :parent-of (get (:nodes world) (:parent-node-id (ev (first args))))
+        :data-of (let [[e & path] args] (get-in (:local-data (ev e)) path))
+        :counter-of (let [[e c] args] (get-in (:local-data (ev e)) [:counters c] 0))
+        :owner-of (get (:nodes world) (:owner-node-id (ev (first args))))
+        :status-of (:status (ev (first args)))
+        :effect-of (:effect-name (ev (first args)))
+        :count (count (over (first args)))
+        :sum (let [[sym coll term] args] (reduce + 0 (map #(or (eval-form world (bind sym %) term) 0) (over coll))))
+        :var (get-in env [:vars (first args)])
+        :get (get (ev (first args)) (second args))
+        := (= (ev (first args)) (ev (second args)))
+        :< (< (ev (first args)) (ev (second args)))
+        :<= (<= (ev (first args)) (ev (second args)))
+        :> (> (ev (first args)) (ev (second args)))
+        :>= (>= (ev (first args)) (ev (second args)))
+        :+ (+ (ev (first args)) (ev (second args)))
+        :- (- (ev (first args)) (ev (second args)))
+        :* (* (ev (first args)) (ev (second args)))
+        :and (every? #(truthy? (ev %)) args)
+        :or (boolean (some #(truthy? (ev %)) args))
+        :not (not (truthy? (ev (first args))))
+        :nil? (nil? (ev (first args)))
+        :if (if (truthy? (ev (first args))) (ev (second args)) (ev (nth args 2)))
+        (throw (ex-info (str "cannot evaluate " (pr-str op) "; was the property compiled?") {:type ::invalid :form x}))))
+    :else x))
+
+(defn- witness
+  "For a failing property, the elements its outermost universal quantifiers
+  chose: the first failing one at each level, as [sym value] pairs."
+  [world env x]
+  (if (and (vector? x) (= :forall (first x)))
+    (let [[_ sym coll body] x
+          elems (if (and (vector? coll) (#{:nodes :effects} (first coll))) (collection world env coll) (eval-form world env coll))
+          bad (first (remove #(truthy? (eval-form world (assoc-in env [:vars sym] %) body)) elems))]
+      (when bad (cons [sym bad] (witness world (assoc-in env [:vars sym] bad) body))))
+    nil))
+
+(defn- describe-value [v]
+  (cond (:node-id v) (str (:node-id v) " (" (:node-type v) " " (:local-state v) ")")
+        (:effect-name v) (str (:effect-name v) " " (:status v) " of " (:owner-node-id v))
+        :else (pr-str v)))
+
+(defn holds?
+  "Whether a compiled property holds of the world."
+  [world property]
+  (truthy? (eval-form world {:vars {}} property)))
+
+(defn violations
+  "The compiled properties of `specs` that fail in the world, each as
+  {:property name :class class :detail text :node-id id}, the id that of the
+  outermost failing node when there is one."
+  [specs world]
+  (vec (for [[n {:keys [property class]}] (:invariants specs)
+             :when (not (holds? world property))
+             :let [w (witness world {:vars {}} property)
+                   node (some (fn [[_ v]] (when (:node-id v) v)) w)]]
+         {:property n :class class :node-id (:node-id node)
+          :detail (if (seq w)
+                    (str (name n) " fails for " (str/join ", " (map (fn [[sym v]] (str (name sym) " = " (describe-value v))) w)))
+                    (str (name n) " fails"))})))

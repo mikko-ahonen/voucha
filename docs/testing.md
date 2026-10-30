@@ -274,6 +274,19 @@ was a runtime guarantee, and those are generated. At bounds of three the step ch
 its step and verified 26 of the invariant's conjuncts in 29 minutes, then the solver ran out
 of memory under a 14 GB cap; the proof stands at bounds of two.
 
+## Business invariants
+
+What the framework checks, no rejection, children in allowed states, no dead tree, says
+nothing about whether the process is right for its business: whether a payment can succeed
+without its debit, or a transaction be paid twice. A definition states those once, as
+`:invariants` over its nodes and effects ([definition.md](reference/definition.md),
+[design](design/invariants.md)), and the simulator checks them on every world it explores,
+with the path to the first violation, and the runtime oracle over the rows of every tree. The
+SEPA example declares five, the order example four; each has a test that a planted defect the
+framework's properties cannot see is caught by its own property: an attempt that reports its
+debit done without requesting it is found by `success-only-after-debit` on the first world
+that pays it. The models and the proof do not evaluate them yet.
+
 ## The invariant oracle
 
 `voucha.invariants/check-all` checks a database for things that must never be true: an

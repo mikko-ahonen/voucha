@@ -210,7 +210,8 @@
                                :local-data (initial-data) :status status-active}))
                   m (:child p))
         m (if terminal?
-            (update m :effects #(mapv (fn [e] (if (= (:node-id node) (:owner-node-id e))
+            ;; mirror of effect/cancel-live-by-owner!: only what is still live is cancelled
+            (update m :effects #(mapv (fn [e] (if (and (= (:node-id node) (:owner-node-id e)) (live-effect? e))
                                                 (assoc e :status effect-cancelled) e)) %))
             m)
         m (update m :effects into (map (fn [id {:keys [effect request]}]

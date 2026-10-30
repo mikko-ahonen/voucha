@@ -145,7 +145,12 @@
   over the nodes and effects in the plan IR's expression language with quantifiers, validated
   against the definition (`:invalid-invariant`), classified provable or checkable, predicates
   inlined, carried in the artifact; `.invariant`/`.predicate` on the Java builder. The SEPA
-  and order examples declare their properties. Not yet evaluated by any checker.
+  and order examples declare their properties.
+- Business invariants evaluated: the simulator checks them on every world it explores, and
+  the runtime oracle (`voucha check`, `invariants/check-all`) over every tree's rows, a
+  violation naming the property and the node it fails for. Each example has a test that a
+  planted defect the framework's properties cannot see is caught by its own property. The
+  reference model now cancels only a terminal node's live effects, as the kernel does.
 - Java handlers read as plans (`voucha.sdk.java-plan`, phase C of the handler IR): with the
   handlers' source files given as `:sources`, every annotated method in the extractor's subset
   becomes a `:plan` on its transition; a method outside it fails assembly by name, or stays code

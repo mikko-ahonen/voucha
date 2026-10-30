@@ -13,7 +13,8 @@
   mistakes. Likewise every invariant has a test proving it *detects* a
   hand-corrupted database (invariants_test) -- a checker that cannot fail is not
   a checker."
-  (:require [clojure.string :as str]
+  (:require [voucha.invariant :as invariant]
+            [clojure.string :as str]
             [voucha.codec :as codec]
             [voucha.compiler :as compiler]
             [voucha.db :as db]
@@ -305,6 +306,33 @@
 
 ;; --- all of it --------------------------------------------------------------------------
 
+;; --- the definition's business invariants ------------------------------------------------
+
+(defn- effects-of
+  "Every effect of a tree, as the evaluator reads them."
+  [conn tree-id]
+  (mapv (fn [r] {:id (:effect_instance_id r) :owner-node-id (:owner_node_id r)
+                 :effect-name (:effect_name r) :status (:status r)})
+        (db/execute! conn ["SELECT effect_instance_id, owner_node_id, effect_name, status
+                            FROM effect_instance WHERE tree_id = ?" tree-id])))
+
+(defn business-invariants
+  "The properties the definition declares (`:invariants`), evaluated over each
+  tree's nodes and effects as the database holds them: what was checked in the
+  models, enforced on the rows. A `:when-quiescent` property is evaluated only
+  for a tree with no pending event and no live effect."
+  [conn]
+  (vec (for [tree-id (tree-ids conn)
+             :let [specs (specs-for-tree conn tree-id)]
+             :when (seq (:invariants specs))
+             :let [nodes (nodes-of conn tree-id)
+                   effects (effects-of conn tree-id)
+                   pending (:n (db/execute-one! conn ["SELECT count(*) AS n FROM event_log WHERE tree_id = ? AND status = ?" tree-id "RECEIVED"]))
+                   world {:nodes (into {} (map (juxt :node-id identity)) nodes) :effects effects
+                          :quiescent? (and (zero? (or pending 0)) (not-any? #(not (contains? (set effect/terminal-statuses) (:status %))) effects))}]
+             v (invariant/violations specs world)]
+         (violation (:property v) (:detail v) :tree-id tree-id :node-id (:node-id v)))))
+
 (def invariant-ids [:I1 :I2 :I3 :I4 :I5 :I6 :I7 :I8 :I9 :I10 :I11])
 
 (defn check-all
@@ -327,7 +355,8 @@
                        (into (unique-idempotency-keys conn))
                        (into (no-stale-events conn :bound-ms received-bound-ms))
                        (into (if handlers (replay-fidelity conn handlers) []))
-                       (into (no-dead-trees conn :bound-ms quiescence-bound-ms)))]
+                       (into (no-dead-trees conn :bound-ms quiescence-bound-ms))
+                       (into (business-invariants conn)))]
     {:ok? (empty? violations)
      :violations violations
      :checked (if handlers invariant-ids (vec (remove #{:I10} invariant-ids)))

@@ -116,12 +116,14 @@ public final class OrderProfile implements ProcessProfile {
 
          // What must hold of every order, beyond what the framework checks. Charging twice
          // is two requests reaching the provider, so the property is over every charge
-         // effect not cancelled before dispatch, not over completions: a request that timed
-         // out here may have succeeded there. (Provable.)
+         // effect the provider may have acted on: not cancelled before dispatch, and not
+         // definitely failed, after which a new request is a retry, not a double charge. A
+         // request that timed out here may have succeeded there, so it still counts.
+         // (Provable.)
          .invariant("one-charge-per-order",
                     "[:forall :o [:nodes \"Order\"]"
                     + " [:at-most-one :e [:effects \"payment.charge\" :owner [:var :o]]"
-                    + "  [:not [:= [:status-of [:var :e]] \"CANCELLED\"]]]]")
+                    + "  [:not [:or [:= [:status-of [:var :e]] \"CANCELLED\"] [:= [:status-of [:var :e]] \"FAILED\"]]]]]")
          // An order ships only on a completed charge. (Provable.)
          .invariant("shipped-is-paid",
                     "[:forall :o [:nodes \"Order\" :in [\"ORDER_SHIPPING\" \"ORDER_COMPLETED\"]]"

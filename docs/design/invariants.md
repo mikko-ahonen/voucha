@@ -1,8 +1,10 @@
 # Declarative business invariants
 
-Specification, 2026-10-27, revised 2026-10-28 after review. Status: step 1 of section 13
-implemented 2026-10-30 (`voucha.invariant`: the forms, validation, the class of each property,
-predicate inlining; the examples declare their properties); steps 2 to 6 open.
+Specification, 2026-10-27, revised 2026-10-28 after review. Status: steps 1 to 3 of
+section 13 implemented 2026-10-30 (`voucha.invariant`: the forms, validation, the class of each
+property, predicate inlining, and the evaluator; the simulator checks the properties on every
+world and the runtime oracle over the rows; the examples declare their properties, each with a
+test that it catches a planted defect); steps 4 and 5, the models and the proof, open.
 
 ## 1. Purpose
 
@@ -195,7 +197,7 @@ Order:
 {:one-charge-per-order                                     ; provable
  [:forall :o [:nodes "Order"]
   [:at-most-one :e [:effects "payment.charge" :owner [:var :o]]
-   [:not [:= [:status-of [:var :e]] "CANCELLED"]]]]
+   [:not [:or [:= [:status-of [:var :e]] "CANCELLED"] [:= [:status-of [:var :e]] "FAILED"]]]]]
 
  :shipped-is-paid                                          ; provable
  [:forall :o [:nodes "Order" :in ["ORDER_SHIPPING" "ORDER_COMPLETED"]]
@@ -212,11 +214,13 @@ Order:
             [:exactly-one :e [:effects "inventory.release" :owner [:var :o] :status ["COMPLETED"]]]]]}
 ```
 
-`one-charge-per-order` is stated over every charge effect that was not cancelled before
-dispatch, not over the completed ones. A customer is charged twice when two requests reach the
-provider, and a request that timed out here may have succeeded there: counting completions
-would miss exactly the case that matters. What the property says is that the kernel never asked
-twice. Whether the provider honoured the idempotency key on the one request it did make, and
+`one-charge-per-order` is stated over every charge effect the provider may have acted on:
+not cancelled before dispatch, and not definitely failed, since after a provider's refusal a
+new request is a retry, not a double charge (the simulator found that case on the first run:
+the example retries a failed charge under a new attempt key). A request that timed out here
+may have succeeded there, so it still counts, and a retry after it is the violation. Counting
+completions would miss exactly the case that matters. What the property says is that the
+kernel never asked twice while a request may still be acted on. Whether the provider honoured the idempotency key on the one request it did make, and
 on its retries, is the adapter's contract, outside the kernel's record (section 10), and the
 property's name should not suggest otherwise.
 
@@ -282,8 +286,16 @@ method outside the extractor's subset does.
    classes stated there.
 2. The evaluator in `voucha.handler`: the collection and read forms over a world given as
    nodes and effects, which is the simulator's representation already.
+   *Done 2026-10-30*, in `voucha.invariant` rather than the handler namespace: `holds?` and
+   `violations` over `{:nodes :effects :quiescent?}`, a violation naming the outermost
+   failing node. Two findings on the first run: the simulator's reference model cancelled a
+   terminal node's completed effects along with its live ones, which the kernel does not,
+   and the conformance suite had never compared effect statuses; and `one-charge-per-order`
+   had to exclude definitely failed requests, since the example retries a refused charge.
 3. The simulator and the invariant oracle, which share the evaluator over different sources of
-   nodes and effects.
+   nodes and effects. *Done 2026-10-30*: `simulate/invariant-violations` and
+   `invariants/business-invariants`, the latter in `check-all`, reported by the property's
+   name; `:when-quiescent` is evaluated for a tree with no pending event and no live effect.
 4. The P and TLC generators, both classes.
 5. The typed generator, provable class only, and the SEPA properties through the induction's
    lemma loop, which is where their cost shows.

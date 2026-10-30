@@ -114,7 +114,9 @@
   (let [vs (only inv/child-states-allowed)]
     (is (= 1 (count vs)))
     (is (re-find #"B1-T1-A0 is ATTEMPT_INST_WAITING under Transaction TX_COMPLETED" (:detail (first vs)))))
-  (is (= #{:I2} (fired (check)))))
+  ;; the definition's own paid-means-one-success sees the same row: a completed
+  ;; transaction whose only attempt has not succeeded
+  (is (= #{:I2 :paid-means-one-success} (fired (check)))))
 
 (deftest I3-detects-a-counter-that-disagrees-with-its-children
   (paid-file!)
@@ -284,3 +286,21 @@
       (db/execute! tx ["INSERT INTO event_log (event_id, tree_id, target_node_id, event_type, status)
                         VALUES ('parked', ?, 'F1', 'ReceiveFileWritten', 'PARKED')" tree-id]))
     (is (empty? (only inv/no-dead-trees)))))
+
+;; --- the definition's business invariants -------------------------------------------------
+
+(deftest a-paid-file-satisfies-the-definitions-business-invariants
+  (paid-file!)
+  (is (empty? (inv/business-invariants *ds*)) "the five SEPA properties hold of the rows"))
+
+(deftest a-business-invariant-detects-a-completed-transaction-without-a-success
+  (paid-file!)
+  ;; TX_COMPLETED allows a failed attempt (I2 is silent) and a transaction has no
+  ;; counters (I3 is silent): only paid-means-one-success sees it.
+  (sql! "UPDATE state_node SET local_state = 'ATTEMPT_FAILED' WHERE node_id = 'B1-T1-A0'")
+  (let [vs (inv/business-invariants *ds*)]
+    (is (= [:paid-means-one-success] (map :invariant vs)))
+    (is (= "B1-T1" (:node-id (first vs))))
+    (is (re-find #"fails for tx = B1-T1 \(Transaction TX_COMPLETED\)" (:detail (first vs)))))
+  (is (= #{:paid-means-one-success} (fired (check)))))
+
