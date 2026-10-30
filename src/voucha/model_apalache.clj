@@ -377,10 +377,34 @@
         (let [next* (remove seen (map :to (edges (first todo))))]
           (recur (into seen next*) (into (subvec todo 1) next*)))))))
 
+(defn- handler-ops
+  "Every op in a plan, branches and loops included."
+  [ops]
+  (mapcat (fn [[kind & args :as op]]
+            (case kind
+              :each (cons op (handler-ops (vec (drop 2 args))))
+              :let (cons op (handler-ops (vec (rest args))))
+              :when (cons op (handler-ops (vec (rest args))))
+              :if (cons op (handler-ops (into (vec (second args)) (nth args 2))))
+              [op]))
+          ops))
+
 (defn- routed?
   "Whether an event emitted by node type `nt` is routed to an ancestor."
   [specs nt ev]
   (some #(and (= ev (:event %)) (= nt (:from-node-type %))) (:routing specs)))
+
+(defn- self-emits
+  "The events a transition may queue for the node itself."
+  [specs {:keys [node-type plan emit]}]
+  (if plan
+    (set (keep (fn [[kind & args]]
+                 (case kind
+                   :emit (when-not (routed? specs node-type (first args)) (first args))
+                   :emit-to (when (= :self (first args)) (second args))
+                   nil))
+               (handler-ops plan)))
+    (set (remove #(routed? specs node-type %) emit))))
 
 (defn- always-self-emits?
   "Whether a transition's plan queues an event for the node itself on every
@@ -552,15 +576,16 @@
                                                 (reduce into #{} (map #(reach-avoiding specs nt (:to %) final) (filter #(some #{spec} (:effects %)) ts))))]]
                        (str "t = " (q nt) " /\\ spec = " (q spec) " -> " (tla-set (map q (sort states)))))
                      "{}") "\n"
-            ;; states every transition into which queues an event for the node itself: transient, never idle
-            "\\* @type: (Str, Str) => Bool;\n"
-            "SelfEmitState(t, s) == "
-            (let [xs (for [[nt spec] nts, st (sort (:states spec))
+            ;; states every transition into which queues an event for the node itself: transient, never
+            ;; idle; the events those transitions queue, one of which is pending while the node is there
+            "\\* @type: (Str, Str) => Set(Str);\n"
+            "SelfEmitEvents(t, s) == "
+            (case-of (for [[nt spec] nts, st (sort (:states spec))
                            :when (not= st (:initial-state spec))
-                           :let [into (filter #(and (= nt (:node-type %)) (= st (:to %))) (:transitions specs))]
-                           :when (and (seq into) (every? #(always-self-emits? specs %) into))]
-                       (str "(t = " (q nt) " /\\ s = " (q st) ")"))]
-              (if (empty? xs) "FALSE" (str/join " \\/ " xs))) "\n"
+                           :let [incoming (filter #(and (= nt (:node-type %)) (= st (:to %))) (:transitions specs))]
+                           :when (and (seq incoming) (every? #(always-self-emits? specs %) incoming))]
+                       (str "t = " (q nt) " /\\ s = " (q st) " -> " (tla-set (map q (sort (reduce into #{} (map #(self-emits specs %) incoming)))))))
+                     "{}") "\n"
             ;; a command sent only when creating the child: the first event the child sees
             "\\* @type: (Str) => Bool;\n"
             "HasCreationCommand(pt) == "
@@ -921,7 +946,8 @@ WellFormed ==
   /\\ \\A j \\in DOMAIN queue : queue[j].auto => queue[j].source = queue[j].target
   /\\ \\A n \\in DOMAIN nodes : (n /= 0 /\\ nodes[n].state = InitialOf(nodes[n].type) /\\ HasCreationCommand(nodes[nodes[n].parent].type))
        => \\E j \\in DOMAIN queue : queue[j].target = n /\\ CreationCommand(nodes[nodes[n].parent].type, queue[j].evt)
-  /\\ \\A n \\in DOMAIN nodes : SelfEmitState(nodes[n].type, nodes[n].state) => \\E j \\in DOMAIN queue : queue[j].target = n
+  /\\ \\A n \\in DOMAIN nodes : SelfEmitEvents(nodes[n].type, nodes[n].state) /= {} =>
+       \\E j \\in DOMAIN queue : queue[j].target = n /\\ queue[j].evt \\in SelfEmitEvents(nodes[n].type, nodes[n].state)
   /\\ PokedWhenEnabled /\\ NoDeadNode /\\ GuardClosures /\\ FallbackStates
 TypeOK ==
   /\\ nodes = Gen(NodeBound)

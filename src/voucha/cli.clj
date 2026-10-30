@@ -85,6 +85,8 @@
     (println "node types:" (str/join ", " (keys (:node-types specs))))
     (println "transitions:" (count (:transitions specs)))
     (println "effects:" (str/join ", " (keys (:effects specs))))
+    (when-let [invs (seq (:invariants specs))]
+      (println "invariants:" (str/join ", " (map (fn [[n {:keys [class]}]] (str (name n) " (" (name class) ")")) (sort-by key invs)))))
     (doseq [w warnings]
       (binding [*out* *err*]
         (println (format "warning [%s] %s" (name (:code w)) (:message w)))))))
