@@ -6,7 +6,8 @@
   definition produces, and its body is wrapped into the same handler signature.
   Once compiled, the artifact carries no trace of which language wrote it -- and
   the kernel, which only ever sees artifacts, cannot tell."
-  (:require [clojure.string :as str]
+  (:require [clojure.edn :as edn]
+            [clojure.string :as str]
             [voucha.sdk.java-plan :as java-plan])
   (:import (java.lang.reflect Method)
            (voucha.sdk Event NodeContext Transition ProfileBuilder ProcessProfile)))
@@ -121,8 +122,15 @@
                                       (update :hosts
                                               #(when % (into {} (map (fn [[k v]] [(name k) v])) %)))
                                       (update :ignores
-                                              #(when % (into {} (map (fn [[k v]] [(name k) (vec v)])) %))))]))
+                                              #(when % (into {} (map (fn [[k v]] [(name k) (vec v)])) %)))
+                                      ;; the schema's types are EDN text (voucha.sdk.Schema)
+                                      (update :data
+                                              #(when % (into {} (map (fn [[k v]] [(keyword (name k)) (edn/read-string v)])) %)))
+                                      (as-> m (into {} (remove (comp nil? val)) m)))]))
                        (.nodeTypes b))
+     :payloads (into {} (map (fn [[ev fields]]
+                               [ev (into {} (map (fn [[k v]] [(keyword k) (edn/read-string v)])) fields)]))
+                     (.payloads b))
      :events (set (.events b))
      :effects (into {} (map (fn [[n spec]] [n (effect-spec->clj (into {} spec))])) (.effects b))
      :routing (mapv (fn [r] (-> (keywordize-keys (into {} r))

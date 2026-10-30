@@ -3,6 +3,8 @@ package example;
 import voucha.sdk.EffectSpec;
 import voucha.sdk.ProcessProfile;
 import voucha.sdk.ProfileBuilder;
+import voucha.sdk.Schema;
+import static voucha.sdk.Schema.*;
 
 /**
  * The order example's definition: two node types, four effects, one aggregation.
@@ -13,6 +15,9 @@ import voucha.sdk.ProfileBuilder;
  * cancelled. The handlers are in {@link OrderHandlers}.
  */
 public final class OrderProfile implements ProcessProfile {
+
+    /** One order line, as placed and as commanded to its item. */
+    static final String LINE = record("item-id", STR, "sku", STR, "qty", INT, "price", INT);
 
     @Override
     public void define(ProfileBuilder p) {
@@ -25,6 +30,16 @@ public final class OrderProfile implements ProcessProfile {
                  "OrderShipped", "ShippingFailed",
                  "StockReleased", "StockReleaseFailed",
                  "ItemReserveCommanded", "ItemReserved", "ItemOutOfStock")
+
+         // What the payloads carry, for the compiler's checks and the typed specification.
+         .payload("OrderPlaced", "customer", STR, "items", setOf(LINE))
+         .payload("ItemReserveCommanded", "item-id", STR, "sku", STR, "qty", INT, "price", INT)
+         .payload("PaymentCharged", "payment-ref", STR)
+         .payload("PaymentFailed", "error", STR)
+         .payload("OrderCancelRequested", "reason", STR)
+         .payload("OrderShipped", "tracking", STR)
+         .payload("ShippingFailed", "error", STR)
+         .payload("ItemReserved", "reservation", STR)
 
          // Reserve one line's stock. The warehouse deduplicates on the item id we
          // send, so an unknown outcome is simply tried again.
@@ -74,6 +89,16 @@ public final class OrderProfile implements ProcessProfile {
              .counter("items-reserved", "Item", "ITEM_RESERVED")
              .counter("items-unavailable", "Item", "ITEM_UNAVAILABLE")
              .hosts("Item", "ORDER_RESERVING")
+             // What an order records.
+             .data("customer", STR)
+             .data("items", setOf(LINE))
+             .data("total", INT)
+             .data("charge-attempts", INT)
+             .data("reason", STR)
+             .data("cancel-reason", STR)
+             .data("payment-ref", STR)
+             .data("tracking", STR)
+             .data("stock-release-pending", BOOL)
 
          .nodeType("Item")
              .states("ITEM_NEW", "ITEM_RESERVING", "ITEM_RESERVED", "ITEM_UNAVAILABLE")
@@ -81,6 +106,9 @@ public final class OrderProfile implements ProcessProfile {
              .terminalStates("ITEM_RESERVED", "ITEM_UNAVAILABLE")
              .failureState("ITEM_UNAVAILABLE")
              .mayEmitEffects("inventory.reserve")
+             .data("sku", STR)
+             .data("qty", INT)
+             .data("reservation", STR)
 
          // An item's settle event goes up to its order; until every item has
          // settled, the order's rule is not met and the event is ignored, not rejected.

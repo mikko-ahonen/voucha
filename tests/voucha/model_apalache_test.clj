@@ -6,6 +6,7 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [voucha.compiler :as compiler]
+            [voucha.example.order :as order]
             [voucha.model-apalache :as apa]
             [voucha.profiles.file-batch-transaction :as fbt]))
 
@@ -43,6 +44,25 @@
       (is (str/includes? tla "AutoEventsFrom(t, s) == CASE") "the queued events are accepted in order, auto requests along auto transitions")
       (is (str/includes? tla "Lemmas == TRUE")))
     (is (= files (apa/generate sepa config)) "deterministic")))
+
+(deftest the-order-example-declares-its-schemas-from-java
+  ;; voucha.sdk.Schema on the profile builder: the same schemas the Clojure API declares
+  (let [artifact (compiler/compile-definition order/definition)
+        specs (:specs artifact)]
+    (is (= {:item-id :str :sku :str :qty :int :price :int}
+           (second (get-in specs [:node-types "Order" :data :items]))))
+    (is (= :bool (get-in specs [:node-types "Order" :data :stock-release-pending])))
+    (is (= {:customer :str :items [:set {:item-id :str :sku :str :qty :int :price :int}]}
+           (get-in specs [:payloads "OrderPlaced"])))
+    (let [tla (get (apa/generate artifact {:root-type "Order" :first-event "OrderPlaced" :first-payload {:customer "C-9"}
+                                           :children {"Item" 2} :max-repeat 2 :allow-drop false})
+                   "order_typed.tla")]
+      (is (re-find #"@typeAlias: data = \{ .*charge_attempts: Int.*stock_release_pending: Bool" tla))
+      (is (str/includes? tla "!.children = @ \\cup {[id |-> acc.next, type |-> \"Item\"]}") "the Java loop over lines creates children")
+      (when (apa/apalache)
+        (let [dir (str "tmp/apa-test/order-" (System/nanoTime))]
+          (apa/write! dir {"order_typed.tla" tla})
+          (is (:ok? (apa/typecheck! dir "order_typed")) "the order example's typed specification type-checks"))))))
 
 (deftest a-definition-without-schemas-is-refused
   (let [bare (compiler/compile-definition (-> fbt/definition

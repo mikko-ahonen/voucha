@@ -399,6 +399,62 @@
       (boolean (ops? plan))
       (and (seq emit) (not-any? #(routed? specs node-type %) emit)))))
 
+(defn- reach-except
+  "The states of node type `nt` reachable from the states `from` by transitions
+  other than `t`, `from` included."
+  [specs nt from t]
+  (let [edges (group-by :from (filter #(and (= nt (:node-type %)) (not= % t)) (:transitions specs)))]
+    (loop [seen (set from) todo (vec from)]
+      (if (empty? todo)
+        seen
+        (let [next* (remove seen (map :to (edges (first todo))))]
+          (recur (into seen next*) (into (subvec todo 1) next*)))))))
+
+(defn- cover-guards
+  "The counters-cover guards of a transition, each as the child type it
+  counts and the states it counts; a guard over counters of several child
+  types is split per type."
+  [specs t]
+  (for [c (:requires t) :when (= :counters-cover-children (:constraint c))
+        :let [counters (get-in specs [:node-types (:node-type t) :counters])]
+        [ct cs] (group-by #(:child-type (get counters %)) (:counters c))
+        :when ct]
+    {:child-type ct :states (set (mapcat #(:when-child-enters (get counters %)) cs))}))
+
+(defn- guard-closures
+  "What a counters-cover guard guarantees afterwards: in every parent state
+  that, from where the children were created, is only reached through the
+  guarded transition, the children are in the counted states or ones
+  reachable from them. Rules as [parent-type parent-states child-type
+  child-states]; none when more children may be created afterwards."
+  [specs]
+  (for [t (:transitions specs) :when (:auto t)
+        {:keys [child-type states]} (cover-guards specs t)
+        :let [nt (:node-type t)
+              mine (filter #(= nt (:node-type %)) (:transitions specs))
+              created-at (set (map :to (filter #(some #{child-type} (:creates %)) mine)))
+              dominated (clojure.set/difference (reach specs nt (:to t)) (reach-except specs nt created-at t))
+              creates-again? (some #(and (contains? dominated (:from %)) (some #{child-type} (:creates %))) mine)]
+        :when (and (seq created-at) (seq dominated) (not creates-again?))]
+    [nt (sort dominated) child-type (sort (reduce into #{} (map #(reach specs child-type %) states)))]))
+
+(defn- fallback-rules
+  "What a fallback state means: an unguarded auto transition taken because a
+  cover guard before it failed leaves a child outside the counted states, or
+  the event that moves the last one is queued for the parent. Rules as
+  [parent-type state [[child-type counted-states] ...]], for states entered
+  only by such fallbacks."
+  [specs]
+  (let [autos (filter :auto (:transitions specs))]
+    (for [[[nt st] into] (group-by (juxt :node-type :to) (remove #(= (:from %) (:to %)) (:transitions specs)))
+          :let [fallback (fn [t] (and (:auto t) (empty? (:requires t))
+                                      (seq (mapcat #(cover-guards specs %) (filter #(and (= (:node-type %) nt) (= (:from %) (:from t)) (:auto %)) autos)))))
+                guards (when (every? fallback into)
+                         (for [t into, g (mapcat #(cover-guards specs %) (filter #(and (= (:node-type %) nt) (= (:from %) (:from t)) (:auto %)) autos))]
+                           [(:child-type g) (sort (:states g))]))]
+          :when (seq guards)]
+      [nt st (distinct guards)])))
+
 (defn- tables [specs]
   (let [nts (sort-by key (:node-types specs))
         case-of (fn [arms other] (if (empty? arms) other (str "CASE " (str/join "\n    [] " arms) "\n    [] OTHER -> " other)))
@@ -591,6 +647,20 @@
        ;; enabled has something queued, since only processing an event re-evaluates it
        "\\* A node whose auto transition is enabled has an event or an auto request queued.\n"
        "PokedWhenEnabled == \\A n \\in DOMAIN nodes : DecideAuto(nodes, effects, n) /= 0 => \\E j \\in DOMAIN queue : queue[j].target = n\n"
+       "\\* What the cover guards of the auto transitions guarantee afterwards, where the guard dominates.\n"
+       "GuardClosures ==\n"
+       (let [rules (for [[nt pstates ct cstates] (guard-closures specs)]
+                     (str "  /\\ \\A n \\in DOMAIN nodes : (nodes[n].type = " (q nt) " /\\ nodes[n].state \\in " (tla-set (map q pstates)) ") =>\n"
+                          "       \\A c \\in ChildrenIn(nodes, n) : nodes[c].type = " (q ct) " => nodes[c].state \\in " (tla-set (map q cstates))))]
+         (if (empty? rules) "  TRUE\n" (str (str/join "\n" rules) "\n")))
+       "\\* What a fallback state means: a child the cover guard did not count, or the event that moves it queued.\n"
+       "FallbackStates ==\n"
+       (let [rules (for [[nt st guards] (fallback-rules specs)]
+                     (str "  /\\ \\A n \\in DOMAIN nodes : (nodes[n].type = " (q nt) " /\\ nodes[n].state = " (q st) ") =>\n"
+                          "       \\/ \\E j \\in DOMAIN queue : queue[j].target = n\n"
+                          (str/join "\n" (for [[ct cstates] guards]
+                                            (str "       \\/ \\E c \\in ChildrenIn(nodes, n) : nodes[c].type = " (q ct) " /\\ nodes[c].state \\notin " (tla-set (map q cstates)))))))]
+         (if (empty? rules) "  TRUE\n" (str (str/join "\n" rules) "\n")))
        "\\* The inductive form of NotDead: a node that is not done has an event queued or a live effect,\n"
        "\\* or an ancestor or a descendant has, since a node only ever waits on its line.\n"
        "\\* @type: (Int) => Bool;\n"
@@ -852,7 +922,7 @@ WellFormed ==
   /\\ \\A n \\in DOMAIN nodes : (n /= 0 /\\ nodes[n].state = InitialOf(nodes[n].type) /\\ HasCreationCommand(nodes[nodes[n].parent].type))
        => \\E j \\in DOMAIN queue : queue[j].target = n /\\ CreationCommand(nodes[nodes[n].parent].type, queue[j].evt)
   /\\ \\A n \\in DOMAIN nodes : SelfEmitState(nodes[n].type, nodes[n].state) => \\E j \\in DOMAIN queue : queue[j].target = n
-  /\\ PokedWhenEnabled /\\ NoDeadNode
+  /\\ PokedWhenEnabled /\\ NoDeadNode /\\ GuardClosures /\\ FallbackStates
 TypeOK ==
   /\\ nodes = Gen(NodeBound)
   /\\ queue = Gen(QueueBound)

@@ -134,6 +134,12 @@
   having something moving on its line), and `resources/example/batch/lemmas.tla` holds the
   six lemmas of the application; `voucha prove ... --inductive --lemmas` passes all three
   checks at the default bounds.
+- Two lemma shapes derived: what a cover guard guarantees afterwards where it dominates, and
+  what a fallback state means; SEPA's lemma file shrinks to the two lemmas that hold for
+  reasons in the data. Schemas from Java: `voucha.sdk.Schema` and `.data(field, type)` and
+  `.payload(event, field, type, ...)` on the profile builder, the types as the EDN text the
+  Clojure API uses; the order example declares its schemas and generates its typed
+  specification.
 - Java handlers read as plans (`voucha.sdk.java-plan`, phase C of the handler IR): with the
   handlers' source files given as `:sources`, every annotated method in the extractor's subset
   becomes a `:plan` on its transition; a method outside it fails assembly by name, or stays code

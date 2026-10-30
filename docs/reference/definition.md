@@ -72,6 +72,7 @@ A map from node type name to its specification.
 | `:counters` | no | see below |
 | `:child-states-allowed` | no | see below |
 | `:hosts` | no | `{"Batch" "FILE_PROCESS_BATCH"}`: the state in which this type's children of that type live; diagrams draw the child machine there |
+| `:data` | no | the node's data fields and their types, `{:amount :int :error :str :transactions [:set {:tx-id :str :amount :int}]}`: `:int`, `:str`, `:bool`, `[:maybe T]` for a field a plan tests with `:nil?`, `[:set record]` for a collection. With schemas declared the compiler checks the plans against them, and `voucha prove --symbolic` and `--inductive` can generate the typed specification. From Java: `.data(field, type)` with `voucha.sdk.Schema` |
 | `:ignores` | no | `{"TX_FAILED" ["TransactionPayCommanded"]}`: events a state ignores. An event with no transition from the node's state is otherwise rejected and recorded as an error; a declared ignore records it as ignored. A composite state stands for its leaves. A state may not both ignore and handle an event |
 
 **Composite states.** An entry in `:states` may be a map `{:name "ORDER_CHARGING" :initial
@@ -186,6 +187,12 @@ stale while it waits.
 A rule that fails rejects the event, unless the event reached this node by upward routing with
 `:on-unsatisfied :ignore`, in which case the event is ignored. Every failing rule is reported,
 and `voucha why` shows the same text.
+
+## `:payloads`
+
+Optional: the payload fields of each event and their types, in the same form as `:data`,
+`{"FileReceived" {:name :str :batches [:set batch-record]} ...}`. Needed, with `:data`, for the
+typed specification. From Java: `.payload(event, field, type, ...)`.
 
 ## `:routing`
 

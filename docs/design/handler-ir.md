@@ -215,10 +215,20 @@ to the code, because the code is the IR.
   `resources/example/batch/lemmas.tla`: what the cover guards guarantee about the children, and
   what the fallback states mean. With them all three checks pass at bounds 2,2,2: init 25 s,
   step 16 min, implies 30 s. The step check's cost grew with the invariant, from 36 s to 16
-  min, which bounds how far this loop scales without the solver's help. Still out: SMT
-  contracts over a plan; schemas on the Java builder, so the order example gets a typed
-  specification too; declarative invariants, the proposal in [invariants.md](invariants.md),
-  not yet decided; and bounds of three.
+  min, which bounds how far this loop scales without the solver's help.
+- **H. Derived lemmas, and the Java path** -- 2026-10-30. Four of SEPA's six lemmas were of
+  two structural shapes and are now generated: what a cover guard guarantees afterwards, in
+  every parent state that, from where the children were created, is only reached through the
+  guarded transition (the closure of the counted states under the child's transitions); and
+  what a fallback state means, for states entered only by unguarded auto transitions beside
+  a guarded one. The two that remain in `lemmas.tla` hold for reasons in the data (a paying
+  batch's transactions are past screening because a settlement comes from a transaction that
+  was commanded to pay; a settled transaction's attempts are done because it has one in flight
+  at a time). `voucha.sdk.Schema` and `.data`/`.payload` on the Java profile builder declare
+  the schemas as the EDN text the Clojure API uses, so the order example generates its typed
+  specification too. Still out: SMT contracts over a plan; declarative invariants, the
+  proposal in [invariants.md](invariants.md), not yet decided; bounds of three; the order
+  example's induction.
 
 ## 8. Risks and the answers to them
 

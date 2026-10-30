@@ -21,6 +21,7 @@ public final class ProfileBuilder {
     private final List<String> events = new ArrayList<>();
     private final Map<String, Map<String, Object>> effects = new LinkedHashMap<>();
     private final List<Map<String, Object>> routes = new ArrayList<>();
+    private final Map<String, Map<String, String>> payloads = new LinkedHashMap<>();
     private String current;
 
     public ProfileBuilder profile(String name, String version) {
@@ -117,6 +118,30 @@ public final class ProfileBuilder {
         return this;
     }
 
+    /**
+     * Declare a field of this node type's data and its type (see {@link Schema}).
+     * With schemas declared, the compiler checks the plans against them and the
+     * typed specification behind {@code voucha prove --inductive} can be generated.
+     */
+    @SuppressWarnings("unchecked")
+    public ProfileBuilder data(String field, String type) {
+        ((Map<String, Object>) nodeTypes.get(current).computeIfAbsent("data", k -> new LinkedHashMap<String, Object>()))
+            .put(field, type);
+        return this;
+    }
+
+    /** Declare the fields of an event's payload and their types (see {@link Schema}). */
+    public ProfileBuilder payload(String event, String... fieldsAndTypes) {
+        if (fieldsAndTypes.length % 2 != 0) {
+            throw new IllegalArgumentException("payload takes field name and type pairs");
+        }
+        Map<String, String> fields = payloads.computeIfAbsent(event, k -> new LinkedHashMap<>());
+        for (int i = 0; i < fieldsAndTypes.length; i += 2) {
+            fields.put(fieldsAndTypes[i], fieldsAndTypes[i + 1]);
+        }
+        return this;
+    }
+
     /** Declare event types. Every event a transition consumes, emits or awaits must be declared. */
     public ProfileBuilder events(String... eventTypes) {
         events.addAll(Arrays.asList(eventTypes));
@@ -150,4 +175,5 @@ public final class ProfileBuilder {
     public List<String> events() { return events; }
     public Map<String, Map<String, Object>> effects() { return effects; }
     public List<Map<String, Object>> routes() { return routes; }
+    public Map<String, Map<String, String>> payloads() { return payloads; }
 }

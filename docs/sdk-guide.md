@@ -461,6 +461,23 @@ among the plain names given to `states(...)`; `ignores(state, events...)` declar
 drops as ignored rather than rejects. On `@Transition`, `creates` and `commands` tell the model
 checker which children a handler creates and what it sends them.
 
+Schemas, for the compiler's checks on the plans and for the typed specification `voucha prove
+--inductive` proves over: `data(field, type)` on a node type and `payload(event, field, type,
+...)` on the profile, with the types from `voucha.sdk.Schema`: `INT`, `STR`, `BOOL`,
+`maybe(type)` for a field a handler tests for absence, `setOf(type)` for a collection, and
+`record(field, type, ...)` for its elements. Each is the EDN text the Clojure profile API
+writes (`[:set {:sku :str :qty :int}]`), so the compiler sees one form:
+
+```java
+static final String LINE = record("item-id", STR, "sku", STR, "qty", INT, "price", INT);
+...
+ .payload("OrderPlaced", "customer", STR, "items", setOf(LINE))
+ .nodeType("Order")
+     .data("customer", STR)
+     .data("items", setOf(LINE))
+     .data("charge-attempts", INT)
+```
+
 `EffectSpec.external(name)` and `EffectSpec.store(name, adapter)` default to version `v1`, an
 idempotency key of tree and node, and the retry-safe policy; `query(statusQuery)` and
 `manual()` change the policy, `idempotencyKey(...)` the key, and `onDispatch`, `onAck`,
