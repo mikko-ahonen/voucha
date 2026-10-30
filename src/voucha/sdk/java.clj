@@ -131,6 +131,9 @@
      :payloads (into {} (map (fn [[ev fields]]
                                [ev (into {} (map (fn [[k v]] [(keyword k) (edn/read-string v)])) fields)]))
                      (.payloads b))
+     ;; the properties and predicates, verbatim EDN: one form whichever language wrote it
+     :invariants (into {} (map (fn [[n v]] [(keyword n) (edn/read-string v)])) (.invariants b))
+     :predicates (into {} (map (fn [[n v]] [(keyword n) (edn/read-string v)])) (.predicates b))
      :events (set (.events b))
      :effects (into {} (map (fn [[n spec]] [n (effect-spec->clj (into {} spec))])) (.effects b))
      :routing (mapv (fn [r] (-> (keywordize-keys (into {} r))

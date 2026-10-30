@@ -194,6 +194,38 @@ Optional: the payload fields of each event and their types, in the same form as 
 `{"FileReceived" {:name :str :batches [:set batch-record]} ...}`. Needed, with `:data`, for the
 typed specification. From Java: `.payload(event, field, type, ...)`.
 
+## `:invariants` and `:predicates`
+
+Optional: business invariants, properties of every tree beyond what the framework checks,
+stated once in the plan IR's expression language over what the kernel records, the nodes and
+the effects (design: [invariants.md](../design/invariants.md)). A property is a boolean form
+over collections `[:nodes "Type" :under e | :children-of e | :in ["S" ...]]` and
+`[:effects "name" :owner e | :owner-under e | :status ["COMPLETED" ...]]`, with the quantifiers
+`:forall`, `:exists`, `:none`, `:at-most-one`, `:exactly-one` (`[:forall :x coll body]`; the
+body is optional except for `:forall`), `:implies`, the reads `:state-of`, `:type-of`,
+`:root?`, `:parent-of` (guarded by `:root?`), `:data-of`, `:counter-of`, `:owner-of`,
+`:status-of`, `:effect-of`, the cardinalities `:count` and `:sum`, `:when-quiescent`, and the
+plan expressions `:=`, `:<`, `:<=`, `:>`, `:>=`, `:+`, `:-`, `:*`, `:and`, `:or`, `:not`,
+`:nil?`, `:if`. `:predicates` names recurring questions, `{:debited? [:fn :a body]}`, used as
+`[:pred :debited? [:var :a]]` and inlined by the compiler.
+
+```clojure
+:invariants
+{:paid-means-one-success
+ [:forall :tx [:nodes "Transaction" :in ["TX_COMPLETED"]]
+  [:exactly-one :a [:nodes "Attempt" :children-of [:var :tx] :in ["ATTEMPT_SUCCEEDED"]]]]}
+```
+
+The compiler checks every type, state, effect, status (the kernel's effect instance statuses,
+and `LOST` for the models), field (against the `:data` schemas when declared), counter,
+variable and predicate, and derives each property's class: *provable*, over the tree, the
+effects and scalar fields with quantifiers, which the typed specification carries and the
+induction proves; or *checkable*, with a count, a sum, a collection field or
+`:when-quiescent`, which the simulator, the models and the runtime oracle check. The artifact
+carries the properties inlined, over leaf states, with their class. From Java:
+`.invariant(name, edn)` and `.predicate(name, edn)` on the profile builder. Where each is
+checked, and the status of the implementation: the design.
+
 ## `:routing`
 
 How an event a child emits without a target reaches its parent.

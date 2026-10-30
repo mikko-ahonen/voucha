@@ -270,8 +270,9 @@ batches are settled, a completed batch's transactions are settled, a paying batc
 transactions are past screening, a settled or retrying transaction's attempts are done), and
 what the fallback states mean (a batch or a file in its fallback state has a child not yet
 settled, or the event that settles the last one queued). Everything else the induction needed
-was a runtime guarantee, and those are generated. At bounds of three the step check did not
-finish in fifteen minutes before the lemmas; it has not been rerun since.
+was a runtime guarantee, and those are generated. At bounds of three the step check found
+its step and verified 26 of the invariant's conjuncts in 29 minutes, then the solver ran out
+of memory under a 14 GB cap; the proof stands at bounds of two.
 
 ## The invariant oracle
 

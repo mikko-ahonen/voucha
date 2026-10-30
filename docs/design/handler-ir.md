@@ -226,9 +226,11 @@ to the code, because the code is the IR.
   was commanded to pay; a settled transaction's attempts are done because it has one in flight
   at a time). `voucha.sdk.Schema` and `.data`/`.payload` on the Java profile builder declare
   the schemas as the EDN text the Clojure API uses, so the order example generates its typed
-  specification too. Still out: SMT contracts over a plan; declarative invariants, the
-  proposal in [invariants.md](invariants.md), not yet decided; bounds of three; the order
-  example's induction.
+  specification too. Bounds of three, measured with the full invariant: the step check found
+  its step and verified 26 of the invariant's conjuncts in 29 minutes, then Z3 ran out of
+  memory under a 14 GB cap; the result stands at bounds of two. Still out: SMT contracts over
+  a plan; declarative invariants, [invariants.md](invariants.md), compiler step done, the
+  checkers open; the order example's induction.
 
 ## 8. Risks and the answers to them
 

@@ -1,6 +1,8 @@
 # Declarative business invariants
 
-Specification, 2026-10-27, revised 2026-10-28 after review. Status: proposed, not implemented.
+Specification, 2026-10-27, revised 2026-10-28 after review. Status: step 1 of section 13
+implemented 2026-10-30 (`voucha.invariant`: the forms, validation, the class of each property,
+predicate inlining; the examples declare their properties); steps 2 to 6 open.
 
 ## 1. Purpose
 
@@ -80,10 +82,14 @@ A collection form yields a set of nodes or of effects, from what the kernel reco
 | `[:effects "name" :status ["COMPLETED" ...]]` | those in one of the statuses |
 
 Qualifiers combine: `[:effects "payment.charge" :owner [:var :o] :status ["COMPLETED"]]`. A
-collection is a set. Effect statuses are the kernel's effect instance statuses, `CREATED`,
-`DISPATCHED`, `COMPLETED`, `FAILED` and `CANCELLED`, plus `LOST`, which only the models have
-(an effect whose outcome never arrives). `acknowledged` is an adapter outcome, not an instance
-status, and is not a value here; the compiler checks the status list against the kernel's.
+collection is a set. Effect statuses are the kernel's effect instance statuses as
+`voucha.repo.effect` defines them, `CREATED`, `DISPATCHING`, `DISPATCHED`, `ACKNOWLEDGED`,
+`COMPLETED`, `DISPATCH_FAILED`, `FAILED`, `TIMED_OUT` and `CANCELLED`, plus `LOST`, which only
+the models have (an effect whose outcome never arrives); the compiler checks against that list.
+The models carry a subset (`CREATED`, `DISPATCHED`, `COMPLETED`, `FAILED`, `CANCELLED`,
+`LOST`), so a property over `DISPATCHING`, `ACKNOWLEDGED`, `DISPATCH_FAILED` or `TIMED_OUT` is
+checked by the runtime oracle and vacuous in the models; the translation must say so. (The
+2026-10-28 revision wrongly called `ACKNOWLEDGED` an adapter outcome only.)
 
 `:under` is the subtree; in the typed specification it is the ancestor walk unrolled to the
 depth of the hierarchy, which the generator knows. In both examples today every child type sits
@@ -95,8 +101,8 @@ is nested deeper, and `:children-of` is the cheaper of the two everywhere.
 | Form | Meaning | Class |
 |---|---|---|
 | `[:forall :x coll body]` | body holds for every element, bound as `[:var :x]`; true for an empty collection | provable |
-| `[:exists :x coll body]` | body holds for some element | provable |
-| `[:none :x coll body]` | body holds for no element | provable |
+| `[:exists :x coll body]` | body holds for some element; body optional: the collection is not empty | provable |
+| `[:none :x coll body]` | body holds for no element; body optional: the collection is empty | provable |
 | `[:at-most-one :x coll body]` | no two distinct elements satisfy body; body optional | provable |
 | `[:exactly-one :x coll body]` | one does and no other; body optional | provable |
 | `[:implies a b]` | `a` false, or `b` | provable |
@@ -269,6 +275,11 @@ method outside the extractor's subset does.
 
 1. The compiler: the forms, the class of each property, validation, predicate inlining;
    properties into the artifact. The class split decides the forms, so it comes first.
+   *Done 2026-10-30:* `voucha.invariant`, errors as `:invalid-invariant`; the artifact's
+   `:invariants` is `{name {:property inlined-form :class :provable|:checkable}}` over leaf
+   states, `:predicates` dropped after inlining; `.invariant`/`.predicate` on the Java
+   builder; the SEPA and order properties of section 8 declared and compiling with the
+   classes stated there.
 2. The evaluator in `voucha.handler`: the collection and read forms over a world given as
    nodes and effects, which is the simulator's representation already.
 3. The simulator and the invariant oracle, which share the evaluator over different sources of

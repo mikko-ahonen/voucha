@@ -22,6 +22,8 @@ public final class ProfileBuilder {
     private final Map<String, Map<String, Object>> effects = new LinkedHashMap<>();
     private final List<Map<String, Object>> routes = new ArrayList<>();
     private final Map<String, Map<String, String>> payloads = new LinkedHashMap<>();
+    private final Map<String, String> invariants = new LinkedHashMap<>();
+    private final Map<String, String> predicates = new LinkedHashMap<>();
     private String current;
 
     public ProfileBuilder profile(String name, String version) {
@@ -142,6 +144,22 @@ public final class ProfileBuilder {
         return this;
     }
 
+    /**
+     * Declare a business invariant: a property of every tree, as the EDN text of
+     * the property language (docs/design/invariants.md), the same form the
+     * Clojure profile API writes. The compiler validates it at assembly.
+     */
+    public ProfileBuilder invariant(String name, String property) {
+        invariants.put(name, property);
+        return this;
+    }
+
+    /** Declare a named predicate the invariants may use: {@code [:fn :x body]} as EDN text. */
+    public ProfileBuilder predicate(String name, String fn) {
+        predicates.put(name, fn);
+        return this;
+    }
+
     /** Declare event types. Every event a transition consumes, emits or awaits must be declared. */
     public ProfileBuilder events(String... eventTypes) {
         events.addAll(Arrays.asList(eventTypes));
@@ -176,4 +194,6 @@ public final class ProfileBuilder {
     public Map<String, Map<String, Object>> effects() { return effects; }
     public List<Map<String, Object>> routes() { return routes; }
     public Map<String, Map<String, String>> payloads() { return payloads; }
+    public Map<String, String> invariants() { return invariants; }
+    public Map<String, String> predicates() { return predicates; }
 }

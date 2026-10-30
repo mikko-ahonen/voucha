@@ -140,6 +140,12 @@
   `.payload(event, field, type, ...)` on the profile builder, the types as the EDN text the
   Clojure API uses; the order example declares its schemas and generates its typed
   specification.
+- Declarative business invariants, the compiler step (`voucha.invariant`, design in
+  `docs/design/invariants.md`): `:invariants` and `:predicates` in the definition, properties
+  over the nodes and effects in the plan IR's expression language with quantifiers, validated
+  against the definition (`:invalid-invariant`), classified provable or checkable, predicates
+  inlined, carried in the artifact; `.invariant`/`.predicate` on the Java builder. The SEPA
+  and order examples declare their properties. Not yet evaluated by any checker.
 - Java handlers read as plans (`voucha.sdk.java-plan`, phase C of the handler IR): with the
   handlers' source files given as `:sources`, every annotated method in the extractor's subset
   becomes a `:plan` on its transition; a method outside it fails assembly by name, or stays code

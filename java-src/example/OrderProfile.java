@@ -112,6 +112,29 @@ public final class OrderProfile implements ProcessProfile {
 
          // An item's settle event goes up to its order; until every item has
          // settled, the order's rule is not met and the event is ignored, not rejected.
-         .routeUpward("ItemSettled", "Item", "Order");
+         .routeUpward("ItemSettled", "Item", "Order")
+
+         // What must hold of every order, beyond what the framework checks. Charging twice
+         // is two requests reaching the provider, so the property is over every charge
+         // effect not cancelled before dispatch, not over completions: a request that timed
+         // out here may have succeeded there. (Provable.)
+         .invariant("one-charge-per-order",
+                    "[:forall :o [:nodes \"Order\"]"
+                    + " [:at-most-one :e [:effects \"payment.charge\" :owner [:var :o]]"
+                    + "  [:not [:= [:status-of [:var :e]] \"CANCELLED\"]]]]")
+         // An order ships only on a completed charge. (Provable.)
+         .invariant("shipped-is-paid",
+                    "[:forall :o [:nodes \"Order\" :in [\"ORDER_SHIPPING\" \"ORDER_COMPLETED\"]]"
+                    + " [:exactly-one :e [:effects \"payment.charge\" :owner [:var :o] :status [\"COMPLETED\"]]]]")
+         // The total charged is the lines' total. Sums a collection: checkable, not provable.
+         .invariant("charged-total-is-the-lines",
+                    "[:forall :o [:nodes \"Order\" :in [\"ORDER_SHIPPING\" \"ORDER_COMPLETED\"]]"
+                    + " [:= [:data-of [:var :o] :total]"
+                    + "     [:sum :l [:data-of [:var :o] :items] [:* [:get [:var :l] :qty] [:get [:var :l] :price]]]]]")
+         // A cancelled order holds no stock, once its release is through. (Provable.)
+         .invariant("cancelled-holds-nothing",
+                    "[:forall :o [:nodes \"Order\" :in [\"ORDER_CANCELLED\"]]"
+                    + " [:implies [:not [:data-of [:var :o] :stock-release-pending]]"
+                    + "  [:exactly-one :e [:effects \"inventory.release\" :owner [:var :o] :status [\"COMPLETED\"]]]]]");
     }
 }

@@ -15,6 +15,7 @@
             [voucha.codec :as codec]
             [voucha.constraint :as constraint]
             [voucha.handler :as handler]
+            [voucha.invariant :as invariant]
             [voucha.substates :as substates]))
 
 ;; --- error accumulation ------------------------------------------------------
@@ -604,6 +605,13 @@
                      errors))
                  errors))))
 
+(defn- validate-invariants
+  "The declared business invariants and predicates must be well formed over
+  the definition (docs/design/invariants.md)."
+  [d errors]
+  (reduce (fn [errors m] (err errors :invalid-invariant (str m ".")))
+          errors (:errors (invariant/check d))))
+
 (defn- validate-chain-views
   [d errors]
   (reduce
@@ -690,7 +698,8 @@
        (validate-reachability d)
        (validate-liveness d)
        (validate-routing d)
-       (validate-chain-views d)))
+       (validate-chain-views d)
+       (validate-invariants d)))
 
 (defn warnings
   "Observations that are usually a typo but are legitimate often enough not to be
@@ -714,12 +723,19 @@
 
 (defn- expand
   [d]
-  (update d :transitions
-          (fn [ts]
-            (mapv (fn [t]
-                    (update t :requires
-                            #(mapv (partial expand-constraint d (:node-type t)) %)))
-                  ts))))
+  (let [leaves-of (fn [nt s]
+                    (let [spec (get-in d [:node-types nt])]
+                      (substates/leaves-of (substates/index (or (:state-tree spec) (:states spec))) s)))]
+    (-> d
+        (update :transitions
+                (fn [ts]
+                  (mapv (fn [t]
+                          (update t :requires
+                                  #(mapv (partial expand-constraint d (:node-type t)) %)))
+                        ts)))
+        ;; the business invariants, inlined and over leaves, each with its class
+        (assoc :invariants (invariant/compiled d leaves-of))
+        (dissoc :predicates))))
 
 (defn compile-definition
   "Compile a definition into {:artifact-id .. :specs .. :warnings ..}.

@@ -529,6 +529,35 @@
              :complete-states ["BATCH_COMPLETED"]
              :progress-counters [:tx-ready :tx-paid :tx-failed]}]}})
 
+(def predicates
+  "Named questions the properties ask (docs/design/invariants.md)."
+  {:debited? [:fn :a [:exists :e [:effects "account.debit" :owner [:var :a] :status ["COMPLETED"]]]]})
+
+(def invariants
+  "What must hold of every tree, beyond what the framework checks: stated
+  once, checked by the simulator, the models, the proof and the runtime's
+  oracle. All provable: over the tree and the effects, with quantifiers."
+  {:one-success-per-transaction
+   [:forall :tx [:nodes "Transaction"]
+    [:at-most-one :a [:nodes "Attempt" :children-of [:var :tx] :in ["ATTEMPT_SUCCEEDED"]]]]
+
+   :success-only-after-debit
+   [:forall :a [:nodes "Attempt" :in ["ATTEMPT_SUCCEEDED"]] [:pred :debited? [:var :a]]]
+
+   :reversal-only-after-debit
+   [:forall :a [:nodes "Attempt" :in ["ATTEMPT_REVERSING" "ATTEMPT_FAILED"]]
+    [:implies [:exists :e [:effects "account.reverse" :owner [:var :a]]]
+     [:pred :debited? [:var :a]]]]
+
+   :paid-means-one-success
+   [:forall :tx [:nodes "Transaction" :in ["TX_COMPLETED"]]
+    [:exactly-one :a [:nodes "Attempt" :children-of [:var :tx] :in ["ATTEMPT_SUCCEEDED"]]]]
+
+   :batch-settled-means-transactions-settled
+   [:forall :b [:nodes "Batch" :in ["BATCH_COMPLETED"]]
+    [:forall :tx [:nodes "Transaction" :children-of [:var :b]]
+     [:or [:= [:state-of [:var :tx]] "TX_COMPLETED"] [:= [:state-of [:var :tx]] "TX_FAILED"]]]]})
+
 (def definition
   {:profile {:name profile-name :version profile-version}
    :events events
@@ -537,7 +566,9 @@
    :payloads payloads
    :transitions transitions
    :routing routing
-   :chain-views chain-views})
+   :chain-views chain-views
+   :predicates predicates
+   :invariants invariants})
 
 (deftype FileBatchTransactionProfile []
   profile/ProcessProfile
