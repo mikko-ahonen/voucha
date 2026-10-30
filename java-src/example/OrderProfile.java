@@ -26,6 +26,7 @@ public final class OrderProfile implements ProcessProfile {
          .events("OrderPlaced", "OrderValid", "OrderRejected",
                  "ItemSettled", "AllItemsReserved", "SomeItemsUnavailable", "ItemsPending",
                  "PaymentCharged", "PaymentFailed", "ChargeRetry", "ChargeGaveUp",
+                 "ShipAfterCharge", "ReleaseAfterCharge",
                  "OrderCancelRequested",
                  "OrderShipped", "ShippingFailed",
                  "StockReleased", "StockReleaseFailed",
@@ -77,8 +78,9 @@ public final class OrderProfile implements ProcessProfile {
              // auto transitions choose from the counters; ORDER_RESERVING is where the
              // items run, and each settling line brings the order back to decide.
              .states("ORDER_NEW", "ORDER_VALIDATING", "ORDER_RESERVE_ITEMS", "ORDER_RESERVING",
-                     // Charging: the call, and the wait before a failed charge is retried.
-                     "ORDER_CHARGING", "ORDER_CHARGE_RETRY_WAIT",
+                     // Charging: the call, the wait before a failed charge is retried, and the
+                     // decision after a charge went through: ship, or release if a cancel came.
+                     "ORDER_CHARGING", "ORDER_CHARGE_RETRY_WAIT", "ORDER_CHARGED",
                      "ORDER_SHIPPING", "ORDER_RELEASING",
                      "ORDER_COMPLETED", "ORDER_CANCELLED", "ORDER_REJECTED", "ORDER_SHIPPING_FAILED")
              .initialState("ORDER_NEW")
@@ -99,6 +101,8 @@ public final class OrderProfile implements ProcessProfile {
              .data("payment-ref", STR)
              .data("tracking", STR)
              .data("stock-release-pending", BOOL)
+             .data("charged-after-cancel", BOOL)
+             .data("cancel-requested", BOOL)
 
          .nodeType("Item")
              .states("ITEM_NEW", "ITEM_RESERVING", "ITEM_RESERVED", "ITEM_UNAVAILABLE")

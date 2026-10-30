@@ -19,14 +19,14 @@
   {"OrderChain"
    {:node-type "Order"
     :steps [{:name "Validate" :active-states ["ORDER_NEW" "ORDER_VALIDATING"]
-             :complete-states ["ORDER_RESERVE_ITEMS" "ORDER_RESERVING" "ORDER_CHARGING" "ORDER_CHARGE_RETRY_WAIT" "ORDER_SHIPPING"
+             :complete-states ["ORDER_RESERVE_ITEMS" "ORDER_RESERVING" "ORDER_CHARGING" "ORDER_CHARGE_RETRY_WAIT" "ORDER_CHARGED" "ORDER_SHIPPING"
                                "ORDER_RELEASING" "ORDER_COMPLETED" "ORDER_CANCELLED" "ORDER_SHIPPING_FAILED"]
              :failed-states ["ORDER_REJECTED"]}
             {:name "Reserve" :active-states ["ORDER_RESERVE_ITEMS" "ORDER_RESERVING"]
-             :complete-states ["ORDER_CHARGING" "ORDER_CHARGE_RETRY_WAIT" "ORDER_SHIPPING" "ORDER_COMPLETED" "ORDER_SHIPPING_FAILED"]
+             :complete-states ["ORDER_CHARGING" "ORDER_CHARGE_RETRY_WAIT" "ORDER_CHARGED" "ORDER_SHIPPING" "ORDER_COMPLETED" "ORDER_SHIPPING_FAILED"]
              :failed-states ["ORDER_RELEASING" "ORDER_CANCELLED"]
              :progress-counters [:items-reserved :items-unavailable]}
-            {:name "Charge" :active-states ["ORDER_CHARGING" "ORDER_CHARGE_RETRY_WAIT"]
+            {:name "Charge" :active-states ["ORDER_CHARGING" "ORDER_CHARGE_RETRY_WAIT" "ORDER_CHARGED"]
              :complete-states ["ORDER_SHIPPING" "ORDER_COMPLETED" "ORDER_SHIPPING_FAILED"]
              :failed-states ["ORDER_RELEASING" "ORDER_CANCELLED"]}
             {:name "Ship" :active-states ["ORDER_SHIPPING"]

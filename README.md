@@ -72,7 +72,12 @@ PostgreSQL provides the log, the queue and the locking.
 - **Testing built in.** A harness for process tests, scripted fakes for external systems, a
   simulator that explores interleavings without a database, an invariant oracle over the
   store, and generated models of the definition for the P checker and, as a TLA+
-  specification, for exhaustive checking with TLC.
+  specification, for exhaustive checking with TLC and for proof by induction with Apalache,
+  the inductive invariant generated from the definition.
+- **Business invariants.** What must hold of every tree beyond what the framework checks,
+  stated once in the definition over its nodes and effects, checked by the simulator on every
+  world and by the oracle on the rows: a payment that succeeds without its debit is found on
+  the first run.
 - **Java and Clojure.** Annotated methods in Java and a plan API in Clojure produce the same
   artifact; the kernel cannot tell which wrote a handler. A process can be written entirely in
   either.
@@ -126,7 +131,7 @@ Further reading: [lessons for hand-rolling a smaller state machine](docs/hand-ro
 | [SEPA instant payment](docs/examples/sepa.md) | Clojure, handlers as data | A pain.001 file through validation, screening and settlement over two rails: four levels, retries at two levels, uncertain outcomes. The fixture for most of the test suite. |
 
 Each page has the state diagram, generated from the compiled definition, and the commands to run
-the example, simulate every interleaving of it, and model-check it.
+the example, simulate every interleaving of it, model-check it, and prove it.
 
 ## Status
 

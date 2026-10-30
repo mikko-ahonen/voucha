@@ -228,9 +228,18 @@ to the code, because the code is the IR.
   the schemas as the EDN text the Clojure API uses, so the order example generates its typed
   specification too. Bounds of three, measured with the full invariant: the step check found
   its step and verified 26 of the invariant's conjuncts in 29 minutes, then Z3 ran out of
-  memory under a 14 GB cap; the result stands at bounds of two. Still out: SMT contracts over
-  a plan; declarative invariants, [invariants.md](invariants.md), compiler step done, the
-  checkers open; the order example's induction.
+  memory under a 14 GB cap; the result stands at bounds of two.
+- **I. No lemmas, and a second example** -- 2026-10-30, later. Rerun without the lemma file,
+  SEPA passes all three checks: the two remaining lemmas were redundant with the generated
+  rules, and the inductive invariant is entirely derived from the definition. The
+  guard-closure rule gained the group form, a state every path to which passes one of several
+  guarded transitions, which the order example needed. The order example's first step check
+  then found a real gap: an operator's cancel while the charge is in flight, after which the
+  charge completes and its event reaches a node that cannot take it; neither the simulator
+  nor TLC sends operator events, the induction starts from every well-formed state. The
+  example now records a charge that completes after a cancel, for a refund. Still out: SMT
+  contracts over a plan; the business invariants in the typed specification
+  ([invariants.md](invariants.md) step 5).
 
 ## 8. Risks and the answers to them
 

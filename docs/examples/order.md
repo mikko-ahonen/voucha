@@ -19,7 +19,11 @@ state, one bounded retry. It is the example to read first.
 An order is placed with its lines. Each line reserves its stock through an effect. When every
 line has settled, the order decides: all reserved, charge the customer and ship; some
 unavailable, release what was reserved and cancel. A failed charge waits and retries, twice,
-then gives up and releases. An operator may cancel the order while it is being charged.
+then gives up and releases. An operator may cancel the order while it is being charged: a charge
+in flight cannot be recalled, so the cancel is honoured when the charge settles, and a charge
+that went through is released and recorded for a refund. That race, a charge completing after
+the order had moved on, was found by the induction check; no simulated run reaches it, since
+none sends an operator's cancel.
 
 ```
 Order:  ORDER_NEW → ORDER_VALIDATING → ORDER_RESERVE_ITEMS ⇄ ORDER_RESERVING

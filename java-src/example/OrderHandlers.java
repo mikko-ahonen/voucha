@@ -131,6 +131,12 @@ public final class OrderHandlers {
                 emit = {"ChargeRetry", "ChargeGaveUp"})
     public IPersistentMap chargeFailed(NodeContext ctx, Event event) {
         long attempts = Values.number(ctx.data("charge-attempts"));
+        if (ctx.data("cancel-requested") != null) {
+            return ctx.plan()
+                .state("ORDER_CHARGE_RETRY_WAIT")
+                .emitTo(ctx.nodeId(), "ChargeGaveUp")
+                .build();
+        }
         if (attempts < 2) {
             return ctx.plan()
                 .state("ORDER_CHARGE_RETRY_WAIT")
@@ -153,24 +159,67 @@ public final class OrderHandlers {
     }
 
     /**
-     * An operator cancels the order while it is being charged, whether a charge
-     * is in flight or the order is waiting to retry; a charge in flight is
-     * cancelled and flagged for review.
+     * An operator cancels the order while a charge is in flight. A charge cannot
+     * be recalled, so the cancel is recorded and honoured when the charge
+     * settles: a failed charge gives up at once, a completed one is released
+     * and recorded for a refund. (The induction check found the race this
+     * closes, a charge completing after the order had moved on; no simulated
+     * run reaches it, since none sends an operator's cancel.)
      */
-    @Transition(nodeType = "Order", from = "ORDER_CHARGING", on = "OrderCancelRequested", to = "ORDER_RELEASING",
-                effects = {"inventory.release"}, await = {"StockReleased"})
+    @Transition(nodeType = "Order", from = "ORDER_CHARGING", on = "OrderCancelRequested", to = "ORDER_CHARGING")
     public IPersistentMap cancelRequested(NodeContext ctx, Event event) {
+        String reason = event.string("reason");
+        return ctx.plan()
+            .state("ORDER_CHARGING")
+            .set("cancel-requested", true)
+            .set("cancel-reason", reason == null ? "cancelled by operator" : reason)
+            .build();
+    }
+
+    /** An operator cancels the order while it waits to retry a failed charge: nothing is in flight. */
+    @Transition(nodeType = "Order", from = "ORDER_CHARGE_RETRY_WAIT", on = "OrderCancelRequested", to = "ORDER_RELEASING",
+                effects = {"inventory.release"}, await = {"StockReleased"})
+    public IPersistentMap cancelRequestedWhileWaiting(NodeContext ctx, Event event) {
         String reason = event.string("reason");
         return release(ctx, reason == null ? "cancelled by operator" : reason);
     }
 
-    @Transition(nodeType = "Order", from = "ORDER_CHARGE_RETRY_WAIT", on = "OrderCancelRequested", to = "ORDER_RELEASING",
-                effects = {"inventory.release"}, await = {"StockReleased"})
-    public IPersistentMap cancelRequestedWhileWaiting(NodeContext ctx, Event event) {
-        return cancelRequested(ctx, event);
+    /** The charge went through: ship, unless a cancel was asked for meanwhile. */
+    @Transition(nodeType = "Order", from = "ORDER_CHARGING", on = "PaymentCharged", to = "ORDER_CHARGED",
+                emit = {"ShipAfterCharge", "ReleaseAfterCharge"})
+    public IPersistentMap charged(NodeContext ctx, Event event) {
+        if (ctx.data("cancel-requested") != null) {
+            return ctx.plan()
+                .state("ORDER_CHARGED")
+                .set("payment-ref", event.string("payment-ref"))
+                .emitTo(ctx.nodeId(), "ReleaseAfterCharge")
+                .build();
+        }
+        return ctx.plan()
+            .state("ORDER_CHARGED")
+            .set("payment-ref", event.string("payment-ref"))
+            .emitTo(ctx.nodeId(), "ShipAfterCharge")
+            .build();
     }
 
-    @Transition(nodeType = "Order", from = "ORDER_CHARGING", on = "PaymentCharged", to = "ORDER_SHIPPING",
+    /**
+     * The customer has been charged for an order that will not ship: the order
+     * marks itself for a refund and releases its stock.
+     */
+    @Transition(nodeType = "Order", from = "ORDER_CHARGED", on = "ReleaseAfterCharge", to = "ORDER_RELEASING",
+                effects = {"inventory.release"}, await = {"StockReleased"})
+    public IPersistentMap releaseAfterCharge(NodeContext ctx, Event event) {
+        Map<String, Object> request = new HashMap<>();
+        request.put("order-id", ctx.nodeId());
+        return ctx.plan()
+            .state("ORDER_RELEASING")
+            .set("charged-after-cancel", true)
+            .call(EffectIntent.of("inventory.release", request))
+            .await("StockReleased")
+            .build();
+    }
+
+    @Transition(nodeType = "Order", from = "ORDER_CHARGED", on = "ShipAfterCharge", to = "ORDER_SHIPPING",
                 effects = {"shipping.dispatch"}, await = {"OrderShipped"})
     public IPersistentMap ship(NodeContext ctx, Event event) {
         Map<String, Object> request = new HashMap<>();
@@ -179,7 +228,6 @@ public final class OrderHandlers {
         request.put("items", ctx.data("items"));
         return ctx.plan()
             .state("ORDER_SHIPPING")
-            .set("payment-ref", event.string("payment-ref"))
             .call(EffectIntent.of("shipping.dispatch", request))
             .await("OrderShipped")
             .build();

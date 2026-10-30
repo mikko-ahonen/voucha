@@ -425,9 +425,10 @@
 
 (defn- reach-except
   "The states of node type `nt` reachable from the states `from` by transitions
-  other than `t`, `from` included."
-  [specs nt from t]
-  (let [edges (group-by :from (filter #(and (= nt (:node-type %)) (not= % t)) (:transitions specs)))]
+  other than those in `ts`, `from` included."
+  [specs nt from ts]
+  (let [ts (set (if (map? ts) [ts] ts))
+        edges (group-by :from (filter #(and (= nt (:node-type %)) (not (contains? ts %))) (:transitions specs)))]
     (loop [seen (set from) todo (vec from)]
       (if (empty? todo)
         seen
@@ -445,22 +446,35 @@
         :when ct]
     {:child-type ct :states (set (mapcat #(:when-child-enters (get counters %)) cs))}))
 
+(defn- closure-rule
+  "The rule a set of guarded transitions of `nt` over children of `child-type`
+  gives: in every parent state that, from where the children were created, is
+  only reached through one of them, the children are in the counted states of
+  some of them or states reachable from those. Nil when no state is dominated
+  or more children may be created afterwards."
+  [specs nt child-type guarded]
+  (let [mine (filter #(= nt (:node-type %)) (:transitions specs))
+        created-at (set (map :to (filter #(some #{child-type} (:creates %)) mine)))
+        after (reduce into #{} (map #(reach specs nt (:to %)) guarded))
+        dominated (clojure.set/difference after (reach-except specs nt created-at guarded))
+        creates-again? (some #(and (contains? dominated (:from %)) (some #{child-type} (:creates %))) mine)
+        counted (reduce into #{} (for [t guarded, g (cover-guards specs t) :when (= child-type (:child-type g))] (:states g)))]
+    (when (and (seq created-at) (seq dominated) (not creates-again?))
+      [nt (sort dominated) child-type (sort (reduce into #{} (map #(reach specs child-type %) counted)))])))
+
 (defn- guard-closures
-  "What a counters-cover guard guarantees afterwards: in every parent state
-  that, from where the children were created, is only reached through the
-  guarded transition, the children are in the counted states or ones
-  reachable from them. Rules as [parent-type parent-states child-type
-  child-states]; none when more children may be created afterwards."
+  "What the counters-cover guards guarantee afterwards, as [parent-type
+  parent-states child-type child-states]: for each guarded auto transition
+  alone (the precise rule), and for all the guards over a child type together
+  (a state every path to which passes one of them)."
   [specs]
-  (for [t (:transitions specs) :when (:auto t)
-        {:keys [child-type states]} (cover-guards specs t)
-        :let [nt (:node-type t)
-              mine (filter #(= nt (:node-type %)) (:transitions specs))
-              created-at (set (map :to (filter #(some #{child-type} (:creates %)) mine)))
-              dominated (clojure.set/difference (reach specs nt (:to t)) (reach-except specs nt created-at t))
-              creates-again? (some #(and (contains? dominated (:from %)) (some #{child-type} (:creates %))) mine)]
-        :when (and (seq created-at) (seq dominated) (not creates-again?))]
-    [nt (sort dominated) child-type (sort (reduce into #{} (map #(reach specs child-type %) states)))]))
+  (let [autos (filter :auto (:transitions specs))
+        single (for [t autos, g (cover-guards specs t)] (closure-rule specs (:node-type t) (:child-type g) [t]))
+        grouped (for [[[nt ct] ts] (group-by (fn [[t g]] [(:node-type t) (:child-type g)])
+                                             (for [t autos, g (cover-guards specs t)] [t g]))
+                      :when (> (count ts) 1)]
+                  (closure-rule specs nt ct (distinct (map first ts))))]
+    (distinct (remove nil? (concat single grouped)))))
 
 (defn- fallback-rules
   "What a fallback state means: an unguarded auto transition taken because a
@@ -585,6 +599,28 @@
                            :let [incoming (filter #(and (= nt (:node-type %)) (= st (:to %))) (:transitions specs))]
                            :when (and (seq incoming) (every? #(always-self-emits? specs %) incoming))]
                        (str "t = " (q nt) " /\\ s = " (q st) " -> " (tla-set (map q (sort (reduce into #{} (map #(self-emits specs %) incoming)))))))
+                     "{}") "\n"
+            ;; where a node is after consuming an event: the targets of its transitions on it and
+            ;; what is reachable from them, or the states that ignore it and what follows
+            "\\* @type: (Str, Str) => Set(Str);\n"
+            "AfterConsumed(t, ev) == "
+            (case-of (for [[nt ts] (sort-by key by-type)
+                           ev (sort (set (concat (map :on ts) (mapcat val (get-in specs [:node-types nt :ignores])))))
+                           :let [taken (map :to (filter #(= ev (:on %)) ts))
+                                 ignoring (for [[st evs] (get-in specs [:node-types nt :ignores]) :when (some #{ev} evs)] st)
+                                 states (reduce into #{} (map #(reach specs nt %) (concat taken ignoring)))]]
+                       (str "t = " (q nt) " /\\ ev = " (q ev) " -> " (tla-set (map q (sort states)))))
+                     "{}") "\n"
+            ;; a self-emitted event whose every cause is an effect's outcome: the outcome events that produce it
+            "\\* @type: (Str, Str) => Set(Str);\n"
+            "SelfEmitCauses(t, ev) == "
+            (case-of (for [[nt ts] (sort-by key by-type)
+                           :let [outcomes (set (for [[_ e] (:effects specs), k [:completion-event :failure-event :timeout-event] :when (k e)] (k e)))
+                                 emitted (set (mapcat #(self-emits specs %) ts))]
+                           ev (sort emitted)
+                           :let [causes (set (map :on (filter #(contains? (self-emits specs %) ev) ts)))]
+                           :when (and (seq causes) (every? outcomes causes))]
+                       (str "t = " (q nt) " /\\ ev = " (q ev) " -> " (tla-set (map q (sort causes)))))
                      "{}") "\n"
             ;; a command sent only when creating the child: the first event the child sees
             "\\* @type: (Str) => Bool;\n"
@@ -935,7 +971,32 @@ WellFormed ==
   /\\ \\A j \\in DOMAIN effects : nodes[effects[j].owner].state \\in AfterEffect(nodes[effects[j].owner].type, effects[j].spec)
   /\\ \\A j \\in DOMAIN effects : effects[j].spec \\in EffectsOf(nodes[effects[j].owner].type)
   /\\ \\A j \\in DOMAIN effects : effects[j].status = \"LOST\" => AllowDrop
-  /\\ \\A j \\in DOMAIN effects : effects[j].status \\in Live => nodes[effects[j].owner].state \\in LiveOwnerStates(nodes[effects[j].owner].type, effects[j].spec)
+  \\* a queued self-emitted event that only an effect's outcome produces: that outcome was consumed
+  /\\ \\A j \\in DOMAIN queue :
+       LET q == queue[j] causes == SelfEmitCauses(nodes[q.target].type, q.evt) IN
+       (q.source = q.target /\\ ~q.auto /\\ causes /= {})
+         => \\E e \\in DOMAIN effects : effects[e].owner = q.target /\\ ~(\\E l \\in DOMAIN queue : queue[l].eff = e)
+              /\\ ((effects[e].status = \"COMPLETED\" /\\ Completion(effects[e].spec) \\in causes)
+                  \\/ (effects[e].status = \"FAILED\" /\\ Failure(effects[e].spec) \\in causes)
+                  \\/ (effects[e].status = \"LOST\" /\\ effects[e].timeout \\in causes))
+  \\* and it is not queued behind a pending outcome of the same node: that outcome is consumed next
+  /\\ \\A j, l \\in DOMAIN queue :
+       (j < l /\\ queue[j].target = queue[l].target /\\ queue[j].eff /= NoId
+        /\\ queue[l].source = queue[l].target /\\ ~queue[l].auto /\\ SelfEmitCauses(nodes[queue[l].target].type, queue[l].evt) /= {})
+         => FALSE
+  \\* a pending effect's owner, live or with the outcome still queued, is where it awaits it
+  /\\ \\A j \\in DOMAIN effects : Pending(j) => nodes[effects[j].owner].state \\in LiveOwnerStates(nodes[effects[j].owner].type, effects[j].spec)
+  \\* an effect's outcome is queued at most once; a consumed outcome put its owner after the transition
+  \\* that took it; an effect is cancelled only when its owner reached a terminal state
+  /\\ \\A j, l \\in DOMAIN queue : (j /= l /\\ queue[j].eff /= NoId) => queue[j].eff /= queue[l].eff
+  /\\ \\A e \\in DOMAIN effects :
+       LET ev == CASE effects[e].status = \"COMPLETED\" -> Completion(effects[e].spec)
+                   [] effects[e].status = \"FAILED\" -> Failure(effects[e].spec)
+                   [] effects[e].status = \"LOST\" -> effects[e].timeout
+                   [] OTHER -> \"\"
+       IN (ev /= \"\" /\\ ~(\\E j \\in DOMAIN queue : queue[j].eff = e))
+            => nodes[effects[e].owner].state \\in AfterConsumed(nodes[effects[e].owner].type, ev)
+  /\\ \\A e \\in DOMAIN effects : effects[e].status = \"CANCELLED\" => IsTerminal(nodes[effects[e].owner].type, nodes[effects[e].owner].state)
   \\* only the last effect of a specification a node requested can be pending: a retry follows the outcome
   /\\ \\A e1, e2 \\in DOMAIN effects : (e1 < e2 /\\ effects[e1].owner = effects[e2].owner /\\ effects[e1].spec = effects[e2].spec) => ~Pending(e1)
   \\* a node in a state where it awaits an effect has one pending

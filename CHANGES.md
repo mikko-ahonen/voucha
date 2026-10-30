@@ -151,6 +151,11 @@
   violation naming the property and the node it fails for. Each example has a test that a
   planted defect the framework's properties cannot see is caught by its own property. The
   reference model now cancels only a terminal node's live effects, as the kernel does.
+- The SEPA proof needs no lemma file: the inductive invariant is generated from the definition
+  entirely, and `resources/example/batch/lemmas.tla` is gone. The guard-closure rule gained the
+  group form. The order example's induction found a charge completing after an operator's
+  cancel, which neither the simulator nor TLC had reached; the example records it for a refund
+  (`chargedAfterCancel`), with a test of the scenario.
 - Business invariants in the models: the generated P model asserts them after every step and
   the TLC specification checks them as invariants, both classes, so `voucha model --check` and
   `voucha prove --check` report a violation with the schedule or the trace to it.

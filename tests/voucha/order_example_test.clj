@@ -134,6 +134,38 @@
     (is (= 1 (count (fake/calls release))))
     (is (:ok? (db/in-tx [tx *ds*] (inv/check-all tx :handlers order/handlers))))))
 
+(deftest a-charge-that-completes-after-a-cancel-is-recorded-for-a-refund
+  ;; The induction check's finding: the charge is in flight when the operator cancels.
+  ;; The cancel is recorded; when the charge completes, the order releases its stock
+  ;; and marks itself for a refund, then cancels when the release is through.
+  (let [charge  (fake/effect-adapter [{:outcome :dispatched}])
+        release (fake/effect-adapter [{:outcome :dispatched}])
+        r (rt {"payment.charge" charge "inventory.release" release})
+        callback! (fn [effect-name outcome payload]
+                    (let [row (db/in-tx [tx *ds*] (db/execute-one! tx ["SELECT effect_instance_id FROM effect_instance WHERE tree_id = ? AND effect_name = ? AND status = 'DISPATCHED'" tree-id effect-name]))]
+                      (dispatcher/deliver-callback! *ds* {:effect-instance-id (:effect_instance_id row) :outcome outcome :payload payload})))]
+    (place-order! two-lines)
+    (kernel/drain! *ds* r)
+    (dispatcher/run-once! *ds* r) (kernel/drain! *ds* r)
+    (is (= "ORDER_CHARGING" (state-of "O1")))
+    (dispatcher/run-once! *ds* r)                                ; the charge is dispatched, in flight
+    (db/in-tx [tx *ds*]
+      (kernel/submit-event! tx {:event-id "cancel" :tree-id tree-id :target-node-id "O1"
+                                :event-type "OrderCancelRequested" :payload {:reason "customer called"}
+                                :operator-id "alice" :operator-reason "customer called"}))
+    (kernel/drain! *ds* r)
+    (is (= "ORDER_CHARGING" (state-of "O1")) "the cancel is recorded, the charge still in flight")
+    (is (true? (:cancel-requested (data-of "O1"))))
+    (callback! "payment.charge" :completed {:payment-ref "PAY-LATE"})
+    (kernel/drain! *ds* r) (dispatcher/run-once! *ds* r)      ; charged -> releasing, the release in flight
+    (is (= "ORDER_RELEASING" (state-of "O1")))
+    (is (true? (:charged-after-cancel (data-of "O1"))))
+    (is (= "PAY-LATE" (:payment-ref (data-of "O1"))))
+    (callback! "inventory.release" :completed {})
+    (runtime/settle! *ds* r)
+    (is (= "ORDER_CANCELLED" (state-of "O1")))
+    (is (:ok? (db/in-tx [tx *ds*] (inv/check-all tx :handlers order/handlers))))))
+
 (deftest an-uncertain-charge-is-resolved-by-asking-never-by-charging-again
   (let [charge (fake/effect-adapter [{:throw "gateway timeout"}]
                                     {:outcome :completed :payload {:payment-ref "PAY-LATE"}})

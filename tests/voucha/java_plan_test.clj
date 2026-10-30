@@ -33,10 +33,12 @@
                                        :attempt [:or [:data :charge-attempts] 0]}]
               [:await "PaymentCharged"]]
              (:plan (plans 'OrderHandlers/charge))))))
-  (testing "a bounded retry: an if whose branches return"
-    (is (= [[:if [:< [:or [:data :charge-attempts] 0] 2]
-             [[:inc [:charge-attempts] 1] [:emit-to :self "ChargeRetry"]]
-             [[:set [:cancel-reason] [:payload :error]] [:emit-to :self "ChargeGaveUp"]]]]
+  (testing "a bounded retry: ifs whose branches return"
+    (is (= [[:if [:not [:nil? [:data :cancel-requested]]]
+             [[:emit-to :self "ChargeGaveUp"]]
+             [[:if [:< [:or [:data :charge-attempts] 0] 2]
+               [[:inc [:charge-attempts] 1] [:emit-to :self "ChargeRetry"]]
+               [[:set [:cancel-reason] [:payload :error]] [:emit-to :self "ChargeGaveUp"]]]]]]
            (:plan (plans 'OrderHandlers/chargeFailed)))))
   (testing "a helper is inlined, with `x == null ? d : x` read as a default"
     (is (= [[:set [:cancel-reason] [:or [:payload :reason] "cancelled by operator"]]

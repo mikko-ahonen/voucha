@@ -258,21 +258,21 @@ is the inductive form of the no-dead-tree property. What is left for `--lemmas` 
 application's own: what its guards guarantee about the children, and what its fallback states
 mean.
 
-Where this stands on the SEPA example, measured at the default bounds of two with the
-example's lemma file, `resources/example/batch/lemmas.tla`: all three checks pass. The initial
-state satisfies the invariant (25 s), one step from any well-formed state of the bounded shape
-stays in it (16 min), and the invariant implies the properties (30 s). The properties, no
-rejection, children in allowed states, no quiet tree with a live root, hold in every reachable
-state of every file, under the abstraction above and for the bounded shapes the step check
-starts from. The lemma file is six lemmas, found by reading the step check's counterexamples:
-what the cover guards of the auto transitions guarantee about the children (a settled file's
-batches are settled, a completed batch's transactions are settled, a paying batch's
-transactions are past screening, a settled or retrying transaction's attempts are done), and
-what the fallback states mean (a batch or a file in its fallback state has a child not yet
-settled, or the event that settles the last one queued). Everything else the induction needed
-was a runtime guarantee, and those are generated. At bounds of three the step check found
-its step and verified 26 of the invariant's conjuncts in 29 minutes, then the solver ran out
-of memory under a 14 GB cap; the proof stands at bounds of two.
+Where this stands, measured at the default bounds of two. SEPA: all three checks pass with no
+lemma file, the initial state in 26 s, the step in 20 min, the implication in 30 s. The
+properties, no rejection, children in allowed states, no quiet tree with a live root, hold in
+every reachable state of every file, under the abstraction above and for the bounded shapes the
+step check starts from, and the whole inductive invariant is generated from the definition.
+It was not always so: the loop first produced six lemmas for SEPA, four of two structural
+shapes that are now derived, what a cover guard guarantees afterwards where it dominates and
+what a fallback state means, and two that turned out redundant with the other generated rules.
+The order example, through the same path with its schemas declared from Java, found a real
+gap on its first run, a charge completing after an operator's cancel, which no simulated or
+enumerated run had reached because none sends an operator's event; the example now handles
+it. At bounds of three the step check found its step and verified 26 of the invariant's
+conjuncts in 29 minutes, then the solver ran out of memory under a 14 GB cap; the proofs
+stand at bounds of two. `--lemmas` remains for a definition whose invariant the generator
+cannot close.
 
 ## Business invariants
 
