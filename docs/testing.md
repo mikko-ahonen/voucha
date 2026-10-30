@@ -247,21 +247,31 @@ target's type handles, from nothing (the first event, or an effect's outcome, ma
 effect the target owns in that status), from the target itself, its parent, or a descendant, and
 the sender is in the emitting transition's target state or beyond; an auto request names an auto
 transition and there is at most one per node; a creation command is the first event its fresh
-child sees; and each node accepts its queued events in order from its state now, which is the
-rule a queued system needs for the step to close. What is left for `--lemmas` is the
-application's own: what its guards and counters guarantee about the children.
+child sees; each node accepts its queued events in order from its state now, which is the rule
+a queued system needs for the step to close; outcome events carry their effect instance, only
+the last instance of a specification a node requested can be pending, a live effect's owner is
+in a state where it awaits it and a node in such a state has one pending; a node whose auto
+transition is enabled has something queued, a node in a state entered only by emitting to
+itself has that event queued, a fresh child has its creation command queued; and a node that
+is not done has an event or a live effect on its own line of ancestors and descendants, which
+is the inductive form of the no-dead-tree property. What is left for `--lemmas` is the
+application's own: what its guards guarantee about the children, and what its fallback states
+mean.
 
-Where this stands on the SEPA example, measured at the default bounds of two: the
-specification type-checks; the initial state satisfies the invariant (23 s), the invariant
-implies the properties (24 s), and the step check reports its counterexample in 36 s. Each
-counterexample so far was a state the runtime cannot produce, which is how the rules above were
-found; the one it reports now is the application's: a file whose batches are done, with no
-result-file effect and nothing queued, so the tree goes quiet without finishing. That is the
-progress lemma `NotDead` needs, that a node in a state entered by requesting an effect still
-owns that effect or has its outcome queued, and it is what `--lemmas` is for. At bounds of three
-the step check did not finish in fifteen minutes. "Proven for every size" is a claim this
-tooling makes only when all three checks pass; "exhaustively checked for the instances TLC
-finishes" is what the example has.
+Where this stands on the SEPA example, measured at the default bounds of two with the
+example's lemma file, `resources/example/batch/lemmas.tla`: all three checks pass. The initial
+state satisfies the invariant (25 s), one step from any well-formed state of the bounded shape
+stays in it (16 min), and the invariant implies the properties (30 s). The properties, no
+rejection, children in allowed states, no quiet tree with a live root, hold in every reachable
+state of every file, under the abstraction above and for the bounded shapes the step check
+starts from. The lemma file is six lemmas, found by reading the step check's counterexamples:
+what the cover guards of the auto transitions guarantee about the children (a settled file's
+batches are settled, a completed batch's transactions are settled, a paying batch's
+transactions are past screening, a settled or retrying transaction's attempts are done), and
+what the fallback states mean (a batch or a file in its fallback state has a child not yet
+settled, or the event that settles the last one queued). Everything else the induction needed
+was a runtime guarantee, and those are generated. At bounds of three the step check did not
+finish in fifteen minutes before the lemmas; it has not been rerun since.
 
 ## The invariant oracle
 

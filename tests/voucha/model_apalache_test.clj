@@ -51,11 +51,13 @@
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"declares no :data schemas" (apa/generate bare config)))))
 
 (deftest the-typed-specification-type-checks-and-the-initial-state-is-in-the-invariant
+  ;; With the example's lemma file: the full induction takes minutes and is run by hand
+  ;; (docs/testing.md); here the lemmas must type-check and hold of the initial state.
   (if-not (apa/apalache)
     (println "  [skip] apalache-mc not found; the typed specification is generated but not checked")
     (let [dir (str "tmp/apa-test/sepa-" (System/nanoTime))
           name* (apa/module-name (:specs sepa))]
-      (apa/write! dir (apa/generate sepa config))
+      (apa/write! dir (apa/generate sepa (assoc config :lemmas (slurp "resources/example/batch/lemmas.tla"))))
       (let [tc (apa/typecheck! dir name*)]
         (is (:ok? tc) (:out tc)))
       (let [r (#'apa/outcome dir (#'apa/run! dir ["check" "--init=Init" "--next=Next" "--inv=IndInv" "--length=0" (str name* ".tla")]))]

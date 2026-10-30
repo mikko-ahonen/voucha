@@ -126,7 +126,14 @@
   guarantees, derived from the definition: child types and the creating parent's states, who may
   have sent a queued event and where the sender is, effect outcomes matched to effects, one auto
   request per node, creation commands first, and every node accepting its queued events in
-  order. `--bounds` defaults to 3,3,3.
+  order. `--bounds` defaults to 2,2,2.
+- The SEPA example proven inductive: the generated invariant gains the progress guarantees
+  (outcome events carry their effect instance, one pending instance per specification, a live
+  effect's owner in its awaiting states, an enabled auto transition poked, transient states
+  with their event queued, fresh children with their command, and a node that is not done
+  having something moving on its line), and `resources/example/batch/lemmas.tla` holds the
+  six lemmas of the application; `voucha prove ... --inductive --lemmas` passes all three
+  checks at the default bounds.
 - Java handlers read as plans (`voucha.sdk.java-plan`, phase C of the handler IR): with the
   handlers' source files given as `:sources`, every annotated method in the extractor's subset
   becomes a `:plan` on its transition; a method outside it fails assembly by name, or stays code

@@ -202,12 +202,23 @@ to the code, because the code is the IR.
   simulated as a fold over the queue with the destination table as literal cases, which is the
   rule a queued system needs for the step to close. With it the step check at bounds 2,2,2
   finishes in under a minute; at 3,3,3 it did not finish in fifteen minutes, the post-state's
-  queue and tree being the cost, so 2,2,2 is the default. What remains for SEPA is the
-  application's own lemmas, in particular a progress lemma for `NotDead` (a non-terminal tree
-  always has a queued event, a live effect or an enabled auto transition somewhere), which is
-  what `--lemmas` is for. Still out: SMT contracts over a plan; schemas on the Java builder, so
-  the order example gets a typed specification too; and declarative invariants, the proposal in
-  [invariants.md](invariants.md), not yet decided.
+  queue and tree being the cost, so 2,2,2 is the default.
+- **G. The SEPA proof** -- 2026-10-30. The lemma loop run on SEPA: fourteen counterexamples
+  read. Eight were runtime guarantees the invariant lacked and are now generated (loss only
+  when enabled; outcome events carrying their effect instance; only the last instance of a
+  specification pending; a live effect's owner in its awaiting states, computed as the closure
+  from the requesting transition avoiding the outcome events, and such an owner having one
+  pending; an enabled auto transition poked; a state entered only by self-emitting transitions
+  having the event queued; a fresh child having its creation command queued; and the per-node
+  progress rule, the inductive form of `NotDead`: a node that is not done has an event or a
+  live effect on its line). Six are the application's, in
+  `resources/example/batch/lemmas.tla`: what the cover guards guarantee about the children, and
+  what the fallback states mean. With them all three checks pass at bounds 2,2,2: init 25 s,
+  step 16 min, implies 30 s. The step check's cost grew with the invariant, from 36 s to 16
+  min, which bounds how far this loop scales without the solver's help. Still out: SMT
+  contracts over a plan; schemas on the Java builder, so the order example gets a typed
+  specification too; declarative invariants, the proposal in [invariants.md](invariants.md),
+  not yet decided; and bounds of three.
 
 ## 8. Risks and the answers to them
 

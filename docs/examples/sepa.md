@@ -73,3 +73,13 @@ bin/voucha simulate voucha.example.batch/app --root File F1 --event FileReceived
 bin/voucha model voucha.example.batch/app --root File F1 --event FileReceived --payload file.edn --check
 bin/voucha prove voucha.example.batch/app --root File F1 --event FileReceived --payload file.edn --check
 ```
+
+And the proof for every file, by induction (about twenty minutes; see [testing.md](../testing.md)):
+the invariant is generated from the definition, and `lemmas.tla` holds the six lemmas that are
+this example's own, what its cover guards guarantee about the children and what its fallback
+states mean.
+
+```bash
+bin/voucha prove voucha.example.batch/app --root File F1 --event FileReceived --payload '{:name "f"}' \
+    --children Batch=2,Transaction=2 --inductive --lemmas resources/example/batch/lemmas.tla
+```

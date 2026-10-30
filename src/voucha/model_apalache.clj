@@ -36,7 +36,8 @@
   application's lemmas; when a step breaks it, Apalache prints the state it
   broke from, which is what to strengthen the lemmas from. A proof by
   induction holds for every size, which no enumeration does."
-  (:require [clojure.string :as str]))
+  (:require [clojure.set]
+            [clojure.string :as str]))
 
 ;; --- names ---------------------------------------------------------------------------
 
@@ -245,14 +246,14 @@
       (:call :store) (str "[" acc " EXCEPT !.effects = Append(@, [spec |-> " (q (first args)) ", timeout |-> " (q (timeout-of specs t (first args))) "])]")
       (:await :timeout) acc
       :emit (str "[" acc " EXCEPT !.events = Append(@, [target |-> EmitTarget(ns, node, " (q (first args)) "), evt |-> " (q (first args))
-                 ", auto |-> FALSE, source |-> node, sourceType |-> ns[node].type, payload |-> " (payload->apa (second args) env) "])]")
+                 ", eff |-> NoId, auto |-> FALSE, source |-> node, sourceType |-> ns[node].type, payload |-> " (payload->apa (second args) env) "])]")
       :emit-to (let [[target event payload] args
                      tgt (cond (= :self target) "node"
                                (= :id (type-of target env)) (expr->apa target env)
                                ;; a child named by a field of its record: the child created just before
                                :else (str "(" acc ".next - 1)"))]
                  (str "[" acc " EXCEPT !.events = Append(@, [target |-> " tgt ", evt |-> " (q event)
-                      ", auto |-> FALSE, source |-> node, sourceType |-> ns[node].type, payload |-> " (payload->apa payload env) "])]"))
+                      ", eff |-> NoId, auto |-> FALSE, source |-> node, sourceType |-> ns[node].type, payload |-> " (payload->apa payload env) "])]"))
       ;; a child takes the next fresh id, whatever the handler named it
       :child (str "[" acc " EXCEPT !.children = @ \\cup {[id |-> " acc ".next, type |-> " (q (second args)) "]}, !.next = @ + 1]")
       :each (let [[sym coll & body] args
@@ -365,6 +366,39 @@
   [specs nt ts]
   (sort (reduce into #{} (map #(reach specs nt (:to %)) ts))))
 
+(defn- reach-avoiding
+  "The states of node type `nt` reachable from `state` by transitions not on
+  any of `events`, itself included."
+  [specs nt state events]
+  (let [edges (group-by :from (filter #(and (= nt (:node-type %)) (not (contains? events (:on %)))) (:transitions specs)))]
+    (loop [seen #{state} todo [state]]
+      (if (empty? todo)
+        seen
+        (let [next* (remove seen (map :to (edges (first todo))))]
+          (recur (into seen next*) (into (subvec todo 1) next*)))))))
+
+(defn- routed?
+  "Whether an event emitted by node type `nt` is routed to an ancestor."
+  [specs nt ev]
+  (some #(and (= ev (:event %)) (= nt (:from-node-type %))) (:routing specs)))
+
+(defn- always-self-emits?
+  "Whether a transition's plan queues an event for the node itself on every
+  path; for a code handler, whether it declares emits and none is routed."
+  [specs {:keys [node-type plan emit]}]
+  (letfn [(ops? [ops]
+            (some (fn [[kind & args]]
+                    (case kind
+                      :emit (not (routed? specs node-type (first args)))
+                      :emit-to (= :self (first args))
+                      :if (and (ops? (second args)) (ops? (nth args 2)))
+                      :let (ops? (rest args))
+                      false))
+                  ops))]
+    (if plan
+      (boolean (ops? plan))
+      (and (seq emit) (not-any? #(routed? specs node-type %) emit)))))
+
 (defn- tables [specs]
   (let [nts (sort-by key (:node-types specs))
         case-of (fn [arms other] (if (empty? arms) other (str "CASE " (str/join "\n    [] " arms) "\n    [] OTHER -> " other)))
@@ -452,7 +486,33 @@
             (let [xs (for [{:keys [node-type from on requires]} (remove :auto (transitions specs)) :when (seq requires)]
                        (str "(t = " (q node-type) " /\\ s = " (q from) " /\\ ev = " (q on) ")"))]
               (if (empty? xs) "FALSE" (str/join " \\/ " xs))) "\n"
+            ;; where the owner of a live effect can be: the requesting transition's target state, or
+            ;; one reached from it without the effect's completion, failure or timeout event
+            "\\* @type: (Str, Str) => Set(Str);\n"
+            "LiveOwnerStates(t, spec) == "
+            (case-of (for [[nt ts] (sort-by key by-type), spec (sort (set (mapcat :effects ts)))
+                           :let [final (set (keep (get-in specs [:effects spec]) [:completion-event :failure-event :timeout-event]))
+                                 states (remove (set (get-in specs [:node-types nt :terminal-states]))
+                                                (reduce into #{} (map #(reach-avoiding specs nt (:to %) final) (filter #(some #{spec} (:effects %)) ts))))]]
+                       (str "t = " (q nt) " /\\ spec = " (q spec) " -> " (tla-set (map q (sort states)))))
+                     "{}") "\n"
+            ;; states every transition into which queues an event for the node itself: transient, never idle
+            "\\* @type: (Str, Str) => Bool;\n"
+            "SelfEmitState(t, s) == "
+            (let [xs (for [[nt spec] nts, st (sort (:states spec))
+                           :when (not= st (:initial-state spec))
+                           :let [into (filter #(and (= nt (:node-type %)) (= st (:to %))) (:transitions specs))]
+                           :when (and (seq into) (every? #(always-self-emits? specs %) into))]
+                       (str "(t = " (q nt) " /\\ s = " (q st) ")"))]
+              (if (empty? xs) "FALSE" (str/join " \\/ " xs))) "\n"
             ;; a command sent only when creating the child: the first event the child sees
+            "\\* @type: (Str) => Bool;\n"
+            "HasCreationCommand(pt) == "
+            (let [xs (for [[nt ts] (sort-by key by-type)
+                           :when (seq (remove (set (mapcat :commands (remove #(seq (:creates %)) ts)))
+                                              (set (mapcat :commands (filter #(seq (:creates %)) ts)))))]
+                       (str "pt = " (q nt)))]
+              (if (empty? xs) "FALSE" (str/join " \\/ " xs))) "\n"
             "\\* @type: (Str, Str) => Bool;\n"
             "CreationCommand(pt, ev) == "
             (let [xs (for [[nt ts] (sort-by key by-type)
@@ -525,7 +585,18 @@
                         "  /\\ " (body t) "\n")))
        "\nNext ==\n  /\\ ~bad\n  /\\ \\/ \\E i \\in DOMAIN queue : Eligible(i) /\\ Drop(i)\n     \\/ \\E i \\in DOMAIN queue : Eligible(i) /\\ Refuse(i)\n"
        (str/join (for [{:keys [k]} ts] (str "     \\/ \\E i \\in DOMAIN queue : Eligible(i) /\\ Fire_" k "(i)\n")))
-       "     \\/ \\E i \\in DOMAIN effects : EffectMove(i)\n"))))
+       "     \\/ \\E i \\in DOMAIN effects : EffectMove(i)\n"
+       ;; what the runtime guarantees about progress: a node in a state entered only by requesting
+       ;; an effect still owns it, live or with its outcome queued; a node whose auto transition is
+       ;; enabled has something queued, since only processing an event re-evaluates it
+       "\\* A node whose auto transition is enabled has an event or an auto request queued.\n"
+       "PokedWhenEnabled == \\A n \\in DOMAIN nodes : DecideAuto(nodes, effects, n) /= 0 => \\E j \\in DOMAIN queue : queue[j].target = n\n"
+       "\\* The inductive form of NotDead: a node that is not done has an event queued or a live effect,\n"
+       "\\* or an ancestor or a descendant has, since a node only ever waits on its line.\n"
+       "\\* @type: (Int) => Bool;\n"
+       "Moving(a) == (\\E j \\in DOMAIN queue : queue[j].target = a) \\/ (\\E e \\in DOMAIN effects : effects[e].owner = a /\\ effects[e].status \\in Live)\n"
+       "NoDeadNode == \\A n \\in DOMAIN nodes : ~IsTerminal(nodes[n].type, nodes[n].state) =>\n"
+       "  \\E a \\in DOMAIN nodes : (a = n \\/ DescendsIn(nodes, n, a) \\/ DescendsIn(nodes, a, n)) /\\ Moving(a)\n"))))
 
 ;; --- the module -------------------------------------------------------------------------
 
@@ -533,7 +604,7 @@
   (str "\\* @typeAlias: data = " (tla-type data) ";\n"
        "\\* @typeAlias: payload = " (tla-type payload) ";\n"
        "\\* @typeAlias: node = { type: Str, state: Str, parent: Int, data: $data };\n"
-       "\\* @typeAlias: queued = { target: Int, evt: Str, auto: Bool, source: Int, sourceType: Str, payload: $payload };\n"
+       "\\* @typeAlias: queued = { target: Int, evt: Str, eff: Int, auto: Bool, source: Int, sourceType: Str, payload: $payload };\n"
        "\\* @typeAlias: effect = { owner: Int, spec: Str, status: Str, timeout: Str };\n"
        "\\* @typeAlias: peffect = { spec: Str, timeout: Str };\n"
        "\\* @typeAlias: child = { id: Int, type: Str };\n"
@@ -594,13 +665,13 @@ Abstract(node, ns, ev, fresh, kids, spawns, cmds, effs, tmo) ==
       targets == IF a1.children /= {} THEN { c.id : c \\in a1.children } ELSE ChildrenIn(ns, node)
       \\* @type: (Seq($queued), Str) => Seq($queued);
       Cmd(acc, c) == LET \\* @type: (Seq($queued), Int) => Seq($queued);
-                         To(acc2, tg) == Append(acc2, [target |-> tg, evt |-> c, auto |-> FALSE, source |-> node, sourceType |-> ns[node].type, payload |-> DefaultPayload])
+                         To(acc2, tg) == Append(acc2, [target |-> tg, evt |-> c, eff |-> NoId, auto |-> FALSE, source |-> node, sourceType |-> ns[node].type, payload |-> DefaultPayload])
                      IN ApaFoldSet(To, acc, targets)
       \\* @type: (Seq($peffect), Str) => Seq($peffect);
       Eff(acc, e) == Append(acc, [spec |-> e, timeout |-> tmo])
       a2 == [a1 EXCEPT !.events = ApaFoldSeqLeft(Cmd, <<>>, cmds), !.effects = ApaFoldSeqLeft(Eff, <<>>, effs)]
   IN IF ev = \"\" THEN a2
-     ELSE [a2 EXCEPT !.events = Append(@, [target |-> EmitTarget(ns, node, ev), evt |-> ev, auto |-> FALSE, source |-> node,
+     ELSE [a2 EXCEPT !.events = Append(@, [target |-> EmitTarget(ns, node, ev), evt |-> ev, eff |-> NoId, auto |-> FALSE, source |-> node,
                                              sourceType |-> ns[node].type, payload |-> DefaultPayload])]
 ")
 
@@ -632,7 +703,7 @@ Pokes(ns, efs, q0, ids) ==
       Poke(q, n) == LET k == DecideAuto(ns, efs, n)
                         pending == \\E j \\in DOMAIN q : q[j].target = n /\\ q[j].auto
                     IN IF k = 0 \\/ pending THEN q
-                       ELSE Append(q, [target |-> n, evt |-> AutoEvent(k), auto |-> TRUE, source |-> n, sourceType |-> ns[n].type, payload |-> DefaultPayload])
+                       ELSE Append(q, [target |-> n, evt |-> AutoEvent(k), eff |-> NoId, auto |-> TRUE, source |-> n, sourceType |-> ns[n].type, payload |-> DefaultPayload])
   IN ApaFoldSet(Poke, q0, ids)
 
 \\* @type: (Int, Int) => Int;
@@ -694,7 +765,7 @@ Refuse(i) == LET q == queue[i] id == q.target IN
 Outcome(i, status, ev) ==
   /\\ effects' = [effects EXCEPT ![i].status = status]
   /\\ queue' = (IF ev = \"\" THEN queue
-               ELSE Append(queue, [target |-> effects[i].owner, evt |-> ev, auto |-> FALSE,
+               ELSE Append(queue, [target |-> effects[i].owner, evt |-> ev, eff |-> i, auto |-> FALSE,
                                    source |-> NoId, sourceType |-> \"\", payload |-> DefaultPayload]))
   /\\ UNCHANGED <<nodes, bad, fired, nextId>>
 \\* The event an effect's outcome queued, by its status now (a dispatch event may be queued
@@ -705,6 +776,9 @@ EffectEvent(e, evt) ==
   \\/ e.status = \"COMPLETED\" /\\ Completion(e.spec) /= \"\" /\\ Completion(e.spec) = evt
   \\/ e.status = \"FAILED\" /\\ Failure(e.spec) /= \"\" /\\ Failure(e.spec) = evt
   \\/ e.status = \"LOST\" /\\ e.timeout /= \"\" /\\ e.timeout = evt
+\\* An effect still to be heard from: live, or final with its outcome queued for its owner.
+\\* @type: (Int) => Bool;
+Pending(e) == effects[e].status \\in Live \\/ \\E j \\in DOMAIN queue : queue[j].eff = e
 \\* @type: (Int) => Bool;
 EffectMove(i) ==
   LET e == effects[i] d == Dispatch(e.spec) f == Failure(e.spec) IN
@@ -716,7 +790,7 @@ EffectMove(i) ==
 
 Init ==
   /\\ nodes = [x \\in {0} |-> [type |-> RootType, state |-> InitialOf(RootType), parent |-> NoId, data |-> DefaultData]]
-  /\\ queue = << [target |-> 0, evt |-> FirstEvent, auto |-> FALSE, source |-> NoId, sourceType |-> \"\", payload |-> FirstPayload] >>
+  /\\ queue = << [target |-> 0, evt |-> FirstEvent, eff |-> NoId, auto |-> FALSE, source |-> NoId, sourceType |-> \"\", payload |-> FirstPayload] >>
   /\\ effects = <<>>
   /\\ bad = FALSE
   /\\ fired = [x \\in {} |-> 0]
@@ -754,9 +828,9 @@ WellFormed ==
   /\\ \\A j \\in DOMAIN queue :
        LET q == queue[j] IN
        \\/ /\\ q.source = NoId /\\ q.sourceType = \"\"
-          /\\ \\/ (q.evt = FirstEvent /\\ q.target = 0 /\\ nodes[0].state = InitialOf(RootType))
-             \\/ \\E e \\in DOMAIN effects : effects[e].owner = q.target /\\ EffectEvent(effects[e], q.evt)
-       \\/ /\\ q.source \\in DOMAIN nodes /\\ q.sourceType = nodes[q.source].type
+          /\\ \\/ (q.evt = FirstEvent /\\ q.target = 0 /\\ nodes[0].state = InitialOf(RootType) /\\ q.eff = NoId)
+             \\/ (q.eff \\in DOMAIN effects /\\ effects[q.eff].owner = q.target /\\ EffectEvent(effects[q.eff], q.evt))
+       \\/ /\\ q.source \\in DOMAIN nodes /\\ q.sourceType = nodes[q.source].type /\\ q.eff = NoId
           /\\ (q.auto \\/ q.evt \\in EmitsOf(q.sourceType))
           /\\ (q.auto \\/ nodes[q.source].state \\in AfterEmitting(q.sourceType, q.evt))
           /\\ ((q.source = nodes[q.target].parent /\\ CreationCommand(q.sourceType, q.evt))
@@ -765,6 +839,20 @@ WellFormed ==
   /\\ \\A n \\in DOMAIN nodes : n /= 0 => nodes[nodes[n].parent].state \\in AfterCreating(nodes[nodes[n].parent].type, nodes[n].type)
   /\\ \\A j \\in DOMAIN effects : nodes[effects[j].owner].state \\in AfterEffect(nodes[effects[j].owner].type, effects[j].spec)
   /\\ \\A j \\in DOMAIN effects : effects[j].spec \\in EffectsOf(nodes[effects[j].owner].type)
+  /\\ \\A j \\in DOMAIN effects : effects[j].status = \"LOST\" => AllowDrop
+  /\\ \\A j \\in DOMAIN effects : effects[j].status \\in Live => nodes[effects[j].owner].state \\in LiveOwnerStates(nodes[effects[j].owner].type, effects[j].spec)
+  \\* only the last effect of a specification a node requested can be pending: a retry follows the outcome
+  /\\ \\A e1, e2 \\in DOMAIN effects : (e1 < e2 /\\ effects[e1].owner = effects[e2].owner /\\ effects[e1].spec = effects[e2].spec) => ~Pending(e1)
+  \\* a node in a state where it awaits an effect has one pending
+  /\\ \\A n \\in DOMAIN nodes : \\A spec \\in EffectSpecs :
+       nodes[n].state \\in LiveOwnerStates(nodes[n].type, spec) => \\E e \\in DOMAIN effects : effects[e].owner = n /\\ effects[e].spec = spec /\\ Pending(e)
+  /\\ \\A j \\in DOMAIN queue : queue[j].eff = NoId \\/ queue[j].eff \\in DOMAIN effects
+  \\* an auto request is the node's own; a fresh child, still in its initial state, has its creation command queued
+  /\\ \\A j \\in DOMAIN queue : queue[j].auto => queue[j].source = queue[j].target
+  /\\ \\A n \\in DOMAIN nodes : (n /= 0 /\\ nodes[n].state = InitialOf(nodes[n].type) /\\ HasCreationCommand(nodes[nodes[n].parent].type))
+       => \\E j \\in DOMAIN queue : queue[j].target = n /\\ CreationCommand(nodes[nodes[n].parent].type, queue[j].evt)
+  /\\ \\A n \\in DOMAIN nodes : SelfEmitState(nodes[n].type, nodes[n].state) => \\E j \\in DOMAIN queue : queue[j].target = n
+  /\\ PokedWhenEnabled /\\ NoDeadNode
 TypeOK ==
   /\\ nodes = Gen(NodeBound)
   /\\ queue = Gen(QueueBound)
