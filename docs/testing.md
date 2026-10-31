@@ -266,6 +266,12 @@ order example (three) in 17 s, 11 min and 18 s. The framework's properties, no r
 children in allowed states, no quiet tree with a live root, and the examples' own hold in every
 reachable state of every input, under the abstraction above and for the bounded shapes the
 step check starts from, and the whole inductive invariant is generated from the definition.
+The bound is not a formality: a step check at bounds of three, given a 10 GB heap, found after
+68 minutes a shape the bound-two invariant admitted that needs three nodes, a batch in its
+fallback state with every transaction already screened and nothing queued, unreachable but
+not excluded, since the fallback rule could not tell which guarded path the batch had come
+from. Each node now carries the state it came from, a history variable the proof may read and
+the runtime need not keep, and the fallback rule is exact per entry; the proofs were rerun.
 It was not always so: the loop first produced six lemmas for SEPA, four of two structural
 shapes that are now derived, what a cover guard guarantees afterwards where it dominates and
 what a fallback state means, and two that turned out redundant with the other generated rules.

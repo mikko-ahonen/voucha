@@ -477,21 +477,23 @@
     (distinct (remove nil? (concat single grouped)))))
 
 (defn- fallback-rules
-  "What a fallback state means: an unguarded auto transition taken because a
-  cover guard before it failed leaves a child outside the counted states, or
-  the event that moves the last one is queued for the parent. Rules as
-  [parent-type state [[child-type counted-states] ...]], for states entered
-  only by such fallbacks."
+  "What a fallback state means, by the state it was entered from: an unguarded
+  auto transition from S was taken because every cover-guarded auto declared
+  before it from S failed, so for each such guard a child is outside its
+  counted states, or the event that moves the last one is queued for the
+  parent. Rules as [parent-type state from [[child-type counted-states] ...]],
+  for states entered only by such fallbacks."
   [specs]
-  (let [autos (filter :auto (:transitions specs))]
-    (for [[[nt st] into] (group-by (juxt :node-type :to) (remove #(= (:from %) (:to %)) (:transitions specs)))
-          :let [fallback (fn [t] (and (:auto t) (empty? (:requires t))
-                                      (seq (mapcat #(cover-guards specs %) (filter #(and (= (:node-type %) nt) (= (:from %) (:from t)) (:auto %)) autos)))))
-                guards (when (every? fallback into)
-                         (for [t into, g (mapcat #(cover-guards specs %) (filter #(and (= (:node-type %) nt) (= (:from %) (:from t)) (:auto %)) autos))]
-                           [(:child-type g) (sort (:states g))]))]
-          :when (seq guards)]
-      [nt st (distinct guards)])))
+  (let [ts (vec (:transitions specs))
+        idx (into {} (map-indexed (fn [i t] [t i]) ts))
+        guards-before (fn [t] (for [g ts :when (and (:auto g) (= (:node-type g) (:node-type t)) (= (:from g) (:from t)) (< (idx g) (idx t)))
+                                    c (cover-guards specs g)]
+                                [(:child-type c) (sort (:states c))]))
+        fallback? (fn [t] (and (:auto t) (empty? (:requires t)) (seq (guards-before t))))]
+    (for [[[nt st] into] (group-by (juxt :node-type :to) (remove #(= (:from %) (:to %)) ts))
+          :when (every? fallback? into)
+          t into]
+      [nt st (:from t) (distinct (guards-before t))])))
 
 (defn- tables [specs]
   (let [nts (sort-by key (:node-types specs))
@@ -622,6 +624,12 @@
                            :when (and (seq causes) (every? outcomes causes))]
                        (str "t = " (q nt) " /\\ ev = " (q ev) " -> " (tla-set (map q (sort causes)))))
                      "{}") "\n"
+            ;; the states a node can have come from: the sources of the transitions into its state
+            "\\* @type: (Str, Str) => Set(Str);\n"
+            "PrevOf(t, s) == "
+            (case-of (for [[[nt st] ts] (sort-by key (group-by (juxt :node-type :to) (:transitions specs)))]
+                       (str "t = " (q nt) " /\\ s = " (q st) " -> " (tla-set (map q (sort (set (map :from ts)))))))
+                     "{}") "\n"
             ;; a command sent only when creating the child: the first event the child sees
             "\\* @type: (Str) => Bool;\n"
             "HasCreationCommand(pt) == "
@@ -716,11 +724,22 @@
          (if (empty? rules) "  TRUE\n" (str (str/join "\n" rules) "\n")))
        "\\* What a fallback state means: a child the cover guard did not count, or the event that moves it queued.\n"
        "FallbackStates ==\n"
-       (let [rules (for [[nt st guards] (fallback-rules specs)]
-                     (str "  /\\ \\A n \\in DOMAIN nodes : (nodes[n].type = " (q nt) " /\\ nodes[n].state = " (q st) ") =>\n"
+       (let [rules (for [[nt st from guards] (fallback-rules specs)]
+                     (str "  /\\ \\A n \\in DOMAIN nodes : (nodes[n].type = " (q nt) " /\\ nodes[n].state = " (q st) " /\\ nodes[n].prev = " (q from) ") =>\n"
                           "       \\/ \\E j \\in DOMAIN queue : queue[j].target = n\n"
-                          (str/join "\n" (for [[ct cstates] guards]
-                                            (str "       \\/ \\E c \\in ChildrenIn(nodes, n) : nodes[c].type = " (q ct) " /\\ nodes[c].state \\notin " (tla-set (map q cstates)))))))]
+                          "       \\/ " (str/join "\n          /\\ " (for [[ct cstates] guards]
+                                                                   (str "(\\E c \\in ChildrenIn(nodes, n) : nodes[c].type = " (q ct) " /\\ nodes[c].state \\notin " (tla-set (map q cstates)) ")")))))]
+         (if (empty? rules) "  TRUE\n" (str (str/join "\n" rules) "\n")))
+       "\\* A state every entry into which creates a child of a type: such a child is there, not yet done,\n"
+       "\\* or the event by which it finished is still queued for the parent.\n"
+       "CreatedChildrenPresent ==\n"
+       (let [rules (for [[[nt st] incoming] (sort-by key (group-by (juxt :node-type :to) (remove #(= (:from %) (:to %)) (:transitions specs))))
+                         :let [common (reduce clojure.set/intersection (map (comp set :creates) incoming))]
+                         :when (and (seq incoming) (seq common))
+                         ct (sort common)]
+                     (str "  /\\ \\A n \\in DOMAIN nodes : (nodes[n].type = " (q nt) " /\\ nodes[n].state = " (q st) ") =>\n"
+                          "       \\E c \\in ChildrenIn(nodes, n) : nodes[c].type = " (q ct)
+                          " /\\ (~IsTerminal(nodes[c].type, nodes[c].state) \\/ \\E j \\in DOMAIN queue : queue[j].target = n /\\ queue[j].source = c)"))]
          (if (empty? rules) "  TRUE\n" (str (str/join "\n" rules) "\n")))
        "\\* The inductive form of NotDead: a node that is not done has an event queued or a live effect,\n"
        "\\* or an ancestor or a descendant has, since a node only ever waits on its line.\n"
@@ -734,7 +753,7 @@
 (defn- aliases [{:keys [data payload]}]
   (str "\\* @typeAlias: data = " (tla-type data) ";\n"
        "\\* @typeAlias: payload = " (tla-type payload) ";\n"
-       "\\* @typeAlias: node = { type: Str, state: Str, parent: Int, data: $data };\n"
+       "\\* @typeAlias: node = { type: Str, state: Str, prev: Str, parent: Int, data: $data };\n"
        "\\* @typeAlias: queued = { target: Int, evt: Str, eff: Int, auto: Bool, source: Int, sourceType: Str, payload: $payload };\n"
        "\\* @typeAlias: effect = { owner: Int, spec: Str, status: Str, timeout: Str };\n"
        "\\* @typeAlias: peffect = { spec: Str, timeout: Str };\n"
@@ -851,9 +870,9 @@ Commit(i, k, dst, terminal, counted, r, ntype) ==
       id == q.target
       n == nodes[id]
       rest == Remove(queue, i)
-      nodes1 == [nodes EXCEPT ![id] = [@ EXCEPT !.state = dst, !.data = r.data]]
+      nodes1 == [nodes EXCEPT ![id] = [@ EXCEPT !.state = dst, !.prev = n.state, !.data = r.data]]
       \\* @type: (Int -> $node, $child) => Int -> $node;
-      AddKid(ns, c) == ns @@ (c.id :> [type |-> c.type, state |-> InitialOf(c.type), parent |-> id, data |-> DefaultData])
+      AddKid(ns, c) == ns @@ (c.id :> [type |-> c.type, state |-> InitialOf(c.type), prev |-> \"\", parent |-> id, data |-> DefaultData])
       nodes2 == ApaFoldSet(AddKid, nodes1, r.children)
       \\* @type: ($effect) => $effect;
       Cancel(e) == IF e.owner = id /\\ e.status \\in Live THEN [e EXCEPT !.status = \"CANCELLED\"] ELSE e
@@ -920,7 +939,7 @@ EffectMove(i) ==
         \\/ AllowDrop /\\ Outcome(i, \"LOST\", e.timeout)
 
 Init ==
-  /\\ nodes = [x \\in {0} |-> [type |-> RootType, state |-> InitialOf(RootType), parent |-> NoId, data |-> DefaultData]]
+  /\\ nodes = [x \\in {0} |-> [type |-> RootType, state |-> InitialOf(RootType), prev |-> \"\", parent |-> NoId, data |-> DefaultData]]
   /\\ queue = << [target |-> 0, evt |-> FirstEvent, eff |-> NoId, auto |-> FALSE, source |-> NoId, sourceType |-> \"\", payload |-> FirstPayload] >>
   /\\ effects = <<>>
   /\\ bad = FALSE
@@ -1044,6 +1063,9 @@ WellFormed ==
   /\\ nodes[0].parent = NoId /\\ nodes[0].type = RootType
   /\\ \\A n \\in DOMAIN nodes : n >= 0 /\\ n < nextId /\\ nodes[n].type \\in Types /\\ IsState(nodes[n].type, nodes[n].state)
   /\\ \\A n \\in DOMAIN nodes : n /= 0 => (nodes[n].parent \\in DOMAIN nodes /\\ nodes[n].parent < n)
+  \\* a node came from nothing (created, still in its initial state) or from a state with a transition into its own
+  /\\ \\A n \\in DOMAIN nodes : (nodes[n].prev = \"\" /\\ nodes[n].state = InitialOf(nodes[n].type))
+                               \\/ nodes[n].prev \\in PrevOf(nodes[n].type, nodes[n].state)
   /\\ \\A j \\in DOMAIN queue : queue[j].target \\in DOMAIN nodes /\\ queue[j].evt \\in Events
   /\\ \\A j \\in DOMAIN effects : effects[j].owner \\in DOMAIN nodes /\\ effects[j].spec \\in EffectSpecs
                                /\\ effects[j].status \\in {\"CREATED\", \"DISPATCHED\", \"COMPLETED\", \"FAILED\", \"CANCELLED\", \"LOST\"}
@@ -1110,7 +1132,7 @@ WellFormed ==
        => \\E j \\in DOMAIN queue : queue[j].target = n /\\ CreationCommand(nodes[nodes[n].parent].type, queue[j].evt)
   /\\ \\A n \\in DOMAIN nodes : SelfEmitEvents(nodes[n].type, nodes[n].state) /= {} =>
        \\E j \\in DOMAIN queue : queue[j].target = n /\\ queue[j].evt \\in SelfEmitEvents(nodes[n].type, nodes[n].state)
-  /\\ PokedWhenEnabled /\\ NoDeadNode /\\ GuardClosures /\\ FallbackStates
+  /\\ PokedWhenEnabled /\\ NoDeadNode /\\ GuardClosures /\\ FallbackStates /\\ CreatedChildrenPresent
 TypeOK ==
   /\\ nodes = Gen(NodeBound)
   /\\ queue = Gen(QueueBound)

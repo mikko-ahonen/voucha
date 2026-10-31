@@ -254,6 +254,20 @@ to the code, because the code is the IR.
   cancel after screening. Measured, 2026-10-31: both examples pass the three checks with
   their business invariants and no lemmas, SEPA's step in 25 min, the order's in 11 min.
   Still out: SMT contracts over a plan; the P model injecting the outside world's events.
+- **K. The bound, and a history variable** -- 2026-10-31. The step check at bounds of three,
+  with a 10 GB heap under a 26 GB cap, ran 68 minutes and found a state the bound-two
+  invariant admits that needs three nodes: a batch in its fallback state whose transactions
+  are all screened, nothing queued, the file's auto request the only thing moving. Unreachable,
+  since the batch leaves the fallback state when the last screening result is routed to it,
+  but the fallback rule, generated as a disjunction over the two guarded entries, could not
+  say which entry had been taken. The typed node now carries `prev`, the state it came from
+  (set on every transition, empty for a fresh node, constrained to the sources of the
+  transitions into the current state), and the fallback rule is stated per entry: from S
+  because every cover-guarded auto declared before the fallback from S failed, so for each a
+  child is outside its counted states, or the parent has something queued. The lesson for
+  the paper: a proof at bound k is a proof only if no shape the invariant admits needs more
+  than k nodes, queued events or effects, and the bound has to be raised until the step
+  check stops finding them.
 
 ## 8. Risks and the answers to them
 
