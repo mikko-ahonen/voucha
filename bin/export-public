@@ -48,6 +48,10 @@ find "$dest" -name "*.swp" -delete
 # GitHub writes the custom domain as a root CNAME when Pages is configured;
 # carry it so a re-export does not look like the domain was removed.
 cp "$src/site/CNAME" "$dest/CNAME"
+# Pages builds from the branch root, so the landing page lives there too, and
+# .nojekyll keeps Jekyll from rendering the README over it.
+cp "$src"/site/index.html "$src"/site/style.css "$src"/site/*.svg "$src"/site/voucha-logo.png "$dest/"
+touch "$dest/.nojekyll"
 
 cat > "$dest/.gitignore" <<'GI'
 .cpcache/
