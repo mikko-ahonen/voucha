@@ -137,6 +137,37 @@ status index either way. The correlated subquery is not a factor for a spread ba
 case the index was made for, a backlog aimed at one node, is the T6 backlog scenario and is
 not re-measured here.
 
+**The round trips, one by one (S1 behind the pool).** Per event, with the kernel's own cost
+in parentheses where the statement answers a question the transaction already has:
+
+| per event | statement | where, and whether it has to be a round trip |
+|---|---|---|
+| 1.07 | claim: `event_log` with the per-node order probe, `SKIP LOCKED` | `drain!`, its own transaction, released at once and taken again below |
+| 1.00 | `event_log ... FOR UPDATE` by id | the kernel transaction's first statement, re-locking what the claim just released |
+| 1.04 | the tree row | per event; the tree's artifact is cached, the row is not |
+| 1.00 | `SELECT now()` | one clock reading; could ride on the event lock |
+| 2.23 | `state_node` by id | the target (resolve-target), then again in `fire-auto!`, and children |
+| 1.41 | the recursive ancestor chain | load-context, from the target up; the target itself was just read |
+| 0.95 | the parent `FOR SHARE` | load-context, a second read of a row the chain returned |
+| 1.23 | `UPDATE state_node` | the node, and the parent's counters |
+| 1.23 | checkpoint insert | one per transition, the parent's aggregation included |
+| 0.99 | emitted events insert | one statement per event emitted |
+| 0.88 | `UPDATE timeout_schedule` | `cancel-for-node!` on every transition, whether or not a timeout exists |
+| 1.00 | mark the event processed | the last statement |
+| 0.23 each | effect insert, outbox insert and update, attempt insert, parent `FOR UPDATE` | per effect, and per counter fold |
+
+Sixteen statements, of which about six answer nothing new: the second lock of the event, the
+clock, the tree row, the second read of the target, the parent re-read after the chain, and
+the timeout cancel where the definition says the state has no timeout. The claim being a
+separate transaction costs a transaction's fixed 1.25 ms as well. Folding the claim into the
+kernel transaction (claim one eligible event `FOR UPDATE SKIP LOCKED` and process it under
+that lock; a failure still rolls back one event's work and records the failure apart) and the
+five redundant reads into their neighbours takes an event from 16 round trips and two
+transactions to about 10 and one, keeping the one-event, one-transaction rule and the
+root-first locking order of design 54. On this host, at a third of a millisecond a round trip,
+that is a quarter of the event's cost; over a network link it is most of it. That is the
+first change to make, measured by S1 before and after.
+
 Not tested yet: contention (S3, S4), depth, the dispatcher tick, data and artifact size,
 warm-up, backlog recovery.
 
