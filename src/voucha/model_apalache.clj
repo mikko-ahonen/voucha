@@ -730,6 +730,23 @@
                           "       \\/ " (str/join "\n          /\\ " (for [[ct cstates] guards]
                                                                    (str "(\\E c \\in ChildrenIn(nodes, n) : nodes[c].type = " (q ct) " /\\ nodes[c].state \\notin " (tla-set (map q cstates)) ")")))))]
          (if (empty? rules) "  TRUE\n" (str (str/join "\n" rules) "\n")))
+       "\\* Once a transition that commands the children of a type has fired (its target visited), each child of\n"
+       "\\* that type has the command queued or has consumed it, unless more such children may be created later.\n"
+       "CommandedChildren ==\n"
+       (let [mine (fn [nt] (filter #(= nt (:node-type %)) (:transitions specs)))
+             rules (for [t (:transitions specs)
+                         :let [nt (:node-type t)]
+                         ev (distinct (:commands t))
+                         ct (sort (set (for [c (:transitions specs) :when (and (= ev (:on c)) (some #(some #{(:node-type c)} (:creates %)) (mine nt)))] (:node-type c))))
+                         ;; a child of the type created later without this command would not have it
+                         :let [creates-again? (some #(and (not= % t) (contains? (reach specs nt (:to t)) (:from %))
+                                                          (some #{ct} (:creates %)) (not (some #{ev} (:commands %))))
+                                                    (mine nt))]
+                         :when (not creates-again?)]
+                     (str "  /\\ \\A n \\in DOMAIN nodes : (nodes[n].type = " (q nt) " /\\ " (q (:to t)) " \\in nodes[n].visited) =>\n"
+                          "       \\A c \\in ChildrenIn(nodes, n) : nodes[c].type = " (q ct) " =>\n"
+                          "         (\\E j \\in DOMAIN queue : queue[j].target = c /\\ queue[j].evt = " (q ev) ") \\/ nodes[c].state \\in AfterConsumed(" (q ct) ", " (q ev) ")"))]
+         (if (empty? rules) "  TRUE\n" (str (str/join "\n" (distinct rules)) "\n")))
        "\\* A state every entry into which creates a child of a type: such a child is there, not yet done,\n"
        "\\* or the event by which it finished is still queued for the parent.\n"
        "CreatedChildrenPresent ==\n"
@@ -753,7 +770,7 @@
 (defn- aliases [{:keys [data payload]}]
   (str "\\* @typeAlias: data = " (tla-type data) ";\n"
        "\\* @typeAlias: payload = " (tla-type payload) ";\n"
-       "\\* @typeAlias: node = { type: Str, state: Str, prev: Str, parent: Int, data: $data };\n"
+       "\\* @typeAlias: node = { type: Str, state: Str, prev: Str, visited: Set(Str), parent: Int, data: $data };\n"
        "\\* @typeAlias: queued = { target: Int, evt: Str, eff: Int, auto: Bool, source: Int, sourceType: Str, payload: $payload };\n"
        "\\* @typeAlias: effect = { owner: Int, spec: Str, status: Str, timeout: Str };\n"
        "\\* @typeAlias: peffect = { spec: Str, timeout: Str };\n"
@@ -870,9 +887,9 @@ Commit(i, k, dst, terminal, counted, r, ntype) ==
       id == q.target
       n == nodes[id]
       rest == Remove(queue, i)
-      nodes1 == [nodes EXCEPT ![id] = [@ EXCEPT !.state = dst, !.prev = n.state, !.data = r.data]]
+      nodes1 == [nodes EXCEPT ![id] = [@ EXCEPT !.state = dst, !.prev = n.state, !.visited = @ \\cup {dst}, !.data = r.data]]
       \\* @type: (Int -> $node, $child) => Int -> $node;
-      AddKid(ns, c) == ns @@ (c.id :> [type |-> c.type, state |-> InitialOf(c.type), prev |-> \"\", parent |-> id, data |-> DefaultData])
+      AddKid(ns, c) == ns @@ (c.id :> [type |-> c.type, state |-> InitialOf(c.type), prev |-> \"\", visited |-> {InitialOf(c.type)}, parent |-> id, data |-> DefaultData])
       nodes2 == ApaFoldSet(AddKid, nodes1, r.children)
       \\* @type: ($effect) => $effect;
       Cancel(e) == IF e.owner = id /\\ e.status \\in Live THEN [e EXCEPT !.status = \"CANCELLED\"] ELSE e
@@ -939,7 +956,7 @@ EffectMove(i) ==
         \\/ AllowDrop /\\ Outcome(i, \"LOST\", e.timeout)
 
 Init ==
-  /\\ nodes = [x \\in {0} |-> [type |-> RootType, state |-> InitialOf(RootType), prev |-> \"\", parent |-> NoId, data |-> DefaultData]]
+  /\\ nodes = [x \\in {0} |-> [type |-> RootType, state |-> InitialOf(RootType), prev |-> \"\", visited |-> {InitialOf(RootType)}, parent |-> NoId, data |-> DefaultData]]
   /\\ queue = << [target |-> 0, evt |-> FirstEvent, eff |-> NoId, auto |-> FALSE, source |-> NoId, sourceType |-> \"\", payload |-> FirstPayload] >>
   /\\ effects = <<>>
   /\\ bad = FALSE
@@ -1063,6 +1080,9 @@ WellFormed ==
   /\\ nodes[0].parent = NoId /\\ nodes[0].type = RootType
   /\\ \\A n \\in DOMAIN nodes : n >= 0 /\\ n < nextId /\\ nodes[n].type \\in Types /\\ IsState(nodes[n].type, nodes[n].state)
   /\\ \\A n \\in DOMAIN nodes : n /= 0 => (nodes[n].parent \\in DOMAIN nodes /\\ nodes[n].parent < n)
+  \\* the states a node has visited: its initial one, its current one, states of its type
+  /\\ \\A n \\in DOMAIN nodes : nodes[n].state \\in nodes[n].visited /\\ InitialOf(nodes[n].type) \\in nodes[n].visited
+                               /\\ \\A s \\in nodes[n].visited : IsState(nodes[n].type, s)
   \\* a node came from nothing (created, still in its initial state) or from a state with a transition into its own
   /\\ \\A n \\in DOMAIN nodes : (nodes[n].prev = \"\" /\\ nodes[n].state = InitialOf(nodes[n].type))
                                \\/ nodes[n].prev \\in PrevOf(nodes[n].type, nodes[n].state)
@@ -1132,7 +1152,7 @@ WellFormed ==
        => \\E j \\in DOMAIN queue : queue[j].target = n /\\ CreationCommand(nodes[nodes[n].parent].type, queue[j].evt)
   /\\ \\A n \\in DOMAIN nodes : SelfEmitEvents(nodes[n].type, nodes[n].state) /= {} =>
        \\E j \\in DOMAIN queue : queue[j].target = n /\\ queue[j].evt \\in SelfEmitEvents(nodes[n].type, nodes[n].state)
-  /\\ PokedWhenEnabled /\\ NoDeadNode /\\ GuardClosures /\\ FallbackStates /\\ CreatedChildrenPresent
+  /\\ PokedWhenEnabled /\\ NoDeadNode /\\ GuardClosures /\\ FallbackStates /\\ CreatedChildrenPresent /\\ CommandedChildren
 TypeOK ==
   /\\ nodes = Gen(NodeBound)
   /\\ queue = Gen(QueueBound)
