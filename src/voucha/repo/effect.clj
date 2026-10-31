@@ -41,6 +41,8 @@
      :artifact-id (:artifact_id row)
      :status (:status row)
      :uncertainty-policy (:uncertainty_policy row)
+     :participant (:participant row)
+     :claimed-by (:claimed_by row)
      :idempotency-key (:idempotency_key row)
      :correlation-key (:correlation_key row)
      :external-request-id (:external_request_id row)
@@ -59,19 +61,19 @@
   existing row is returned instead."
   [conn {:keys [effect-instance-id tree-id owner-node-id effect-kind effect-name
                 effect-version artifact-id idempotency-key correlation-key
-                uncertainty-policy request-payload timeout-at]
+                uncertainty-policy participant request-payload timeout-at]
          :or {request-payload {} uncertainty-policy "manual"}}]
   (let [res (db/execute-one!
              conn
              ["INSERT INTO effect_instance
                 (effect_instance_id, tree_id, owner_node_id, effect_kind, effect_name,
-                 effect_version, artifact_id, status, uncertainty_policy, idempotency_key,
-                 correlation_key, request_payload, request_payload_hash, timeout_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 effect_version, artifact_id, status, uncertainty_policy, participant,
+                 idempotency_key, correlation_key, request_payload, request_payload_hash, timeout_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT (effect_name, effect_version, idempotency_key) DO NOTHING
                RETURNING effect_instance_id"
               effect-instance-id tree-id owner-node-id (name effect-kind) effect-name
-              effect-version artifact-id status-created (name uncertainty-policy)
+              effect-version artifact-id status-created (name uncertainty-policy) participant
               idempotency-key correlation-key
               (codec/->jsonb request-payload) (codec/content-hash request-payload)
               timeout-at])]
@@ -139,7 +141,9 @@
   "Claim effects ready for dispatch and move them to DISPATCHING in the same
   statement, so two workers cannot claim the same effect (design 64).
 
-  A DISPATCH_FAILED effect becomes dispatchable again once its backoff expires."
+  A DISPATCH_FAILED effect becomes dispatchable again once its backoff expires.
+  An effect with a participant is never claimed here: it waits for
+  `voucha.claim_effects` (docs/design/sql-interface.md §3)."
   [conn now n]
   (mapv ->effect
         (db/execute!
@@ -147,7 +151,8 @@
          ["UPDATE effect_instance SET status = ?, updated_at = now()
             WHERE effect_instance_id IN (
               SELECT effect_instance_id FROM effect_instance
-               WHERE (status = ?
+               WHERE participant IS NULL
+                 AND (status = ?
                       OR (status = ? AND next_attempt_at IS NOT NULL AND next_attempt_at <= ?))
                ORDER BY created_at
                LIMIT ?
@@ -402,3 +407,30 @@
      (some-> (:completion-payload extra) codec/->jsonb)
      (some-> (:failure-payload extra) codec/->jsonb)
      effect-instance-id])))
+
+;; --- participant reports (docs/design/sql-interface.md §3) ------------------------------
+;;
+;; A participant records its outcome with `voucha.report_outcome`, in the
+;; transaction that did the work. The dispatcher applies pending reports on its
+;; turn, so the lifecycle has one implementation.
+
+(defn claim-reports!
+  "Pending participant reports, oldest first, locked for this dispatcher's
+  transaction; another dispatcher skips them."
+  [conn n]
+  (mapv (fn [row]
+          {:report-id (:report_id row)
+           :effect-instance-id (:effect_instance_id row)
+           :participant (:participant row)
+           :outcome (keyword (:outcome row))
+           :payload (codec/<-jsonb (:payload row))
+           :external-request-id (:external_request_id row)})
+        (db/execute! conn ["SELECT * FROM effect_report WHERE status = 'PENDING'
+                             ORDER BY reported_at, report_id LIMIT ? FOR UPDATE SKIP LOCKED" n])))
+
+(defn settle-report!
+  "Mark a report applied, or superseded when the effect had already gone
+  terminal and the report could not move it; the note says which."
+  [conn report-id status note]
+  (db/execute-one! conn ["UPDATE effect_report SET status = ?, note = ?, applied_at = now() WHERE report_id = ?"
+                         status note report-id]))

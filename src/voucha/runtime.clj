@@ -29,6 +29,7 @@
         after (kernel/drain! ds rt)]
     {:events (into before after)
      :effects (:dispatched world)
+     :reports (:reports world)
      :timeouts (:timeouts world)}))
 
 (defn settle!
@@ -40,7 +41,7 @@
      (if (>= n max-steps)
        (throw (ex-info "Runtime did not settle" {:type ::no-convergence :steps n}))
        (let [r (step! ds rt)]
-         (if (and (empty? (:events r)) (empty? (:effects r)) (zero? (:timeouts r)))
+         (if (and (empty? (:events r)) (empty? (:effects r)) (zero? (:timeouts r)) (zero? (:reports r 0)))
            acc
            (recur (inc n) (conj acc r))))))))
 

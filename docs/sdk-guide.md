@@ -481,7 +481,9 @@ static final String LINE = record("item-id", STR, "sku", STR, "qty", INT, "price
 `EffectSpec.external(name)` and `EffectSpec.store(name, adapter)` default to version `v1`, an
 idempotency key of tree and node, and the retry-safe policy; `query(statusQuery)` and
 `manual()` change the policy, `idempotencyKey(...)` the key, and `onDispatch`, `onAck`,
-`onCompletion`, `onFailure` and `completionTimeout` the outcome events.
+`onCompletion`, `onFailure` and `completionTimeout` the outcome events. `participant("sql")`
+hands the effect to whoever claims it through the [SQL interface](reference/sql-interface.md)
+instead of an adapter.
 
 A transition:
 

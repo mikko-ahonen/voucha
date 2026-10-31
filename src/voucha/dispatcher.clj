@@ -340,6 +340,28 @@
                                    :external-request-id (:external-request-id e)
                                    :payload payload})))))
 
+(defn apply-reports!
+  "Apply the outcomes participants reported through the SQL interface (design:
+  sql-interface.md §3). A report takes the path a callback takes: the effect
+  moves to its outcome status and the owner node receives the event the
+  definition names. A report on an effect that has since gone terminal -- its
+  owner failed and the cancellation resolved it -- is kept and marked
+  superseded; the cancellation already flagged the effect."
+  ([ds runtime] (apply-reports! ds runtime (get-in runtime [:dispatcher :batch-size] 50)))
+  ([ds runtime n]
+   (db/in-tx [tx ds]
+     (let [reports (effect/claim-reports! tx n)]
+       (doseq [{:keys [report-id effect-instance-id outcome payload external-request-id]} reports]
+         (let [e (effect/fetch tx effect-instance-id)
+               spec (compiler/effect-spec (specs-for tx e) (:effect-name e))
+               applied (apply-outcome! tx spec e {:outcome outcome
+                                                  :external-request-id external-request-id
+                                                  :payload payload})]
+           (if (= :already-terminal applied)
+             (effect/settle-report! tx report-id "SUPERSEDED" (str "effect was already " (:status e)))
+             (effect/settle-report! tx report-id "APPLIED" nil))))
+       (count reports)))))
+
 (defn drain-outbox!
   "Mark outbox rows dispatched. The outbox exists so that 'an effect was created'
   is observable outside the kernel transaction without polling effect_instance.
@@ -411,6 +433,7 @@
   drain the outbox."
   [ds runtime]
   {:reclaimed (reclaim-stranded! ds runtime)
+   :reports (apply-reports! ds runtime)
    :dispatched (dispatch-once! ds runtime)
    :timeouts (fire-due-timeouts! ds)
    :effect-timeouts (fire-effect-timeouts! ds)

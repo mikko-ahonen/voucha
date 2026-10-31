@@ -28,6 +28,13 @@
   effect under a terminal node, no effect stranded in DISPATCHING, event/checkpoint agreement, single
   dispatch for query/manual effects, unique idempotency keys, no stale events, replay fidelity -- each
   with a test proving it detects a hand-corrupted database.
+- The SQL interface (`docs/reference/sql-interface.md`): a schema `voucha` of functions and
+  views, so an application starts trees and submits events from inside its own transactions
+  (`voucha.create_tree`, `voucha.submit_event`, `voucha.intervene`), and a *participant* carries
+  out an effect declared `:participant :sql` by claiming it (`voucha.claim_effects`), doing the
+  work and reporting (`voucha.report_outcome`) in one transaction; the dispatcher applies the
+  reports as callbacks. Artifacts carry a JSON catalog for the functions; the order example's
+  warehouse runs as a participant in `voucha.example.order-participant`.
 - Idempotency keys may name request fields (`:idempotency-key [:tree-id :node-id :attempt]`), so a
   node re-issuing an effect in a retry cycle creates a distinct intent instead of silently reusing
   the failed one; the reference profile's retried effect (sanctions screening) carries the cycle

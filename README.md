@@ -118,7 +118,7 @@ first process.
 | [SDK guide](docs/sdk-guide.md) | Writing a process in Clojure or Java, task by task |
 | [Testing](docs/testing.md) | Harness, fakes, simulation, fault injection |
 | [Operator guide](docs/operator-guide.md) | Inspecting, intervening, restarting |
-| [Reference](docs/reference/) | Definition format, effect lifecycle, CLI, admin API |
+| [Reference](docs/reference/) | Definition format, effect lifecycle, CLI, admin API, SQL interface |
 | [Why](docs/intro.md) | The problem this solves and how it approaches it |
 
 Further reading: [lessons for hand-rolling a smaller state machine](docs/hand-rolled-state-machine.md).

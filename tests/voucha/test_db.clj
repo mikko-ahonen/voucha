@@ -18,7 +18,7 @@
 
 (def ^:private tables
   ["effect_write_log" "runtime_record" "timeout_schedule" "outbox"
-   "effect_attempt" "effect_instance" "event_log" "node_transition_log"
+   "effect_report" "effect_attempt" "effect_instance" "event_log" "node_transition_log"
    "state_node" "execution_tree" "execution_artifact"])
 
 (defn jdbc-url

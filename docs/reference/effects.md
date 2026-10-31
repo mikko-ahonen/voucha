@@ -80,6 +80,14 @@ cancelled from `DISPATCHING`, `DISPATCHED` or `ACKNOWLEDGED` may be held by the 
 it is closed with `requires-operator` set and its prior status recorded, and it is listed by
 `voucha.metrics/unresolved-external-work` until someone reconciles it.
 
+## Participants
+
+An effect declared with `:participant :sql` is not dispatched by an adapter. It waits in
+`CREATED` until a participant claims it with `voucha.claim_effects`, which moves it to
+`DISPATCHING` under a lease, does the work, and reports with `voucha.report_outcome` in the same
+transaction. The dispatcher applies the report as it would a callback. See the
+[SQL interface](sql-interface.md).
+
 ## Store effects
 
 A store effect is a write to a database outside the kernel's tables, performed by a

@@ -47,6 +47,7 @@ A map from effect name to its specification.
 | `:failure-event` | no | delivered when the adapter reports `:failed` |
 | `:completion-timeout-ms` | with `:timeout-event` | how long an acknowledged or dispatched effect may stay unfinished |
 | `:timeout-event` | with `:completion-timeout-ms` | delivered when that elapses |
+| `:participant` | no | `:sql`: carried out by whoever claims it through the [SQL interface](sql-interface.md), not by an adapter; external, and not `:query` |
 
 An idempotency key names fields of the effect's context, `:tree-id` and `:node-id`, and fields
 of the request the handler passed to `plan/call`. `[:tree-id :node-id]` is one intent per node;
@@ -299,6 +300,7 @@ most cases the fixes to choose from.
 | `:invalid-effect-completion-mapping` | a transition awaits an event none of its effects can produce |
 | `:missing-effect-version`, `:missing-idempotency-key`, `:missing-correlation-key`, `:missing-uncertainty-policy`, `:missing-status-query`, `:store-effect-missing-adapter` | an effect spec lacks a required key |
 | `:invalid-timeout-policy` | a timeout with no event, no duration, or an undeclared event |
+| `:invalid-participant` | a `:participant` other than `:sql`, on a store effect, or with the `:query` policy |
 | `:unreachable-state` | no transition leads to the state |
 | `:dead-end-state` | no terminal state can be reached from the state |
 | `:unrouted-effect-outcome` | an effect outcome no reachable transition consumes |

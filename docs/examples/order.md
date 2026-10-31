@@ -66,6 +66,11 @@ the example's own migrations (`resources/example/order/migrations`):
 | payment provider | `payment.charge` | writes an `example_payment` per attempt, keyed by the idempotency key the platform sends; declines when the order would exceed the customer's credit limit; answers a status query from the same row |
 | carrier | `shipping.dispatch` | writes an `example_shipment` with a tracking number, once per order |
 
+The warehouse can also run as a participant through the [SQL interface](../reference/sql-interface.md)
+instead of as an adapter: `voucha.example.order-participant` claims the inventory effects with
+`voucha.claim_effects`, writes the same rows, and reports with `voucha.report_outcome`, in one
+transaction per effect.
+
 The catalogue has eight products, two of them scarce, and five customers, one with a credit
 limit low enough to be declined. Generated orders over them exercise every path: most
 complete and ship, some are cancelled for stock, some for credit, and every cancellation puts

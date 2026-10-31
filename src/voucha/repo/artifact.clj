@@ -3,16 +3,33 @@
   (:require [voucha.codec :as codec]
             [voucha.db :as db]))
 
+(defn catalog
+  "What the SQL interface's functions need to know of an artifact, as plain JSON
+  (docs/design/sql-interface.md §5): the event names, each node type's initial
+  state, and each effect's participant and outcome events. The specs themselves
+  stay EDN, which the worker reads and SQL cannot."
+  [specs]
+  {:events (vec (sort (:events specs)))
+   :node-types (into {} (map (fn [[nt spec]] [nt {:initial-state (:initial-state spec)}])) (:node-types specs))
+   :effects (into {} (map (fn [[n spec]]
+                            [n (cond-> {:completion-event (:completion-event spec)
+                                        :failure-event (:failure-event spec)}
+                                 (:participant spec) (assoc :participant (name (:participant spec))))]))
+                  (:effects specs))})
+
 (defn insert!
   "Store a compiled artifact. Idempotent: the artifact_id is its content hash,
-  so re-storing identical specs is a no-op."
+  so re-storing identical specs is a no-op, except that an artifact stored
+  before the catalog column existed receives its catalog."
   [conn {:keys [artifact-id profile-name profile-version specs]}]
   (db/execute-one!
    conn
-   ["INSERT INTO execution_artifact (artifact_id, profile_name, profile_version, specs)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT (artifact_id) DO NOTHING"
-    artifact-id profile-name profile-version (codec/canonical-edn specs)])
+   ["INSERT INTO execution_artifact (artifact_id, profile_name, profile_version, specs, catalog)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT (artifact_id) DO UPDATE SET catalog = EXCLUDED.catalog
+     WHERE execution_artifact.catalog IS NULL"
+    artifact-id profile-name profile-version (codec/canonical-edn specs)
+    (codec/->jsonb (catalog specs))])
   artifact-id)
 
 ;; Fetched artifacts by id. An artifact is immutable and content-addressed -- its id

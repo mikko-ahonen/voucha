@@ -167,6 +167,7 @@
              :idempotency-key (str effect ":" (:version spec) ":" idem)
              :correlation-key (str (get ctx (:correlation-key spec)))
              :uncertainty-policy (:uncertainty-policy spec)
+             :participant (some-> (:participant spec) name)
              :request-payload request}
       ;; The deadline is the effect's own, not the transition's: it must outlive
       ;; the state that armed it, because acknowledgement moves the node on while

@@ -102,7 +102,8 @@
                 (update :uncertainty-policy keyword)
                 (update :idempotency-key #(mapv keyword %))
                 (update :correlation-key keyword))
-      (:completion-timeout-ms m) (update :completion-timeout-ms long))))
+      (:completion-timeout-ms m) (update :completion-timeout-ms long)
+      (:participant m) (update :participant keyword))))
 
 (defn profile-definition
   "Run a Java ProcessProfile and return its definition fragment as Clojure data.

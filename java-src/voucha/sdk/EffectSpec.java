@@ -63,6 +63,12 @@ public final class EffectSpec {
     /** An unknown outcome waits for an operator. */
     public EffectSpec manual() { spec.put("uncertainty-policy", "manual"); spec.remove("status-query"); return this; }
 
+    /**
+     * Carried out by a participant that claims it through the SQL interface
+     * ({@code voucha.claim_effects}), not by an adapter. The only kind is {@code "sql"}.
+     */
+    public EffectSpec participant(String kind) { spec.put("participant", kind); return this; }
+
     public EffectSpec onDispatch(String event)   { spec.put("dispatch-event", event); return this; }
     public EffectSpec onAck(String event)        { spec.put("ack-event", event); return this; }
     public EffectSpec onCompletion(String event) { spec.put("completion-event", event); return this; }

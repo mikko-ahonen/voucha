@@ -410,5 +410,5 @@
 (deftest run-once-is-safe-to-call-with-nothing-to-do
   (let [rt (runtime {})]
     (new-tree!)
-    (is (= {:reclaimed 0 :dispatched [] :timeouts 0 :effect-timeouts 0 :outbox 0}
+    (is (= {:reclaimed 0 :reports 0 :dispatched [] :timeouts 0 :effect-timeouts 0 :outbox 0}
            (dispatcher/run-once! *ds* rt)))))

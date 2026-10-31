@@ -483,7 +483,7 @@
     (reduce
      (fn [errors [name* {:keys [version kind idempotency-key correlation-key uncertainty-policy
                                 adapter completion-event dispatch-event status-query
-                                completion-timeout-ms timeout-event]}]]
+                                completion-timeout-ms timeout-event participant]}]]
        (let [errors (if version errors
                         (err errors :missing-effect-version
                              (format "Effect %s declares no :version. Execution is version pinned." name*)))
@@ -511,6 +511,26 @@
                       (err errors :store-effect-missing-adapter
                            (format "Store effect %s declares no :adapter." name*))
                       errors)
+             ;; A participant effect (docs/design/sql-interface.md §3) is carried
+             ;; out by whoever claims it through the SQL interface, not by an
+             ;; adapter: it is external, and nothing in the worker could query
+             ;; its status, so the policy is retry-safe or manual.
+             errors (cond
+                      (nil? participant) errors
+
+                      (not= :sql participant)
+                      (err errors :invalid-participant
+                           (format "Effect %s declares :participant %s; the only participant kind is :sql." name* (pr-str participant)))
+
+                      (not= :external kind)
+                      (err errors :invalid-participant
+                           (format "Effect %s declares a :participant but is not :kind :external." name*))
+
+                      (= :query uncertainty-policy)
+                      (err errors :invalid-participant
+                           (format "Effect %s declares a :participant with the :query uncertainty policy; no adapter could query it. Use :retry-safe or :manual." name*))
+
+                      :else errors)
              errors (if (and completion-event (not (contains? events completion-event)))
                       (err errors :unknown-event
                            (format "Effect %s declares completion event %s, which is not in :events." name* completion-event))

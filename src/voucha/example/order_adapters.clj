@@ -13,11 +13,12 @@
 
 ;; --- the warehouse -------------------------------------------------------------
 
-(defn- reserve!
-  "Reserve a line's stock. Deduplicates on the line: a reservation that exists
-  is the answer. Refuses, definitely, when the stock is short."
-  [ds {:keys [item-id sku qty] :as _request}]
-  (db/in-tx [tx ds]
+(defn reserve-in!
+  "Reserve a line's stock, in the caller's transaction. Deduplicates on the
+  line: a reservation that exists is the answer. Refuses, definitely, when the
+  stock is short."
+  [tx {:keys [item-id sku qty] :as _request}]
+  (do
     (if-let [existing (db/execute-one! tx ["SELECT reservation_id, status FROM example_reservation WHERE item_id = ?" item-id])]
       (if (= "RESERVED" (:status existing))
         {:outcome :completed :payload {:reservation (:reservation_id existing)}}
@@ -35,17 +36,21 @@
                                  reservation-id (subs item-id 0 (.lastIndexOf ^String item-id "-L")) item-id sku qty])
             {:outcome :completed :payload {:reservation reservation-id}}))))))
 
-(defn- release!
-  "Release everything the order holds and put the stock back. Releasing what
-  is already released is a no-op, so a retried release is harmless."
-  [ds {:keys [order-id] :as _request}]
-  (db/in-tx [tx ds]
+(defn release-in!
+  "Release everything the order holds and put the stock back, in the caller's
+  transaction. Releasing what is already released is a no-op, so a retried
+  release is harmless."
+  [tx {:keys [order-id] :as _request}]
+  (do
     (let [held (db/execute! tx ["SELECT reservation_id, sku, qty FROM example_reservation
                                  WHERE order_id = ? AND status = 'RESERVED' FOR UPDATE" order-id])]
       (doseq [{:keys [reservation_id sku qty]} held]
         (db/execute-one! tx ["UPDATE example_product SET stock = stock + ? WHERE sku = ?" qty sku])
         (db/execute-one! tx ["UPDATE example_reservation SET status = 'RELEASED' WHERE reservation_id = ?" reservation_id]))
       {:outcome :completed :payload {:released (count held)}})))
+
+(defn- reserve! [ds request] (db/in-tx [tx ds] (reserve-in! tx request)))
+(defn- release! [ds request] (db/in-tx [tx ds] (release-in! tx request)))
 
 (defn warehouse-reserve [ds]
   (reify adapter/EffectAdapter
