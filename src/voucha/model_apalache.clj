@@ -1082,7 +1082,10 @@ WellFormed ==
   /\\ \\A n \\in DOMAIN nodes : n /= 0 => (nodes[n].parent \\in DOMAIN nodes /\\ nodes[n].parent < n)
   \\* the states a node has visited: its initial one, its current one, states of its type
   /\\ \\A n \\in DOMAIN nodes : nodes[n].state \\in nodes[n].visited /\\ InitialOf(nodes[n].type) \\in nodes[n].visited
+                               /\\ (nodes[n].prev = \"\" \\/ nodes[n].prev \\in nodes[n].visited)
                                /\\ \\A s \\in nodes[n].visited : IsState(nodes[n].type, s)
+                                    \\* every visited state but the first was entered from a visited state
+                                    /\\ (s = InitialOf(nodes[n].type) \\/ \\E p \\in nodes[n].visited : p \\in PrevOf(nodes[n].type, s))
   \\* a node came from nothing (created, still in its initial state) or from a state with a transition into its own
   /\\ \\A n \\in DOMAIN nodes : (nodes[n].prev = \"\" /\\ nodes[n].state = InitialOf(nodes[n].type))
                                \\/ nodes[n].prev \\in PrevOf(nodes[n].type, nodes[n].state)
