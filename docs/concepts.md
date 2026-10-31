@@ -162,6 +162,13 @@ and reason, so the log stays complete.
 | Inspection | `voucha.inspect`, `voucha.replay` | why-stuck, history, chain views, replay |
 | Testing | `voucha.harness`, `voucha.fake`, `voucha.simulate` | process tests, scripted fakes, simulation |
 | CLI | `voucha.cli` | the `voucha` command |
+| Database | the `voucha` schema | every read and write the runtime makes, as PL/pgSQL functions |
+
+The runtime never touches a table. Every access the kernel, the dispatcher and the tooling
+make is a `SECURITY DEFINER` function in the `voucha` schema, from the receipt-order claim of
+an event to the commit of a transition as one call, so the protocol lives in the database, a
+worker role needs `EXECUTE` and nothing else, and the same functions are the interface an
+application and a participant use from any language (`reference/sql-interface.md`).
 
 The kernel knows nothing about files, batches or payments. Everything domain-specific is in the
 definition and its handlers, and a test asserts that no kernel namespace mentions a node type by

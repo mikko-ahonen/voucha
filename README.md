@@ -29,8 +29,11 @@ as intents inside that transaction and executed after the transaction commits. W
 is unknown, effect's declared policy is used to decide how it is handled. No hand-written locking, 
 retrying, recovery, or audits.
 
-The runtime core is under 3K lines of Clojure, with another 3K for supporting code and tooling.
-PostgreSQL provides the log, the queue and the locking.
+The runtime core is about 5K lines of Clojure and 2K of PL/pgSQL. Every access the runtime
+makes to its tables is a function in the `voucha` schema, so the database holds the log, the
+queue, the locking and the permission system: the worker runs on `EXECUTE` alone, and an
+application starts trees and submits events from inside its own transactions. The generated
+models, the tooling and the SDKs are another 9K.
 
 ## Benefits
 
@@ -72,8 +75,17 @@ PostgreSQL provides the log, the queue and the locking.
 - **Testing built in.** A harness for process tests, scripted fakes for external systems, a
   simulator that explores interleavings without a database, an invariant oracle over the
   store, and generated models of the definition for the P checker and, as a TLA+
-  specification, for exhaustive checking with TLC and for proof by induction with Apalache,
-  the inductive invariant generated from the definition.
+  specification, for exhaustive checking with TLC and for proof by induction with Apalache.
+- **Proof from the definition.** The inductive invariant is generated from the definition,
+  not written: both examples are proven, with their business invariants, for every reachable
+  state of every input at the default bounds, with no hand-written lemma. The proof is not a
+  formality. A wider bound found a shape the invariant admitted that needs three nodes, now
+  excluded by a history variable the proof reads and the runtime need not keep; and the
+  order example's first proof found a real gap, a charge completing after an operator's
+  cancel, that no simulated or enumerated run had reached.
+- **SQL is the interface.** An application calls `voucha.submit_event` in the transaction
+  that writes its own rows, and a participant claims an effect, does the work and reports in
+  one transaction, from any language with a PostgreSQL driver. Roles are the authorisation.
 - **Business invariants.** What must hold of every tree beyond what the framework checks,
   stated once in the definition over its nodes and effects, checked by the simulator on every
   world and by the oracle on the rows: a payment that succeeds without its debit is found on
@@ -135,9 +147,9 @@ the example, simulate every interleaving of it, model-check it, and prove it.
 
 ## Status
 
-Experimental. The kernel, compiler, dispatchers, SDKs and tooling
-are implemented and have been comprehensively tested under crash, contention and fault injection,
-and the design is believed to be sound.
+Experimental. The kernel, compiler, dispatchers, SDKs and tooling are implemented and have
+been comprehensively tested under crash, contention and fault injection, and the two examples
+are proven at the default bounds against generated inductive invariants.
 
 It is an experiment, with a test suite and a simulator. Expect interfaces to change. Only
 PostgreSQL is supported.  No release has been published to a Maven repository; depend on it as a git 
