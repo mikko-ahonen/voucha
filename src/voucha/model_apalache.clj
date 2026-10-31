@@ -630,6 +630,14 @@
             (case-of (for [[[nt st] ts] (sort-by key (group-by (juxt :node-type :to) (:transitions specs)))]
                        (str "t = " (q nt) " /\\ s = " (q st) " -> " (tla-set (map q (sort (set (map :from ts)))))))
                      "{}") "\n"
+            ;; the states a node can go on to from a state, the state itself included: a
+            ;; node's trajectory is a path, so its current state is reachable from every
+            ;; state it has visited
+            "\\* @type: (Str, Str) => Set(Str);\n"
+            "ReachOf(t, s) == "
+            (case-of (for [[nt spec] (sort-by key (:node-types specs)), st (sort (:states spec))]
+                       (str "t = " (q nt) " /\\ s = " (q st) " -> " (tla-set (map q (sort (reach-except specs nt [st] []))))))
+                     "{}") "\n"
             ;; a command sent only when creating the child: the first event the child sees
             "\\* @type: (Str) => Bool;\n"
             "HasCreationCommand(pt) == "
@@ -1086,6 +1094,8 @@ WellFormed ==
                                /\\ \\A s \\in nodes[n].visited : IsState(nodes[n].type, s)
                                     \\* every visited state but the first was entered from a visited state
                                     /\\ (s = InitialOf(nodes[n].type) \\/ \\E p \\in nodes[n].visited : p \\in PrevOf(nodes[n].type, s))
+                                    \\* and the trajectory is a path: the current state lies ahead of every visited one
+                                    /\\ nodes[n].state \\in ReachOf(nodes[n].type, s)
   \\* a node came from nothing (created, still in its initial state) or from a state with a transition into its own
   /\\ \\A n \\in DOMAIN nodes : (nodes[n].prev = \"\" /\\ nodes[n].state = InitialOf(nodes[n].type))
                                \\/ nodes[n].prev \\in PrevOf(nodes[n].type, nodes[n].state)
