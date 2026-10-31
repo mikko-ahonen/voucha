@@ -156,6 +156,17 @@
   group form. The order example's induction found a charge completing after an operator's
   cancel, which neither the simulator nor TLC had reached; the example records it for a refund
   (`chargedAfterCancel`), with a test of the scenario.
+- The kernel's round trips: the claim is the kernel transaction's first statement
+  (`event/claim-one!`, one lock held until the transaction ends, instead of a claim released
+  and re-taken), the locking reads carry the tree's artifact and the clock, the auto
+  decisions after a transition read the rows the transaction wrote. About 12 statements per
+  event from 16, one transaction from two; the gate's throughput doubled to 228 events per second
+  and the budgets are raised. `kernel/process-locked!` processes an event already locked;
+  `process-event!` by id is unchanged for callers.
+- The claim-order index (`ix_event_log_claim_order` on `status, received_at, event_id`): the
+  claim against a backlog aimed at one node probed every candidate before returning the first,
+  113 ms at 5,000 pending and quadratic to drain; in the claim's own order it is one probe,
+  and the gate's backlog drain went from 262 to 772 events per second.
 - Performance tests that find the platform's bottlenecks (`docs/design/performance.md`,
   `dev/voucha/perf.clj`): statement accounting in `voucha.db` (every statement's class,
   table, text and time when `*accounting*` is bound), event latency from the rows, and the

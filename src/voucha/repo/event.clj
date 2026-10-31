@@ -5,7 +5,8 @@
   one whose processing keeps throwing -- is retried with backoff and then PARKED
   rather than dead-lettered elsewhere (decision D7): the node keeps its state,
   and an operator resolves it with an explicit retry or skip event."
-  (:require [voucha.codec :as codec]
+  (:require [clojure.string]
+            [voucha.codec :as codec]
             [voucha.db :as db]))
 
 (def status-received "RECEIVED")
@@ -31,6 +32,10 @@
      :status (:status row)
      :attempt-count (:attempt_count row)
      :last-error (:last_error row)
+     ;; carried by the locking reads, so the kernel transaction needs neither a tree
+     ;; fetch nor a clock reading of its own (docs/design/performance.md)
+     :tree-artifact-id (:tree_artifact_id row)
+     :now (:now row)
      :operator-id (:operator_id row)
      :operator-reason (:operator_reason row)
      :actor (:actor row)
@@ -70,8 +75,36 @@
   find the event already processed, rather than evaluating it against a node the
   first one has since moved."
   [conn event-id]
-  (->event (db/execute-one! conn ["SELECT * FROM event_log WHERE event_id = ? FOR UPDATE"
+  (->event (db/execute-one! conn ["SELECT e.*, t.artifact_id AS tree_artifact_id, now() AS now
+                                     FROM event_log e LEFT JOIN execution_tree t ON t.tree_id = e.tree_id
+                                    WHERE e.event_id = ? FOR UPDATE OF e"
                                   event-id])))
+
+(defn claim-one!
+  "Claim and lock the oldest eligible event in one statement, for the kernel
+  transaction that will process it: the lock is taken once and held until that
+  transaction ends, not taken by a claim, released, and taken again. The
+  eligibility rule is `claim-pending`'s. `except` names events this pass has
+  already failed and leaves for the next. Nil when nothing is eligible."
+  [conn except]
+  (let [except (vec except)
+        not-in (when (seq except) (str " AND e.event_id NOT IN (" (clojure.string/join ", " (repeat (count except) "?")) ")"))]
+    (->event
+     (db/execute-one!
+      conn
+      (into [(str "SELECT e.*, t.artifact_id AS tree_artifact_id, now() AS now
+                     FROM event_log e LEFT JOIN execution_tree t ON t.tree_id = e.tree_id
+                    WHERE e.status = ?" not-in "
+                      AND NOT EXISTS (SELECT 1 FROM event_log o
+                                       WHERE o.tree_id = e.tree_id
+                                         AND o.target_node_id = e.target_node_id
+                                         AND o.status = ?
+                                         AND (o.received_at, o.event_id) < (e.received_at, e.event_id))
+                    ORDER BY e.received_at, e.event_id
+                    LIMIT 1
+                    FOR UPDATE OF e SKIP LOCKED")
+             status-received]
+            (concat except [status-received]))))))
 
 (defn claim-pending
   "Claim up to `n` unprocessed events for this worker, skipping rows another

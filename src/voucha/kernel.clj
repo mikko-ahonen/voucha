@@ -302,7 +302,9 @@
                           :local-state (get-in specs [:node-types node-type :initial-state])
                           :local-data {:child-count 0 :counters {}}}))
 
-    ;; 3. leaving a state disarms the timeouts that state armed
+    ;; 3. leaving a state disarms the timeouts that state armed. Unconditional: the
+    ;;    contract is about whatever armed them, not only the artifact's own timed
+    ;;    transitions (a test or a tool may arm one), so the round trip stays.
     (when (not= to-state (:local-state node))
       (outbox/cancel-for-node! conn (:tree-id node) (:node-id node)))
 
@@ -377,7 +379,18 @@
      :to-state to-state
      :created-effects (mapv :effect-instance-id effects)
      :created-store-effects (mapv :effect-instance-id stores)
-     :created-children (mapv :node-id (:child p))}))
+     :created-children (mapv :node-id (:child p))
+     ;; the rows as this transaction left them, for the auto decisions that follow
+     ;; without reading them back
+     :node (assoc node :local-state to-state :local-data new-data
+                  :status (if terminal? node/status-terminal node/status-active)
+                  :lock-version (inc (or (:lock-version node) 0)))
+     :children (mapv (fn [{:keys [node-id node-type]}]
+                       {:tree-id (:tree-id node) :node-id node-id :parent-node-id (:node-id node)
+                        :node-type node-type :status node/status-active
+                        :local-state (get-in specs [:node-types node-type :initial-state])
+                        :local-data {:child-count 0 :counters {}}})
+                     (:child p))}))
 
 ;; --- event routing -----------------------------------------------------------
 
@@ -435,8 +448,8 @@
   when it is processed the rules are evaluated again, against whatever the
   counters say by then, so a decision that went stale while queued is simply
   re-taken. Only one such event is kept pending per node."
-  [conn specs tree-id node-id ev facts*]
-  (let [node (node/fetch conn tree-id node-id)]
+  [conn specs node ev facts*]
+  (let [{:keys [tree-id node-id]} node]
     (when-let [chosen (decide-auto conn specs node)]
       (when-not (event/pending-auto? conn tree-id node-id (:event-id ev))
         (event/insert! conn {:event-id (facts/next-id facts*)
@@ -452,6 +465,8 @@
 
 ;; --- public API --------------------------------------------------------------
 
+(declare process-locked!)
+
 (defn process-event!
   "Process one event inside one kernel transaction. Returns an outcome map.
 
@@ -461,17 +476,24 @@
     :ignored       nothing applied, and the route permits that
     :rejected      a rule forbade the transition; the reason is recorded
     :already-processed  another worker took this event first"
-  [conn {:keys [handlers] :as _runtime} event-id]
+  [conn runtime event-id]
+  (let [ev (event/lock! conn event-id)]
+    (when-not ev (throw (ex-info "Unknown event" {:type ::unknown-event :event-id event-id})))
+    (process-locked! conn runtime ev)))
+
+(defn process-locked!
+  "Process an event already locked for this transaction, as `event/lock!` or
+  `event/claim-one!` return it: with its tree's artifact and the transaction's
+  clock reading, so neither is read again (docs/design/performance.md)."
+  [conn {:keys [handlers] :as _runtime} ev]
   (binding [intercept/*provenance* (atom [])]
-   (let [ev (event/lock! conn event-id)
-        _ (when-not ev (throw (ex-info "Unknown event" {:type ::unknown-event :event-id event-id})))
-        tree* (tree/fetch conn (:tree-id ev))
-        _ (when-not tree* (throw (ex-info "Unknown tree" {:type ::unknown-tree :tree-id (:tree-id ev)})))
+   (let [event-id (:event-id ev)
+        _ (when-not (:tree-artifact-id ev) (throw (ex-info "Unknown tree" {:type ::unknown-tree :tree-id (:tree-id ev)})))
         ;; Execution is pinned: the tree's artifact governs, not the newest one (design 33).
-        specs (:specs (artifact/fetch conn (:artifact-id tree*)))
-        ev (assoc ev :artifact-id (:artifact-id tree*))
-        ;; One clock reading per kernel transaction, taken from the database.
-        tx-time (->instant (:now (db/execute-one! conn ["SELECT now() AS now"])))
+        specs (:specs (artifact/fetch conn (:tree-artifact-id ev)))
+        ev (assoc ev :artifact-id (:tree-artifact-id ev))
+        ;; One clock reading per kernel transaction, taken from the database with the lock.
+        tx-time (->instant (:now ev))
         facts* (facts/facts tx-time event-id)
         target (resolve-target conn specs ev)
         source-type (get-in ev [:payload :source-node-type])]
@@ -559,10 +581,11 @@
                                         {:type ::child-state-not-allowed})))
                     result (persist-plan! conn specs target (:parent ctx) ev facts* p read-set)
                     ;; The state just entered, and each child just created, may have
-                    ;; an auto transition whose rules now hold.
-                    _ (fire-auto! conn specs (:tree-id target) (:node-id target) ev facts*)
-                    _ (doseq [{:keys [node-id]} (:child p)]
-                        (fire-auto! conn specs (:tree-id target) node-id ev facts*))
+                    ;; an auto transition whose rules now hold; the rows are known
+                    ;; here as this transaction wrote them.
+                    _ (fire-auto! conn specs (:node result) ev facts*)
+                    _ (doseq [child (:children result)]
+                        (fire-auto! conn specs child ev facts*))
                     ;; Before-commit seam: everything is written but the transaction
                     ;; has not returned. Crashing here rolls the whole thing back.
                     ;; `:conn` is the transaction connection: an Observe hook may
@@ -608,27 +631,34 @@
   pass: retrying immediately would burn its whole attempt budget in a tight loop
   and park it, when the cause may be transient -- a sibling holding the parent's
   lock, say. It is left for the next pass, and parked only once its attempts are
-  exhausted across passes (decision D7)."
+  exhausted across passes (decision D7).
+
+  The claim and the processing are one transaction: the event is locked once,
+  by the claim, and held until the transaction ends (docs/design/performance.md)."
   [ds runtime]
   (loop [outcomes [] failed #{} guard 0]
     (when (> guard 100000)
       (throw (ex-info "Event drain did not converge" {:type ::drain-runaway})))
-    (let [pending (db/in-tx [tx ds]
-                    (mapv :event-id (event/claim-pending tx (inc (count failed)))))
-          event-id (first (remove failed pending))]
+    (let [claimed (atom nil)
+          outcome (try
+                    (db/in-tx [tx ds]
+                      (when-let [ev (event/claim-one! tx failed)]
+                        (reset! claimed (:event-id ev))
+                        (intercept/hit! :event/claimed {:event-id (:event-id ev)})
+                        (process-locked! tx runtime ev)))
+                    (catch Exception e
+                      (if-let [event-id @claimed]
+                        (do (db/in-tx [tx ds]
+                              (event/record-failure! tx event-id (ex-message e)
+                                                     (get-in runtime [:event :max-attempts] 5)))
+                            {:outcome :failed :error (ex-message e)})
+                        (throw e))))
+          event-id @claimed]
       (if (nil? event-id)
         outcomes
-        (let [_ (intercept/hit! :event/claimed {:event-id event-id})
-              outcome (try
-                        (db/in-tx [tx ds] (process-event! tx runtime event-id))
-                        (catch Exception e
-                          (db/in-tx [tx ds]
-                            (event/record-failure! tx event-id (ex-message e)
-                                                   (get-in runtime [:event :max-attempts] 5)))
-                          {:outcome :failed :error (ex-message e)}))]
-          (recur (conj outcomes (assoc outcome :event-id event-id))
-                 (cond-> failed (= :failed (:outcome outcome)) (conj event-id))
-                 (inc guard)))))))
+        (recur (conj outcomes (assoc outcome :event-id event-id))
+               (cond-> failed (= :failed (:outcome outcome)) (conj event-id))
+               (inc guard))))))
 
 ;; --- tree construction -------------------------------------------------------
 

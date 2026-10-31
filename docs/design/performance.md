@@ -168,6 +168,32 @@ root-first locking order of design 54. On this host, at a third of a millisecond
 that is a quarter of the event's cost; over a network link it is most of it. That is the
 first change to make, measured by S1 before and after.
 
+**After the fold (S1, same day).** The claim is the kernel transaction's first statement and
+carries the tree's artifact and the clock; the auto decisions read the rows the transaction
+wrote instead of reading them back. The timeout cancel on leaving a state stays unconditional:
+its contract is about whatever armed a timeout, not only the artifact's timed transitions,
+and a test that arms one directly showed the skip would have left it to fire. About 12
+statements per event, from 16.2; the small file settles in 816 ms,
+from 1089; latency p50 41 ms and p99 78 ms, from 52 and 117. The gate's throughput scenario
+went from 107 to 228 events per second, fan-out from 132 to 153, the backlog drain stayed at
+about 260, which says the drain is now bound by something other than round trips, the next
+thing to look at. The two reads that remain redundant, the target read before the chain and
+the parent re-read after it, are kept: the chain is read without locks and the lock must
+re-read the row as it stands, root first, which design 54 requires.
+
+**The backlog drain was quadratic (S2 for one node, the same day).** With the backlog aimed at
+one node, the claim cost 3 ms at 100 pending events, 25 at 1,000 and 113 at 5,000: linear per
+claim, quadratic to drain. The analysed plan said why. Ordered by the status index, which
+lacks the event id, the planner added an incremental sort on the event id and needed a second
+eligible row to close the sort group; but only one pending event per node is eligible, so the
+anti-join probed every candidate, 5,001 index probes per claim, before the first row came out.
+An index in the claim's full order, `(status, received_at, event_id)`, makes the scan the
+order and the limit stops at the first eligible row: 0.9 ms at 5,000 pending, the drain from
+148 to 678 events per second in the scenario and from 262 to 772 in the gate, fan-out from
+153 to 205. The oldest pending event in the table is always eligible, so a claim is one
+probe; a worker skipping an event another holds pays a probe per candidate it passes over,
+which S4 will measure.
+
 Not tested yet: contention (S3, S4), depth, the dispatcher tick, data and artifact size,
 warm-up, backlog recovery.
 
