@@ -133,8 +133,6 @@ first process.
 | [Reference](docs/reference/) | Definition format, effect lifecycle, CLI, admin API, SQL interface |
 | [Why](docs/intro.md) | The problem this solves and how it approaches it |
 
-Further reading: [lessons for hand-rolling a smaller state machine](docs/hand-rolled-state-machine.md).
-
 ## The examples
 
 | Example | Language | What it is |
