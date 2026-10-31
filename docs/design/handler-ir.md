@@ -251,8 +251,9 @@ to the code, because the code is the IR.
   which is what the induction had and the checkers lacked; on the order example TLC found an
   operator's cancel landing in states that had no answer to it, now a cancel path from the
   charged state and declared ignores where it is too late, and SEPA declares the same for a
-  cancel after screening. Still out: SMT contracts over a plan; the P model injecting the
-  outside world's events.
+  cancel after screening. Measured, 2026-10-31: both examples pass the three checks with
+  their business invariants and no lemmas, SEPA's step in 25 min, the order's in 11 min.
+  Still out: SMT contracts over a plan; the P model injecting the outside world's events.
 
 ## 8. Risks and the answers to them
 

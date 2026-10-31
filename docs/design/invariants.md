@@ -310,5 +310,7 @@ method outside the extractor's subset does.
    an operator `Inv_<name>` over the typed state, `:at-most-one` and `:exactly-one` as pair
    quantifiers, a data read as the scalar field, and `Properties` is their conjunction with
    the framework's, so the three checks cover them; a checkable property is named in a
-   comment and left out. Results: see the testing guide.
+   comment and left out. Results, 2026-10-31: both examples pass the three checks with their
+   provable properties and no lemmas, SEPA's five in a 25-minute step check, the order's
+   three in 11 minutes; none needed a lemma beyond the generated invariant.
 6. The examples' properties, and a test that each catches a planted defect.

@@ -106,6 +106,16 @@ bin/voucha prove voucha.example.order/app --root Order O1 --event OrderPlaced \
     --payload '{:customer "C-9" :items [{:item-id "O1-L1" :sku "A" :qty 2 :price 10}]}' --check --liveness
 ```
 
+And the proof for every order, by induction (about twelve minutes; see
+[testing.md](../testing.md)): the inductive invariant is generated from the definition, the
+schemas come from the Java builder, and the order's provable business invariants are among what
+is proven. The induction found this example's cancel-while-charging race before any run did.
+
+```bash
+bin/voucha prove voucha.example.order/app --root Order O1 --event OrderPlaced \
+    --payload '{:customer "C-9"}' --children Item=2 --inductive
+```
+
 Every interleaving of it, in memory:
 
 ```bash

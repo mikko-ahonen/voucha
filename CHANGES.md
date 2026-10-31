@@ -162,7 +162,8 @@
   example's late-charge race is found by the simulator with the earlier design.
 - Business invariants in the proof: the provable ones are part of the typed specification's
   `Properties`, so `voucha prove --inductive` proves them with the framework's, and the report
-  names them; a checkable one is left out and named.
+  names them; a checkable one is left out and named. Both examples prove with theirs and no
+  lemmas: SEPA's five in a 25-minute step check, the order's three in 11 minutes.
 - Business invariants in the models: the generated P model asserts them after every step and
   the TLC specification checks them as invariants, both classes, so `voucha model --check` and
   `voucha prove --check` report a violation with the schedule or the trace to it.

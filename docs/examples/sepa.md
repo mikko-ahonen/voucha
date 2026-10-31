@@ -75,8 +75,8 @@ bin/voucha prove voucha.example.batch/app --root File F1 --event FileReceived --
 ```
 
 And the proof for every file, by induction (about twenty minutes; see [testing.md](../testing.md)):
-the inductive invariant is generated from the definition, and this example needs no lemmas of
-its own.
+the inductive invariant is generated from the definition, this example needs no lemmas of its
+own, and its five business invariants are among what is proven.
 
 ```bash
 bin/voucha prove voucha.example.batch/app --root File F1 --event FileReceived --payload '{:name "f"}' \

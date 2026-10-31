@@ -259,10 +259,12 @@ is the inductive form of the no-dead-tree property. What is left for `--lemmas` 
 application's own: what its guards guarantee about the children, and what its fallback states
 mean.
 
-Where this stands, measured at the default bounds of two. SEPA: all three checks pass with no
-lemma file, the initial state in 26 s, the step in 20 min, the implication in 30 s. The
-properties, no rejection, children in allowed states, no quiet tree with a live root, hold in
-every reachable state of every file, under the abstraction above and for the bounded shapes the
+Where this stands, measured at the default bounds of two, 2026-10-31. Both examples pass all
+three checks with no lemma file and with their business invariants among the properties: SEPA
+(five properties) the initial state in 31 s, the step in 25 min, the implication in 35 s; the
+order example (three) in 17 s, 11 min and 18 s. The framework's properties, no rejection,
+children in allowed states, no quiet tree with a live root, and the examples' own hold in every
+reachable state of every input, under the abstraction above and for the bounded shapes the
 step check starts from, and the whole inductive invariant is generated from the definition.
 It was not always so: the loop first produced six lemmas for SEPA, four of two structural
 shapes that are now derived, what a cover guard guarantees afterwards where it dominates and
@@ -297,8 +299,11 @@ SEPA example declares five, the order example four; each has a test that a plant
 framework's properties cannot see is caught by its own property: an attempt that reports its
 debit done without requesting it is found by `success-only-after-debit` on the first world
 that pays it. The P model asserts them after every step and the TLC specification checks them
-as invariants, so `voucha model --check` and `voucha prove --check` cover them too; the typed
-specification and the proof do not yet.
+as invariants, so `voucha model --check` and `voucha prove --check` cover them too. The
+provable ones are part of what `voucha prove --inductive` proves: on both examples the three
+checks pass with them, so a payment never succeeds without its debit and an order never ships
+unpaid in any reachable state of any input, under the proof's stated bounds; the report names
+them, and names the checkable one it leaves to the other checkers.
 
 ## The invariant oracle
 
