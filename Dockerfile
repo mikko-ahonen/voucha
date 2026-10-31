@@ -33,6 +33,11 @@ RUN apt-get update && apt-get install --no-install-recommends -y \
 
 # ---- dev/Dockerfile.base.local (project-owned, spliced in by telamon: runs as
 # ---- root, after the system packages, before the dev user exists) ----
+# Graphviz, for `bin/render-diagrams`: the state diagrams in docs/diagrams/ and the
+# site, rendered with PlantUML over `dot`.
+RUN apt-get update && apt-get install --no-install-recommends -y graphviz \
+    && rm -rf /var/lib/apt/lists/*
+
 # The P language toolchain (https://p-org.github.io/P/), for checking the
 # models `voucha export-model` writes: `p compile`, `p check`. P is a .NET
 # global tool pinned to the .NET 8 SDK, from Microsoft's Ubuntu 22.04 feed; its
