@@ -6,12 +6,12 @@
 ;; conditions, with a generous tolerance: the gate exists to catch gross regressions,
 ;; not drift (drift is what the ledger's trend is for).
 ;;
-;; Known: the backlog-drain figure is extremely sensitive to JIT warm-up -- ~15 events/s
-;; cold in-suite, ~50 in a JVM that had already drained a few hundred events. The
-;; in-suite number is the one gated here; understanding the cold cost is a T6 profiling
-;; item (see the plan). Baselines from 2026-10-25, after the artifact cache.
-{:throughput-events-per-s {:budget 35  :tolerance 0.5 :unit :events-per-s}
- :fanout-events-per-s     {:budget 35  :tolerance 0.5 :unit :events-per-s}
- :backlog-events-per-s    {:budget 14  :tolerance 0.5 :unit :events-per-s}
- :invariant-check-ms      {:budget 40  :tolerance 0.5 :unit :ms}
- :replay-check-ms         {:budget 160 :tolerance 0.5 :unit :ms}}
+;; Baselines from 2026-10-31, after the harness was put behind the production pool: the
+;; embedded server's own datasource had opened a connection per transaction, 3 ms each,
+;; two per event, which the perf scenarios (docs/design/performance.md) found standing in
+;; for the kernel's cost; the 2026-10-25 baselines (36, 36, 14, 40, 160) measured that.
+{:throughput-events-per-s {:budget 100 :tolerance 0.5 :unit :events-per-s}
+ :fanout-events-per-s     {:budget 120 :tolerance 0.5 :unit :events-per-s}
+ :backlog-events-per-s    {:budget 240 :tolerance 0.5 :unit :events-per-s}
+ :invariant-check-ms      {:budget 30  :tolerance 0.5 :unit :ms}
+ :replay-check-ms         {:budget 110 :tolerance 0.5 :unit :ms}}

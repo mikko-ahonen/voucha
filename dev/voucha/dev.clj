@@ -11,6 +11,7 @@
   (:require [clojure.string :as str]
             [voucha.admin :as admin]
             [voucha.compiler :as compiler]
+            [voucha.db :as db]
             [voucha.fake :as fake]
             [voucha.migrate :as migrate]
             [voucha.repo.artifact :as artifact]
@@ -64,8 +65,8 @@
   `voucha inspect` and friends need in order to talk to this database."
   [{:keys [app port scenario seed] :or {port 8710}}]
   (let [pg (.start (EmbeddedPostgres/builder))
-        ds (.getPostgresDatabase ^EmbeddedPostgres pg)
         jdbc-url (.getJdbcUrl ^EmbeddedPostgres pg "postgres" "postgres")
+        ds (db/pool {:jdbc-url jdbc-url :max-pool-size 10})
         _ (migrate/migrate! ds)
         ;; an application may bring its own tables, data and adapters over this database
         _ (when-let [dir (:migrations app)] (migrate/migrate! ds dir))
@@ -93,6 +94,7 @@
      :stop (fn stop! []
              ((:stop server))
              (stop-workers)
+             (db/close-pool! ds)
              (.close ^EmbeddedPostgres pg))}))
 
 (defn banner

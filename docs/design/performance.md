@@ -1,6 +1,7 @@
 # Performance tests: finding the platform's bottlenecks
 
-Design, 2026-10-31. Status: proposed, not implemented.
+Design, 2026-10-31. Status: the instrumentation, S1, S1b and S2 implemented the same day
+(`dev/voucha/perf.clj`); first findings in section 8.
 
 ## 1. Purpose
 
@@ -112,3 +113,30 @@ rule and the locking order of design 54; none is justified before S1 to S4 have 
 4. S5 to S10.
 5. Budgets for the new figures that prove stable, into `budgets.edn`, so the gate keeps what
    the measurements won.
+
+## 8. Findings so far
+
+**The harness, not the kernel.** S1b, the transaction anatomy, put 4 ms of a 5.3 ms
+transaction outside its statements, and the pieces timed alone put 3.2 ms in the pool checkout
+and return. The benchmark harness and the test fixture took their datasource straight from the
+embedded PostgreSQL, which opens a connection per request; production goes through the Hikari
+pool. Behind the pool a checkout costs 0.02 ms, and the gate's scenarios moved from 37 to 107
+events per second end to end, 36 to 132 under fan-out, and 15 to 267 draining a backlog. The
+2026-10-25 baselines measured connection setup, two per event. The fixture, the dev server and
+the scaffold's generated test are behind the pool now, and the budgets are reset.
+
+**Event anatomy, behind the pool (S1).** 16.2 statements per event, 63% of elapsed time in
+statements, latency p50 52 ms and p99 117 ms over a small file settled in-process (the latency
+includes the driver's own pauses). No statement class stands out: reads of `state_node` 20%,
+of `event_log` 18%, the ancestor chain 12%, each under half a millisecond. The cost is the
+count of round trips, not any one of them, which is the first remedy of section 6.
+
+**Claim cost (S2).** Under a millisecond at 10³, 10⁴ and 10⁵ pending events for distinct
+nodes, with or without the pending-order index; the planner takes an incremental sort over the
+status index either way. The correlated subquery is not a factor for a spread backlog. The
+case the index was made for, a backlog aimed at one node, is the T6 backlog scenario and is
+not re-measured here.
+
+Not tested yet: contention (S3, S4), depth, the dispatcher tick, data and artifact size,
+warm-up, backlog recovery.
+

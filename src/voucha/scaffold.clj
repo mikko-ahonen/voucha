@@ -118,6 +118,7 @@
   \"The harness builds a tree in whatever state a test needs, sends an event, and
   asserts on the outcome (design 62). No mainframe, no queue, no clock.\"
   (:require [clojure.test :refer [deftest is use-fixtures]]
+            [voucha.db :as db]
             [voucha.harness :as harness]
             [voucha.migrate :as migrate]
             [%s.definition :as d])
@@ -127,9 +128,10 @@
 
 (defn with-db [f]
   (with-open [pg (.start (EmbeddedPostgres/builder))]
-    (let [ds (.getPostgresDatabase pg)]
-      (migrate/migrate! ds)
-      (binding [*ds* ds] (f)))))
+    (let [ds (db/pool {:jdbc-url (.getJdbcUrl pg \"postgres\" \"postgres\")})]
+      (try (migrate/migrate! ds)
+           (binding [*ds* ds] (f))
+           (finally (db/close-pool! ds))))))
 
 (use-fixtures :once with-db)
 

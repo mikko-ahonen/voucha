@@ -61,7 +61,7 @@
                 effect-version artifact-id idempotency-key correlation-key
                 uncertainty-policy request-payload timeout-at]
          :or {request-payload {} uncertainty-policy "manual"}}]
-  (let [res (jdbc/execute-one!
+  (let [res (db/execute-one!
              conn
              ["INSERT INTO effect_instance
                 (effect_instance_id, tree_id, owner_node_id, effect_kind, effect_name,
@@ -74,8 +74,7 @@
               effect-version artifact-id status-created (name uncertainty-policy)
               idempotency-key correlation-key
               (codec/->jsonb request-payload) (codec/content-hash request-payload)
-              timeout-at]
-             db/default-opts)]
+              timeout-at])]
     (or (:effect_instance_id res)
         ;; Idempotent re-creation: the original intent already exists.
         (:effect_instance_id
@@ -211,7 +210,7 @@
   "Apply an update to an effect only while it is non-terminal. Returns the number
   of rows changed: zero means a terminal effect refused the write."
   [conn sql params]
-  (-> (jdbc/execute-one! conn (into [(str sql not-terminal-clause)] params) db/default-opts)
+  (-> (db/execute-one! conn (into [(str sql not-terminal-clause)] params))
       :next.jdbc/update-count))
 
 (defn schedule-reconciliation!

@@ -107,7 +107,7 @@
   abort the kernel transaction rather than retry blindly, because the
   hierarchical context it validated against may also have changed."
   [conn {:keys [tree-id node-id local-state local-data status lock-version]}]
-  (let [res (jdbc/execute-one!
+  (let [res (db/execute-one!
              conn
              ["UPDATE state_node
                  SET local_state = ?, local_data = ?, status = ?,

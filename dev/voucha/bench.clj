@@ -186,11 +186,15 @@
 
 ;; --- entry points --------------------------------------------------------------------------------
 
-(defn with-embedded-db [f]
+(defn with-embedded-db
+  "An embedded PostgreSQL behind the same pool production uses. The embedded
+  server's own datasource opens a connection per request, 3 ms each on this
+  host, which the perf scenarios found standing in for the kernel's cost."
+  [f]
   (let [pg (.start (EmbeddedPostgres/builder))
-        ds (.getPostgresDatabase ^EmbeddedPostgres pg)]
+        ds (db/pool {:jdbc-url (.getJdbcUrl ^EmbeddedPostgres pg "postgres" "postgres") :max-pool-size 10})]
     (try (migrate/migrate! ds) (f ds)
-         (finally (.close ^EmbeddedPostgres pg)))))
+         (finally (db/close-pool! ds) (.close ^EmbeddedPostgres pg)))))
 
 (defn run!
   "Measure everything on a fresh embedded database. Returns results."

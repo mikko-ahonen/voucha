@@ -382,4 +382,8 @@ anything. If you change anything near the kernel transaction, this is the test t
 budgets in `docs/testing/budgets.edn`; `tests/voucha/budget_test.clj` fails the build when a
 measurement falls outside its budget. The ledger of past runs is in `docs/testing/results/`.
 The gate catches regressions; finding where the time goes is the performance test design in
-[design/performance.md](design/performance.md), ten scenarios each varying one parameter.
+[design/performance.md](design/performance.md), ten scenarios each varying one parameter, run
+with `clojure -X:dev voucha.perf/run! :scenario s1` (or `:all`). Its first finding was the
+harness: the embedded server's own datasource opened a connection per transaction, 3 ms each;
+behind the production pool, which the fixture and the benchmarks use now, the gate's numbers
+tripled or better and the budgets were reset.

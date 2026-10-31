@@ -156,9 +156,14 @@
   group form. The order example's induction found a charge completing after an operator's
   cancel, which neither the simulator nor TLC had reached; the example records it for a refund
   (`chargedAfterCancel`), with a test of the scenario.
-- Design: performance tests that find the platform's bottlenecks (`docs/design/performance.md`),
-  ten scenarios each varying one parameter, with the instrumentation they need and the
-  criteria fixed in advance. Not implemented.
+- Performance tests that find the platform's bottlenecks (`docs/design/performance.md`,
+  `dev/voucha/perf.clj`): statement accounting in `voucha.db` (every statement's class,
+  table, text and time when `*accounting*` is bound), event latency from the rows, and the
+  first scenarios, event anatomy, transaction anatomy and claim cost. First finding: the test
+  fixture and the benchmark harness used the embedded server's own datasource, a new
+  connection per transaction at 3 ms, two per event; behind the production pool the gate's
+  throughput tripled (107 events per second end to end, 267 draining a backlog) and the
+  budgets are reset. The dev server and the scaffold's generated test use the pool too.
 - The outside world's events: the simulator and the TLC specification inject an event nothing
   in the definition produces (`compiler/external-events`), once per node and event where the
   node's state handles it, so an operator's cancel at any moment is explored; the order
