@@ -381,3 +381,5 @@ anything. If you change anything near the kernel transaction, this is the test t
 `dev/voucha/bench.clj` measures throughput, fan-out, invariant checking and replay against the
 budgets in `docs/testing/budgets.edn`; `tests/voucha/budget_test.clj` fails the build when a
 measurement falls outside its budget. The ledger of past runs is in `docs/testing/results/`.
+The gate catches regressions; finding where the time goes is the performance test design in
+[design/performance.md](design/performance.md), ten scenarios each varying one parameter.

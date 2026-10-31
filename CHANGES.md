@@ -156,6 +156,9 @@
   group form. The order example's induction found a charge completing after an operator's
   cancel, which neither the simulator nor TLC had reached; the example records it for a refund
   (`chargedAfterCancel`), with a test of the scenario.
+- Design: performance tests that find the platform's bottlenecks (`docs/design/performance.md`),
+  ten scenarios each varying one parameter, with the instrumentation they need and the
+  criteria fixed in advance. Not implemented.
 - The outside world's events: the simulator and the TLC specification inject an event nothing
   in the definition produces (`compiler/external-events`), once per node and event where the
   node's state handles it, so an operator's cancel at any moment is explored; the order
