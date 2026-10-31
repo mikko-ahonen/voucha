@@ -68,11 +68,23 @@ column existed has none until it is stored again (`voucha compile`).
 
 ## Roles
 
-The functions are `SECURITY DEFINER` and the views are plain, so a deployment grants by role
-and never on the tables: a reader gets `SELECT` on the views; an application `EXECUTE` on
-`create_tree` and `submit_event`; an operator on `intervene`; each participant on
-`claim_effects`, `report_outcome` and `extend_lease`. The roles are the deployment's and are
-not created by the migrations.
+The functions are `SECURITY DEFINER`, `EXECUTE` on them is revoked from `PUBLIC`, and the
+views are plain, so a deployment grants by role and never on the tables: a reader gets
+`SELECT` on the views; an application `EXECUTE` on `create_tree` and `submit_event`; an
+operator on `intervene` and the `metrics_*` functions; each participant on `claim_effects`,
+`report_outcome` and `extend_lease`; and the worker process its whole surface with
+`SELECT voucha.grant_worker('<role>')`. The worker runs on that alone: it has no privilege on
+any table. The roles are the deployment's and are not created by the migrations.
+
+```sql
+CREATE ROLE voucha_worker LOGIN PASSWORD '...';
+SELECT voucha.grant_worker('voucha_worker');
+CREATE ROLE shop_app LOGIN PASSWORD '...';
+GRANT USAGE ON SCHEMA voucha TO shop_app;
+GRANT EXECUTE ON FUNCTION voucha.create_tree(TEXT, TEXT, TEXT, TEXT) TO shop_app;
+GRANT EXECUTE ON FUNCTION voucha.submit_event(TEXT, TEXT, TEXT, JSONB, TEXT, TEXT, TEXT) TO shop_app;
+GRANT SELECT ON ALL TABLES IN SCHEMA voucha TO shop_app;
+```
 
 ## Example
 

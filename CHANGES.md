@@ -28,6 +28,12 @@
   effect under a terminal node, no effect stranded in DISPATCHING, event/checkpoint agreement, single
   dispatch for query/manual effects, unique idempotency keys, no stale events, replay fidelity -- each
   with a test proving it detects a hand-corrupted database.
+- The internal API: the worker's whole access to the tables, every read and write of the
+  kernel, the dispatcher, the runtime and the operator reads, is a PL/pgSQL function in the
+  `voucha` schema, `SECURITY DEFINER` with `EXECUTE` revoked from `PUBLIC`. A worker role is
+  granted the surface with `voucha.grant_worker(role)` and has nothing on the tables; the
+  test suite runs the order example as such a role. The repository namespaces are one-line
+  callers; the invariant oracle keeps reading the tables itself.
 - Kernel procedures (`docs/design/kernel-procedures.md`): the kernel's protocol-bearing writes
   are functions in the `voucha` schema. `voucha.claim_event` is the receipt-order claim and
   `voucha.commit_transition` the whole persist step as one call, records in as JSON arrays per

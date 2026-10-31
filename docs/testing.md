@@ -311,6 +311,16 @@ checks pass with them, so a payment never succeeds without its debit and an orde
 unpaid in any reachable state of any input, under the proof's stated bounds; the report names
 them, and names the checkable one it leaves to the other checkers.
 
+## The worker's privileges
+
+The worker reaches the tables only through the functions of the `voucha` schema
+(`docs/reference/sql-interface.md`), and `tests/voucha/worker_role_test.clj` proves it: a role
+granted with `voucha.grant_worker` and nothing else runs the order example end to end, kernel,
+dispatcher and operator reads, while a plain `SELECT` on a table from the same connection is
+refused. Any direct table access that creeps into the worker fails this test with
+`permission denied`. The invariant oracle reads the tables itself, by design, and runs as the
+superuser.
+
 ## The invariant oracle
 
 `voucha.invariants/check-all` checks a database for things that must never be true: an

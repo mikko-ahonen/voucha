@@ -11,12 +11,8 @@
 (defn insert!
   [conn {:keys [tree-id artifact-id profile-name profile-version root-node-id status]
          :or {status status-active}}]
-  (db/execute-one!
-   conn
-   ["INSERT INTO execution_tree
-      (tree_id, artifact_id, profile_name, profile_version, root_node_id, status)
-     VALUES (?, ?, ?, ?, ?, ?)"
-    tree-id artifact-id profile-name profile-version root-node-id status])
+  (db/execute-one! conn ["SELECT voucha.tree_insert(?, ?, ?, ?, ?, ?)"
+                         tree-id artifact-id profile-name profile-version root-node-id status])
   tree-id)
 
 (defn- ->tree
@@ -31,14 +27,8 @@
 
 (defn fetch
   [conn tree-id]
-  (->tree (db/execute-one!
-           conn
-           ["SELECT tree_id, artifact_id, profile_name, profile_version, root_node_id, status
-             FROM execution_tree WHERE tree_id = ?" tree-id])))
+  (->tree (db/execute-one! conn ["SELECT * FROM voucha.tree_get(?)" tree-id])))
 
 (defn set-status!
   [conn tree-id status]
-  (db/execute-one!
-   conn
-   ["UPDATE execution_tree SET status = ?, updated_at = now() WHERE tree_id = ?"
-    status tree-id]))
+  (db/execute-one! conn ["SELECT voucha.tree_set_status(?, ?)" tree-id status]))

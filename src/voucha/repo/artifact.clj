@@ -22,14 +22,9 @@
   so re-storing identical specs is a no-op, except that an artifact stored
   before the catalog column existed receives its catalog."
   [conn {:keys [artifact-id profile-name profile-version specs]}]
-  (db/execute-one!
-   conn
-   ["INSERT INTO execution_artifact (artifact_id, profile_name, profile_version, specs, catalog)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT (artifact_id) DO UPDATE SET catalog = EXCLUDED.catalog
-     WHERE execution_artifact.catalog IS NULL"
-    artifact-id profile-name profile-version (codec/canonical-edn specs)
-    (codec/->jsonb (catalog specs))])
+  (db/execute-one! conn ["SELECT voucha.artifact_put(?, ?, ?, ?, ?)"
+                         artifact-id profile-name profile-version (codec/canonical-edn specs)
+                         (codec/->jsonb (catalog specs))])
   artifact-id)
 
 ;; Fetched artifacts by id. An artifact is immutable and content-addressed -- its id
@@ -42,10 +37,7 @@
 (defn fetch
   [conn artifact-id]
   (or (get @cache artifact-id)
-      (when-let [row (db/execute-one!
-                      conn
-                      ["SELECT artifact_id, profile_name, profile_version, specs
-                        FROM execution_artifact WHERE artifact_id = ?" artifact-id])]
+      (when-let [row (db/execute-one! conn ["SELECT * FROM voucha.artifact_get(?)" artifact-id])]
         (let [a {:artifact-id (:artifact_id row)
                  :profile-name (:profile_name row)
                  :profile-version (:profile_version row)

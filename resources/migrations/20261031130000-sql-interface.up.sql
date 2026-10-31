@@ -169,7 +169,7 @@ $$;
 CREATE FUNCTION voucha.claim_effects(
     p_effect_name TEXT,
     p_participant TEXT,
-    p_limit INT DEFAULT 1)
+    p_limit BIGINT DEFAULT 1)
 RETURNS TABLE (
     effect_instance_id TEXT,
     tree_id TEXT,

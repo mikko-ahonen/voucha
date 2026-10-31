@@ -91,13 +91,15 @@ cannot do without the initial state, asks for the artifact to be stored again.
 
 ## 6. Roles
 
-The schema is the contract; the grants are the authorisation. Four roles, created outside
+The schema is the contract; the grants are the authorisation. Five roles, created outside
 the migrations because they are the deployment's: a *reader* with `SELECT` on the views; an
 *application* role that may also `create_tree`, `submit_event`; an *operator* role that may
-`intervene`; and a *participant* role per participant that may `claim_effects`,
-`report_outcome` and `extend_lease`. The functions run with the invoker's rights over the
-underlying tables, which the roles do not have directly: `SECURITY DEFINER`, owned by the
-schema's owner, so a participant can claim through the function and nothing else.
+`intervene` and read the metrics functions; a *participant* role per participant that may
+`claim_effects`, `report_outcome` and `extend_lease`; and the *worker*, granted its whole
+surface by `voucha.grant_worker(role)` (`kernel-procedures.md` §4). Every function is
+`SECURITY DEFINER`, owned by the schema's owner, and `EXECUTE` is revoked from `PUBLIC`, so a
+role has exactly what it was granted and nothing on the tables: a participant can claim
+through the function and nothing else.
 
 ## 7. Versioning
 

@@ -6,9 +6,7 @@
   a query, not a counter kept in memory, so a freshly started process reports the
   same truth as one that has been up for a week."
   (:require [voucha.codec :as codec]
-            [voucha.db :as db]
-            [voucha.repo.effect :as effect]
-            [voucha.repo.event :as event]))
+            [voucha.db :as db]))
 
 (defn effect-backlog
   "Outstanding effects by status and name. A growing DISPATCH_FAILED count means
@@ -19,13 +17,7 @@
                  :status (:status r)
                  :count (:n r)
                  :oldest (:oldest r)})
-        (db/execute! conn
-                     (into ["SELECT effect_name, status, COUNT(*) AS n, MIN(created_at) AS oldest
-                              FROM effect_instance
-                             WHERE status NOT IN (?,?,?,?)
-                             GROUP BY effect_name, status
-                             ORDER BY n DESC"]
-                           (vec effect/terminal-statuses)))))
+        (db/execute! conn ["SELECT * FROM voucha.metrics_effect_backlog()"])))
 
 (defn uncertain-effects
   "Effects awaiting operator resolution: dispatched with an unknown outcome and a
@@ -36,11 +28,7 @@
                  :owner-node-id (:owner_node_id r)
                  :effect-name (:effect_name r)
                  :external-request-id (:external_request_id r)})
-        (db/execute! conn
-                     ["SELECT * FROM effect_instance
-                        WHERE status = ? AND next_attempt_at IS NULL
-                          AND failure_payload->>'requires-operator' = 'true'"
-                      effect/status-dispatch-failed])))
+        (db/execute! conn ["SELECT * FROM voucha.metrics_operator_effects('uncertain')"])))
 
 (defn unresolved-external-work
   "Work the external system may still hold, on effects the runtime has closed.
@@ -57,12 +45,7 @@
                  :status (:status r)
                  :external-request-id (:external_request_id r)
                  :prior-status (get (codec/<-jsonb (:failure_payload r)) :prior-status)})
-        (db/execute! conn
-                     (into ["SELECT * FROM effect_instance
-                              WHERE failure_payload->>'requires-operator' = 'true'
-                                AND status IN (?,?,?,?)
-                              ORDER BY updated_at"]
-                           (vec effect/terminal-statuses)))))
+        (db/execute! conn ["SELECT * FROM voucha.metrics_operator_effects('unresolved')"])))
 
 (defn parked-events
   [conn]
@@ -72,18 +55,15 @@
                  :event-type (:event_type r)
                  :attempt-count (:attempt_count r)
                  :last-error (:last_error r)})
-        (db/execute! conn ["SELECT * FROM event_log WHERE status = ? ORDER BY received_at"
-                           event/status-parked])))
+        (db/execute! conn ["SELECT * FROM voucha.metrics_parked_events()"])))
 
 (defn event-backlog
   [conn]
-  (:n (db/execute-one! conn ["SELECT COUNT(*) AS n FROM event_log WHERE status = ?"
-                             event/status-received])))
+  (:event_backlog (db/execute-one! conn ["SELECT * FROM voucha.metrics_counts()"])))
 
 (defn due-timeouts
   [conn]
-  (:n (db/execute-one! conn ["SELECT COUNT(*) AS n FROM timeout_schedule
-                              WHERE status = 'PENDING' AND fire_at <= now()"])))
+  (:due_timeouts (db/execute-one! conn ["SELECT * FROM voucha.metrics_counts()"])))
 
 (defn stalled-nodes
   "Non-terminal nodes that have not moved in `older-than-minutes`, with whatever
@@ -95,18 +75,7 @@
                  :local-state (:local_state r)
                  :idle-minutes (some-> (:idle_minutes r) double Math/round)
                  :outstanding-effects (:outstanding r)})
-        (db/execute!
-         conn
-         (into ["SELECT n.tree_id, n.node_id, n.node_type, n.local_state,
-                        EXTRACT(EPOCH FROM (now() - n.updated_at)) / 60 AS idle_minutes,
-                        (SELECT COUNT(*) FROM effect_instance e
-                          WHERE e.tree_id = n.tree_id AND e.owner_node_id = n.node_id
-                            AND e.status NOT IN (?,?,?,?)) AS outstanding
-                   FROM state_node n
-                  WHERE n.status = 'ACTIVE'
-                    AND n.updated_at < now() - (? * INTERVAL '1 minute')
-                  ORDER BY n.updated_at"]
-               (conj (vec effect/terminal-statuses) older-than-minutes)))))
+        (db/execute! conn ["SELECT * FROM voucha.metrics_stalled_nodes(?)" (bigdec older-than-minutes)])))
 
 (defn snapshot
   "One call an operator dashboard or health check can poll."

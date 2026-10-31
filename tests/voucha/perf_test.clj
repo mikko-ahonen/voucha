@@ -27,7 +27,7 @@
       (is (pos? (get-in summary [:total :n])))
       (is (every? #(and (keyword? (:class %)) (number? (:ms %))) records))
       (is (contains? tables "voucha.claim_event") "the claim")
-      (is (contains? tables "state_node") "the context reads")
+      (is (contains? tables "voucha.node_get") "the context reads")
       (is (contains? tables "voucha.commit_transition") "the node, the checkpoint and the effect, as one call")
       (is (some #(= :call (:class %)) records))
       (is (nil? db/*accounting*) "off again outside"))))

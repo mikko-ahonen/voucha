@@ -1,7 +1,7 @@
 # Kernel procedures: the kernel's writes as a database contract
 
-Design, 2026-10-31. Status: the kernel transaction is built (§6); the dispatcher's claims and
-the application functions' rerouting follow.
+Design, 2026-10-31. Status: built (§6). The worker's whole access to the tables is the
+function surface; the application functions' rerouting from the Clojure side follows.
 
 ## 1. Purpose
 
@@ -12,22 +12,52 @@ lives in the database and any kernel, this one or a later one in another languag
 by calling. It is future-proofing, not a second implementation: there is one kernel, and this
 is the contract it would have to be replaced against.
 
-The rule for what goes in: a function pins protocol. A plain read or a single-row update
-gains nothing from a function and would cost a migration every time it changes.
+What goes in: everything the worker does to the tables, reads included. The first cut put in
+only the writes that pin protocol, on the argument that a plain read gains nothing from a
+function. The argument that won is the permission system: when every access is a function,
+the worker's role is granted `EXECUTE` on the schema and nothing on the tables, the tables are
+private to the schema, and the surface is enumerable, which is what a second kernel, or an
+audit, needs. A read as a PL/pgSQL function costs what the query did, since its plan is
+cached. The cost is a migration when a read changes, accepted.
 
 ## 2. The functions
+
+The two that pin the kernel's protocol:
 
 | Function | Pins |
 |---|---|
 | `voucha.claim_event(except text[])` | the receipt-order claim: the oldest received event whose node has no older received event, locked for the transaction, skipping what another worker holds, with the tree's artifact and the transaction's clock reading |
 | `voucha.commit_transition(...)` | the persist step as one call: the node under its lock version, the children, the disarmed timeouts, the cancelled effects of a terminal node with their attempt rows, the effect intents with their idempotent insert and outbox rows, the armed timeout, the emitted events, the parent's counters, the checkpoints, and the event marked processed |
-| `voucha.claim_effects(...)` (next) | one claim for the dispatcher's dispatchable, reconcilable and stranded effects and the participant's, by mode |
-| `voucha.record_outcome(...)` (next) | the status move that refuses a terminal effect, the outcome event and the attempt row, for the dispatcher, the callback and the report pass |
-| `voucha.submit_event`, `voucha.create_tree` (next) | the application contract, called by the Clojure side too once they carry actor and claims |
+
+And the rest of the worker's surface, one function per repository operation, named by noun
+and verb: `event_lock`, `event_insert`, `event_mark`, `event_record_failure`, `event_parked`,
+`event_pending_auto`, `claim_events`; `tree_insert`, `tree_get`, `tree_set_status`,
+`tree_nodes`; `node_insert`, `node_get`, `node_lock(mode)`, `node_children`,
+`node_ancestors`, `node_child_state_counts`, `node_update`; `artifact_put`, `artifact_get`,
+`artifact_list`; `transition_append`, `transition_history`; `record_put`, `record_get`;
+`effect_insert`, `effect_get`, `effect_by_external_request_id`, `effect_by_correlation_key`,
+`effect_by_owner`, `effect_outstanding_count(subtree)`, `claim_effects_for_dispatch(mode)` for
+the dispatcher's four claims, `effect_set_status`, `effect_defer(how)` for retry, reconcile
+and park, `effect_record_attempt`, `effect_attempts`, `effect_write_logged`, `effect_writes`,
+`report_claim`, `report_settle`; `outbox_enqueue`, `outbox_claim`, `outbox_mark_dispatched`;
+`timeout_schedule`, `timeout_claim_due`, `timeout_mark_fired`, `timeout_cancel_for_node`; and
+the operator reads `metrics_effect_backlog`, `metrics_operator_effects(which)`,
+`metrics_parked_events`, `metrics_counts`, `metrics_stalled_nodes`.
+
+Where the same operation came in variants, the variants are one function with a mode: the
+dispatcher's dispatchable, reconcilable, stranded and timed-out claims; retry, reconcile and
+park; the row lock in share or update mode. A function that would have changed the row count
+of a single write returns it, so a terminal effect's refusal of a late outcome is still a
+zero. Whole-row reads return `SETOF <table>`, which needs no column list and follows the
+table.
 
 Everything that computes stays in the kernel: the handler, the constraints, the counters, the
-patches, the auto decisions, and every read. The repository namespaces become thin callers,
-and the test suite is unchanged because it tests through the kernel.
+patches, the auto decisions. The repository namespaces are thin callers; the row-to-map
+conversion stays in Clojure; the test suite is unchanged because it tests through the kernel.
+
+Deliberately not through the functions: the invariant oracle, which verifies what the kernel
+wrote and must not read through the kernel's own surface; the test fixtures and seeds; and
+the examples' own tables, which are the application's.
 
 ## 3. The shape of `commit_transition`
 
@@ -50,10 +80,19 @@ conditional insert after the call.
 
 ## 4. Rights and versioning
 
-The kernel's functions run with the caller's rights: the worker owns the tables. The
-application's functions are `SECURITY DEFINER` because their callers do not. Both live in
-migrations, replaced with `CREATE OR REPLACE` in a later migration when they change; the
-schema version is the contract version.
+Every function is `SECURITY DEFINER`, owned by the migrating role, and `EXECUTE` is revoked
+from `PUBLIC` on the schema, including by default for functions added later. A role therefore
+has exactly what it was granted. `voucha.grant_worker(role)` grants the worker's surface,
+every function but the application's and the participant's, and `USAGE` on the schema; the
+application, operator and participant grants are the SQL interface's (`sql-interface.md`
+§6). A worker role so granted has no privilege on any table, and
+`tests/voucha/worker_role_test.clj` runs the whole order example as one: any direct table
+access left in the worker fails there with permission denied.
+
+The functions live in migrations, replaced with `CREATE OR REPLACE` in a later migration when
+they change; the schema version is the contract version. PL/pgSQL throughout: a `SECURITY
+DEFINER` function is never inlined, and a SQL-language function that is not inlined is
+planned on every call.
 
 ## 5. Measurement
 
@@ -66,9 +105,11 @@ The findings are in `performance.md` §8 and the ledger has the row.
 
 ## 6. Built
 
-The migration `20261031140000-kernel-procedures` adds `claim_event` and `commit_transition`.
-`event/claim-one!` calls the first; the kernel's `persist-plan!` assembles the records and
-`repo.commit/commit!` calls the second. Statement accounting reports a function call as
+The migration `20261031140000-kernel-procedures` adds `claim_event` and `commit_transition`;
+`20261031150000-internal-api` adds the rest of the surface, the revocation from `PUBLIC` and
+`grant_worker`, and makes the kernel functions `SECURITY DEFINER`. `event/claim-one!` calls
+the first; the kernel's `persist-plan!` assembles the records and `repo.commit/commit!` calls
+the second; every other repository function is a one-line call. Statement accounting reports a function call as
 `[:call "voucha.<name>"]`. The kernel draws its deterministic ids in a fixed order that the
 reference model mirrors, and an emitted event's id decides its place among its siblings, so
 the assembly keeps the order the separate writes had; the conformance test is what catches a

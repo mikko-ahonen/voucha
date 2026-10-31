@@ -208,6 +208,13 @@ PL/pgSQL function its plan is cached and it costs what the query did. The reads 
 majority of the statements, the target and its ancestor chain above all, and are the next
 thing to fold.
 
+**Every access as a function (S1, the same day).** With the reads and the single-row writes
+also behind PL/pgSQL functions (kernel-procedures.md §2), the statement count and the cost
+per statement are unchanged: the ancestor chain 0.40 ms as a function against 0.39 as a
+query, the node read 0.32 against 0.30, the lock 0.34 against 0.30; 7.3 calls per event,
+p50 40 ms. A PL/pgSQL function's plan is cached per session, so a read through one costs the
+query plus a few microseconds of call overhead, which the pool's long-lived sessions amortise.
+
 Not tested yet: contention (S3, S4), depth, the dispatcher tick, data and artifact size,
 warm-up, backlog recovery.
 

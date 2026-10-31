@@ -116,7 +116,7 @@
 (defn tree-view
   [conn tree-id]
   (let [t (tree/fetch conn tree-id)
-        nodes (db/execute! conn ["SELECT node_id FROM state_node WHERE tree_id = ? ORDER BY node_id" tree-id])]
+        nodes (db/execute! conn ["SELECT node_id FROM voucha.tree_nodes(?)" tree-id])]
     {:tree-id tree-id
      :artifact-id (:artifact-id t)
      :profile {:name (:profile-name t) :version (:profile-version t)}
@@ -184,5 +184,4 @@
   (mapv (fn [r] {:profile-name (:profile_name r)
                  :profile-version (:profile_version r)
                  :artifact-id (:artifact_id r)})
-        (db/execute! conn ["SELECT artifact_id, profile_name, profile_version
-                            FROM execution_artifact ORDER BY created_at"])))
+        (db/execute! conn ["SELECT * FROM voucha.artifact_list()"])))

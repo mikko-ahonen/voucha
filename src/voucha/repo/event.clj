@@ -52,11 +52,7 @@
          :or {payload {} status status-received}}]
   (db/execute-one!
    conn
-   ["INSERT INTO event_log
-      (event_id, tree_id, target_node_id, event_type, artifact_id, correlation_key,
-       causation_id, payload, status, operator_id, operator_reason, actor, claims)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT (event_id) DO NOTHING"
+   ["SELECT voucha.event_insert(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     event-id tree-id target-node-id event-type artifact-id correlation-key
     causation-id (codec/->jsonb payload) status operator-id operator-reason
     actor (some-> claims codec/->jsonb)])
@@ -64,10 +60,11 @@
 
 (defn fetch
   [conn event-id]
-  (->event (db/execute-one! conn ["SELECT * FROM event_log WHERE event_id = ?" event-id])))
+  (->event (db/execute-one! conn ["SELECT * FROM voucha.event_get(?)" event-id])))
 
 (defn lock!
-  "Read an event under a row lock, for the transaction that will process it.
+  "Read an event under a row lock, for the transaction that will process it,
+  with its tree's artifact and the transaction's clock reading.
 
   `claim-pending` runs in its own short transaction and releases its locks when
   that transaction commits, so two workers can hand the same event to
@@ -75,10 +72,7 @@
   find the event already processed, rather than evaluating it against a node the
   first one has since moved."
   [conn event-id]
-  (->event (db/execute-one! conn ["SELECT e.*, t.artifact_id AS tree_artifact_id, now() AS now
-                                     FROM event_log e LEFT JOIN execution_tree t ON t.tree_id = e.tree_id
-                                    WHERE e.event_id = ? FOR UPDATE OF e"
-                                  event-id])))
+  (->event (db/execute-one! conn ["SELECT * FROM voucha.event_lock(?)" event-id])))
 
 (defn claim-one!
   "Claim and lock the oldest eligible event in one statement, for the kernel
@@ -104,60 +98,28 @@
   the node waiting forever (event_ordering_test). Bubbled events carry no target
   and are order-independent by design (design 31), so they are unaffected."
   [conn n]
-  (mapv ->event
-        (db/execute!
-         conn
-         ["SELECT * FROM event_log e
-            WHERE e.status = ?
-              AND NOT EXISTS (SELECT 1 FROM event_log o
-                               WHERE o.tree_id = e.tree_id
-                                 AND o.target_node_id = e.target_node_id
-                                 AND o.status = ?
-                                 AND (o.received_at, o.event_id) < (e.received_at, e.event_id))
-            ORDER BY e.received_at, e.event_id
-            LIMIT ?
-            FOR UPDATE SKIP LOCKED" status-received status-received n])))
+  (mapv ->event (db/execute! conn ["SELECT * FROM voucha.claim_events(?)" n])))
 
 (defn mark!
   [conn event-id status]
-  (db/execute-one!
-   conn
-   ["UPDATE event_log SET status = ?, processed_at = now() WHERE event_id = ?"
-    status event-id]))
+  (db/execute-one! conn ["SELECT voucha.event_mark(?, ?)" event-id status]))
 
 (defn mark-rejected!
   [conn event-id reason]
-  (db/execute-one!
-   conn
-   ["UPDATE event_log SET status = ?, last_error = ?, processed_at = now()
-      WHERE event_id = ?" status-rejected reason event-id]))
+  (db/execute-one! conn ["SELECT voucha.event_mark(?, ?, ?)" event-id status-rejected reason]))
 
 (defn record-failure!
   "Record a processing failure. Parks the event once `max-attempts` is reached."
   [conn event-id error max-attempts]
-  (db/execute-one!
-   conn
-   ["UPDATE event_log
-       SET attempt_count = attempt_count + 1,
-           last_error = ?,
-           status = CASE WHEN attempt_count + 1 >= ? THEN ? ELSE status END,
-           processed_at = CASE WHEN attempt_count + 1 >= ? THEN now() ELSE processed_at END
-     WHERE event_id = ?"
-    error max-attempts status-parked max-attempts event-id]))
+  (db/execute-one! conn ["SELECT voucha.event_record_failure(?, ?, ?)" event-id error (int max-attempts)]))
 
 (defn parked
   [conn tree-id]
-  (mapv ->event
-        (db/execute! conn ["SELECT * FROM event_log WHERE status = ? AND tree_id = ?
-                            ORDER BY received_at" status-parked tree-id])))
+  (mapv ->event (db/execute! conn ["SELECT * FROM voucha.event_parked(?)" tree-id])))
 
 (defn pending-auto?
   "Is a kernel-raised decision request already waiting for this node, other
   than the event being processed right now? One is enough: when processed it
   decides from the current state and counters."
   [conn tree-id node-id current-event-id]
-  (some? (db/execute-one! conn ["SELECT 1 AS one FROM event_log
-                                  WHERE tree_id = ? AND target_node_id = ? AND status = ?
-                                    AND event_id <> ?
-                                    AND (payload->>'auto') = 'true'
-                                  LIMIT 1" tree-id node-id status-received current-event-id])))
+  (:p (db/execute-one! conn ["SELECT voucha.event_pending_auto(?, ?, ?) AS p" tree-id node-id current-event-id])))

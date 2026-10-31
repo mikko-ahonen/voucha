@@ -18,23 +18,15 @@
          :or {emitted-events [] created-effects [] created-store-effects []}}]
   (db/execute-one!
    conn
-   ["INSERT INTO node_transition_log
-      (transition_id, tree_id, node_id, artifact_id, triggering_event_id,
-       from_state, to_state, handler_name, hierarchical_context_hash,
-       context_read_set, operation_inputs_hash, operation_outputs, state_patch,
-       emitted_events, created_effects, created_store_effects, debug_provenance)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    transition-id tree-id node-id artifact-id triggering-event-id
-    from-state to-state handler-name
-    (when context-read-set (codec/content-hash context-read-set))
-    (codec/->jsonb context-read-set)
-    operation-inputs-hash
-    (when operation-outputs (codec/->jsonb operation-outputs))
-    (patch/encode (or state-patch []))
-    (codec/->jsonb emitted-events)
-    (codec/->jsonb created-effects)
-    (codec/->jsonb created-store-effects)
-    (some-> debug-provenance codec/->jsonb)])
+   ["SELECT voucha.transition_append(?)"
+    (codec/->jsonb {:transition_id transition-id :tree_id tree-id :node_id node-id :artifact_id artifact-id
+                    :triggering_event_id triggering-event-id :from_state from-state :to_state to-state
+                    :handler_name handler-name
+                    :hierarchical_context_hash (when context-read-set (codec/content-hash context-read-set))
+                    :context_read_set context-read-set :operation_inputs_hash operation-inputs-hash
+                    :operation_outputs operation-outputs :state_patch (patch/encode (or state-patch []))
+                    :emitted_events emitted-events :created_effects created-effects
+                    :created_store_effects created-store-effects :debug_provenance debug-provenance})])
   transition-id)
 
 (defn- ->entry
@@ -62,16 +54,8 @@
 (defn history
   "Transition history for one node, oldest first."
   [conn tree-id node-id]
-  (mapv ->entry
-        (db/execute! conn
-                     ["SELECT * FROM node_transition_log
-                       WHERE tree_id = ? AND node_id = ?
-                       ORDER BY created_at, transition_id" tree-id node-id])))
+  (mapv ->entry (db/execute! conn ["SELECT * FROM voucha.transition_history(?, ?)" tree-id node-id])))
 
 (defn tree-history
   [conn tree-id]
-  (mapv ->entry
-        (db/execute! conn
-                     ["SELECT * FROM node_transition_log
-                       WHERE tree_id = ?
-                       ORDER BY created_at, transition_id" tree-id])))
+  (mapv ->entry (db/execute! conn ["SELECT * FROM voucha.transition_history(?)" tree-id])))
