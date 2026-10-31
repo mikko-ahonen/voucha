@@ -28,6 +28,12 @@
   effect under a terminal node, no effect stranded in DISPATCHING, event/checkpoint agreement, single
   dispatch for query/manual effects, unique idempotency keys, no stale events, replay fidelity -- each
   with a test proving it detects a hand-corrupted database.
+- Kernel procedures (`docs/design/kernel-procedures.md`): the kernel's protocol-bearing writes
+  are functions in the `voucha` schema. `voucha.claim_event` is the receipt-order claim and
+  `voucha.commit_transition` the whole persist step as one call, records in as JSON arrays per
+  table, in the kernel's order and under the node's lock version. The kernel computes and the
+  database writes, so a later kernel in another language would call the same contract; it is
+  also the round-trip fold the performance design pointed at next.
 - The SQL interface (`docs/reference/sql-interface.md`): a schema `voucha` of functions and
   views, so an application starts trees and submits events from inside its own transactions
   (`voucha.create_tree`, `voucha.submit_event`, `voucha.intervene`), and a *participant* carries

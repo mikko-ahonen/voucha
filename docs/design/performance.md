@@ -194,6 +194,20 @@ order and the limit stops at the first eligible row: 0.9 ms at 5,000 pending, th
 probe; a worker skipping an event another holds pays a probe per candidate it passes over,
 which S4 will measure.
 
+**The writes as one call (S1, the same day).** The persist step became
+`voucha.commit_transition` (docs/design/kernel-procedures.md): the node, the children, the
+cancellations, the effects and their outbox rows, the timeout, the events, the parent's
+counters, the checkpoints and the processed mark, one round trip taking the computed records
+as JSON arrays per table. The claim became `voucha.claim_event`. 7.3 statements per event,
+from 12.1; the small file settles in 757 ms, from 860; latency p50 40 ms and p99 61 ms, from
+48 and 78. The call costs 0.8 ms for what was six statements at about 0.3 ms each, so the fold
+saved the round trips and not the work, which is what was expected. One thing learned on the
+way: a SQL-language function that cannot be inlined, and `FOR UPDATE` forbids inlining, is
+planned on every call, and the claim as such a function cost twice the direct query; as a
+PL/pgSQL function its plan is cached and it costs what the query did. The reads are now the
+majority of the statements, the target and its ancestor chain above all, and are the next
+thing to fold.
+
 Not tested yet: contention (S3, S4), depth, the dispatcher tick, data and artifact size,
 warm-up, backlog recovery.
 

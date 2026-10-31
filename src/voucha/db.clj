@@ -45,11 +45,13 @@
 (defn- statement-shape
   "[class table] of a SQL string: the verb, and the table it acts on."
   [^String sql]
-  (let [s (.trim sql)
-        verb (keyword (.toLowerCase ^String (re-find #"^[A-Za-z]+" s)))
-        table (second (or (re-find #"(?is)\b(?:FROM|INTO|UPDATE|TABLE)\s+([A-Za-z_][A-Za-z0-9_]*)" s)
-                          [nil nil]))]
-    [verb table]))
+  (let [s (.trim sql)]
+    (if-let [[_ f] (re-find #"(?is)^SELECT\s+(?:\*\s+FROM\s+)?(voucha\.[a-z_]+)\s*\(" s)]
+      [:call f]
+      (let [verb (keyword (.toLowerCase ^String (re-find #"^[A-Za-z]+" s)))
+            table (second (or (re-find #"(?is)\b(?:FROM|INTO|UPDATE|TABLE)\s+([A-Za-z_][A-Za-z0-9_]*)" s)
+                              [nil nil]))]
+        [verb table]))))
 
 (defmacro ^:private accounted
   [sql & body]

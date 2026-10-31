@@ -28,10 +28,10 @@
             [voucha.handler :as handler]
             [voucha.plan :as plan]
             [voucha.repo.artifact :as artifact]
+            [voucha.repo.commit :as commit]
             [voucha.repo.effect :as effect]
             [voucha.repo.event :as event]
             [voucha.repo.node :as node]
-            [voucha.repo.outbox :as outbox]
             [voucha.repo.transition-log :as tlog]
             [voucha.repo.tree :as tree])
   (:import (java.sql Timestamp)
@@ -243,35 +243,50 @@
 
 ;; --- the transition ----------------------------------------------------------
 
-(defn- update-parent-counters!
+(defn- parent-counter-update
   "Fold a child's state change into its parent's aggregate counters, in the same
-  transaction as the child's own transition.
+  transaction as the child's own transition: the parent's row as it should be
+  written and the checkpoint that records it, or nil when nothing moved.
 
   The kernel does this itself rather than relying on a handler to emit a
   bubbling event: counters are runtime-owned state, and a domain author who
   forgot to emit would silently produce a parent that can never reconcile. The
   parent row's lock_version still serialises concurrent siblings -- one wins,
-  the other retries against fresh counters.
-
-  The update is a state change, so it is checkpointed like any other."
-  [conn specs parent child ev facts* from-state to-state]
+  the other retries against fresh counters."
+  [specs parent child ev facts* from-state to-state]
   (when parent
     (let [deltas (counter-deltas specs (:node-type parent) (:node-type child) from-state to-state)]
       (when (seq deltas)
         (let [ops (vec deltas)
               new-data (patch/apply-patch (:local-data parent) ops)]
-          (node/update-state! conn (assoc parent :local-data new-data))
-          (tlog/append! conn {:transition-id (facts/next-id facts*)
-                              :tree-id (:tree-id parent)
-                              :node-id (:node-id parent)
-                              :artifact-id (:artifact-id ev)
-                              :triggering-event-id (:event-id ev)
-                              :from-state (:local-state parent)
-                              :to-state (:local-state parent)
-                              :handler-name aggregate-handler
-                              :state-patch ops}))))))
+          {:parent (assoc parent :local-data new-data)
+           :checkpoint {:transition-id (facts/next-id facts*)
+                        :tree-id (:tree-id parent)
+                        :node-id (:node-id parent)
+                        :artifact-id (:artifact-id ev)
+                        :triggering-event-id (:event-id ev)
+                        :from-state (:local-state parent)
+                        :to-state (:local-state parent)
+                        :handler-name aggregate-handler
+                        :state-patch ops}})))))
 
 (defn- persist-plan!
+  "Assemble what the transition writes and commit it as one call
+  (`voucha.commit_transition`, docs/design/kernel-procedures.md). The records
+  are computed here, in the order the function writes them:
+
+  1. the node's state under its optimistic lock
+  2. the children the transition decided to create
+  3. leaving a state disarms the timeouts that state armed; a terminal node's
+     outstanding effects are cancelled before the plan's own are created
+  4. durable effect intents, which dispatchers run only after commit
+  5. the timeout policy
+  6. internal events: a targeted one is a downward command, an untargeted one
+     bubbles along the artifact's routes
+  7. the parent's aggregate view of this child
+  8. the checkpoint, with a dev-only Fault transform's footprint when one rewrote
+     the transition's input or plan (design: testing-api.md)
+  9. the event marked processed"
   [conn specs node parent ev facts* p read-set]
   (let [;; A child creation changes the parent's :child-count, so it rides in the
         ;; parent's own patch rather than being a second, unlogged write.
@@ -280,99 +295,79 @@
         new-data (patch/apply-patch (:local-data node) ops)
         to-state (:state p)
         terminal? (compiler/terminal? specs (:node-type node) to-state)
+        status (if terminal? node/status-terminal node/status-active)
         effects (mapv #(effect-intent specs (assoc node :artifact-id (:artifact-id ev))
                                       facts* % :external)
                       (:call p))
         stores (mapv #(effect-intent specs (assoc node :artifact-id (:artifact-id ev))
                                      facts* % :store)
                      (:store p))
-        transition-id (facts/next-id facts*)]
-
-    ;; 1. runtime-owned node state, under optimistic lock
-    (node/update-state! conn (assoc node
-                                    :local-state to-state
-                                    :local-data new-data
-                                    :status (if terminal? node/status-terminal node/status-active)))
-
-    ;; 2. children this transition decided to create
-    (doseq [{:keys [node-id node-type]} (:child p)]
-      (node/insert! conn {:tree-id (:tree-id node)
-                          :node-id node-id
-                          :parent-node-id (:node-id node)
-                          :node-type node-type
-                          :local-state (get-in specs [:node-types node-type :initial-state])
-                          :local-data {:child-count 0 :counters {}}}))
-
-    ;; 3. leaving a state disarms the timeouts that state armed. Unconditional: the
-    ;;    contract is about whatever armed them, not only the artifact's own timed
-    ;;    transitions (a test or a tool may arm one), so the round trip stays.
-    (when (not= to-state (:local-state node))
-      (outbox/cancel-for-node! conn (:tree-id node) (:node-id node)))
-
-    ;; 3b. a terminal node owes nothing: no transition remains that could consume
-    ;;     an outcome, so its outstanding effects are resolved rather than
-    ;;     stranded (design 16). Before the plan's own effects are created, so a
-    ;;     plan cannot cancel what it just decided to do.
-    (when terminal?
-      (effect/cancel-outstanding-for-node! conn (:tree-id node) (:node-id node)))
-
-    ;; 4. durable effect intents; dispatchers run them only after commit
-    (doseq [e (concat effects stores)]
-      (effect/insert! conn e)
-      (outbox/enqueue! conn {:outbox-id (facts/next-id facts*)
-                             :tree-id (:tree-id node)
-                             :node-id (:node-id node)
-                             :type (str "effect:" (name (:effect-kind e)))
-                             :payload {:effect-instance-id (:effect-instance-id e)}}))
-
-    ;; 5. timeout policy
-    (when-let [{:keys [after-ms event]} (:timeout p)]
-      (outbox/schedule-timeout!
-       conn {:timeout-id (facts/next-id facts*)
-             :tree-id (:tree-id node)
-             :node-id (:node-id node)
-             :timeout-kind "transition"
-             :event-type event
-             :fire-at (Timestamp/from (.plusMillis ^Instant (facts/transaction-time facts*)
-                                                     (long after-ms)))}))
-
-    ;; 6. internal events. An event with a target is a downward command to a
-    ;;    named node; one without bubbles upward along the artifact's routes.
-    (doseq [{:keys [event-type payload target-node-id]} (:emit p)]
-      (event/insert! conn {:event-id (facts/next-id facts*)
-                           :tree-id (:tree-id node)
-                           :target-node-id target-node-id
-                           :event-type event-type
-                           :artifact-id (:artifact-id ev)
-                           :causation-id (:event-id ev)
-                           :correlation-key (:node-id node)
-                           :payload (assoc payload
-                                           :source-node-id (:node-id node)
-                                           :source-node-type (:node-type node)
-                                           :source-from-state (:local-state node)
-                                           :source-to-state to-state)}))
-
-    ;; 7. the parent's aggregate view of this child
-    (update-parent-counters! conn specs parent node ev facts* (:local-state node) to-state)
-
-    ;; 8. the checkpoint. If a dev-only Fault transform rewrote this transition's
-    ;;    input or plan, its footprint rides along so the row can never present an
-    ;;    injected value as genuine (design: testing-api.md).
-    (tlog/append! conn {:transition-id transition-id
+        ;; Ids are drawn from the deterministic counter in a fixed order -- the
+        ;; effects, the transition, the outbox rows, the timeout, the events, the
+        ;; parent's checkpoint -- which the reference model (`voucha.model`)
+        ;; mirrors; an emitted event's id decides its place among its siblings.
+        transition-id (facts/next-id facts*)
+        outbox (mapv (fn [e] {:outbox-id (facts/next-id facts*)
+                              :tree-id (:tree-id node)
+                              :node-id (:node-id node)
+                              :type (str "effect:" (name (:effect-kind e)))
+                              :payload {:effect-instance-id (:effect-instance-id e)}})
+                     (concat effects stores))
+        timeouts (when-let [{:keys [after-ms event]} (:timeout p)]
+                   [{:timeout-id (facts/next-id facts*)
+                     :tree-id (:tree-id node)
+                     :node-id (:node-id node)
+                     :timeout-kind "transition"
+                     :event-type event
+                     :fire-at (Timestamp/from (.plusMillis ^Instant (facts/transaction-time facts*)
+                                                           (long after-ms)))}])
+        events (mapv (fn [{:keys [event-type payload target-node-id]}]
+                       {:event-id (facts/next-id facts*)
                         :tree-id (:tree-id node)
-                        :node-id (:node-id node)
+                        :target-node-id target-node-id
+                        :event-type event-type
                         :artifact-id (:artifact-id ev)
-                        :triggering-event-id (:event-id ev)
-                        :from-state (:local-state node)
-                        :to-state to-state
-                        :handler-name (str (:handler p))
-                        :context-read-set read-set
-                        :state-patch ops
-                        :emitted-events (mapv :event-type (:emit p))
-                        :created-effects (mapv :effect-name effects)
-                        :created-store-effects (mapv :effect-name stores)
-                        :debug-provenance (intercept/provenance)})
-
+                        :causation-id (:event-id ev)
+                        :correlation-key (:node-id node)
+                        :payload (assoc payload
+                                        :source-node-id (:node-id node)
+                                        :source-node-type (:node-type node)
+                                        :source-from-state (:local-state node)
+                                        :source-to-state to-state)})
+                     (:emit p))
+        aggregate (parent-counter-update specs parent node ev facts* (:local-state node) to-state)
+        children (mapv (fn [{:keys [node-id node-type]}]
+                         {:tree-id (:tree-id node) :node-id node-id :parent-node-id (:node-id node)
+                          :node-type node-type :status node/status-active
+                          :local-state (get-in specs [:node-types node-type :initial-state])
+                          :local-data {:child-count 0 :counters {}}})
+                       (:child p))]
+    (commit/commit! conn {:event-id (:event-id ev)
+                          :node (assoc node :local-state to-state :local-data new-data :status status)
+                          :children children
+                          :cancel-timeouts? (not= to-state (:local-state node))
+                          :cancel-effects? terminal?
+                          :effects (concat effects stores)
+                          :outbox outbox
+                          :timeouts timeouts
+                          :events events
+                          :parent (:parent aggregate)
+                          :checkpoints (cond-> []
+                                         aggregate (conj (:checkpoint aggregate))
+                                         true (conj {:transition-id transition-id
+                                                     :tree-id (:tree-id node)
+                                                     :node-id (:node-id node)
+                                                     :artifact-id (:artifact-id ev)
+                                                     :triggering-event-id (:event-id ev)
+                                                     :from-state (:local-state node)
+                                                     :to-state to-state
+                                                     :handler-name (str (:handler p))
+                                                     :context-read-set read-set
+                                                     :state-patch ops
+                                                     :emitted-events (mapv :event-type (:emit p))
+                                                     :created-effects (mapv :effect-name effects)
+                                                     :created-store-effects (mapv :effect-name stores)
+                                                     :debug-provenance (intercept/provenance)}))})
     {:outcome :transitioned
      :transition-id transition-id
      :node-id (:node-id node)
@@ -383,15 +378,9 @@
      :created-children (mapv :node-id (:child p))
      ;; the rows as this transaction left them, for the auto decisions that follow
      ;; without reading them back
-     :node (assoc node :local-state to-state :local-data new-data
-                  :status (if terminal? node/status-terminal node/status-active)
+     :node (assoc node :local-state to-state :local-data new-data :status status
                   :lock-version (inc (or (:lock-version node) 0)))
-     :children (mapv (fn [{:keys [node-id node-type]}]
-                       {:tree-id (:tree-id node) :node-id node-id :parent-node-id (:node-id node)
-                        :node-type node-type :status node/status-active
-                        :local-state (get-in specs [:node-types node-type :initial-state])
-                        :local-data {:child-count 0 :counters {}}})
-                     (:child p))}))
+     :children children}))
 
 ;; --- event routing -----------------------------------------------------------
 
@@ -594,8 +583,7 @@
                     ;; a dispatcher to ship after commit -- never external I/O here.
                     _ (intercept/hit! :transition/before-commit
                                       {:conn conn :node target :plan p :result result})]
-                (event/mark! conn event-id event/status-processed)
-                result )))))))))
+                result)))))))))
 
 (defn submit-event!
   "Ingest an external event. It is durable before it is processed.
