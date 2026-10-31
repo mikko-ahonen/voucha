@@ -597,8 +597,7 @@
                 operator-id operator-reason credentials actor claims]}]
   (let [ev (intercept/hit!
             :event/before-submit
-            {:event-id (or event-id (codec/sha256 (str tree-id target-node-id event-type
-                                                       (pr-str payload))))
+            {:event-id event-id
              :tree-id tree-id
              :target-node-id target-node-id
              :event-type event-type
@@ -610,7 +609,14 @@
              :claims claims
              :credentials credentials})]
     ;; The credential resolved to actor/claims at the seam; it never reaches storage.
-    (event/insert! conn (dissoc ev :credentials))))
+    ;; The application's own function takes it from here (docs/design/sql-interface.md):
+    ;; it checks the tree, the node and the event type against the artifact's catalog,
+    ;; derives the id from the content when none was given, and is idempotent on it.
+    (:event_id (db/execute-one! conn ["SELECT voucha.submit_event(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) AS event_id"
+                                      (:tree-id ev) (:target-node-id ev) (:event-type ev)
+                                      (codec/->jsonb (or (:payload ev) {})) (:event-id ev)
+                                      (:operator-id ev) (:operator-reason ev) (:actor ev)
+                                      (some-> (:claims ev) codec/->jsonb) (:correlation-key ev)]))))
 
 (defn drain!
   "Process pending events until none remain, in separate transactions.
@@ -653,13 +659,11 @@
 
 (defn create-tree!
   [conn {:keys [tree-id artifact-id root-node-id root-node-type profile-name profile-version]}]
-  (let [specs (:specs (artifact/fetch conn artifact-id))
-        initial (get-in specs [:node-types root-node-type :initial-state])]
-    (tree/insert! conn {:tree-id tree-id :artifact-id artifact-id :root-node-id root-node-id
-                        :profile-name profile-name :profile-version profile-version})
-    (node/insert! conn {:tree-id tree-id :node-id root-node-id :node-type root-node-type
-                        :local-state initial :local-data {:child-count 0 :counters {}}})
-    tree-id))
+  ;; The application's own function: the root's initial state comes from the
+  ;; artifact's catalog, and an unknown artifact or node type raises here.
+  (db/execute-one! conn ["SELECT voucha.create_tree(?, ?, ?, ?, ?, ?)"
+                         tree-id artifact-id root-node-id root-node-type profile-name profile-version])
+  tree-id)
 
 (defn add-child!
   "Create a child node and account for it in its parent's :child-count.

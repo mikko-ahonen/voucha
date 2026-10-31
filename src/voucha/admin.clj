@@ -84,9 +84,9 @@
   HTTP caller sees the tree as it will settle rather than as it was a millisecond
   ago."
   [ds runtime event]
-  (db/in-tx [tx ds] (kernel/submit-event! tx event))
-  (kernel/drain! ds runtime)
-  (settled-outcome ds (:event-id event) 5000))
+  (let [event-id (db/in-tx [tx ds] (kernel/submit-event! tx event))]
+    (kernel/drain! ds runtime)
+    (settled-outcome ds event-id 5000)))
 
 (defn- route
   "Resolve one request to a value, or throw. Every read runs in its own

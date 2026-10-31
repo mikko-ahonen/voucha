@@ -1,7 +1,7 @@
 # Kernel procedures: the kernel's writes as a database contract
 
 Design, 2026-10-31. Status: built (§6). The worker's whole access to the tables is the
-function surface; the application functions' rerouting from the Clojure side follows.
+function surface, and the worker's own submit and create call the application's functions.
 
 ## 1. Purpose
 
@@ -109,7 +109,13 @@ The migration `20261031140000-kernel-procedures` adds `claim_event` and `commit_
 `20261031150000-internal-api` adds the rest of the surface, the revocation from `PUBLIC` and
 `grant_worker`, and makes the kernel functions `SECURITY DEFINER`. `event/claim-one!` calls
 the first; the kernel's `persist-plan!` assembles the records and `repo.commit/commit!` calls
-the second; every other repository function is a one-line call. Statement accounting reports a function call as
+the second; every other repository function is a one-line call. `20261031160000-submit-functions`
+widens `submit_event` with the actor, the claims and the correlation key and `create_tree`
+with the profile, so the kernel's `submit-event!` and `create-tree!` call them: one
+implementation of the application contract, one event-id derivation (the function's, over
+the JSON text of the payload), and an undeclared event type or unknown node refused at
+submit, in the caller's transaction, rather than recorded and rejected at processing. The
+worker's grant covers the application's functions, since the admin API runs in the worker. Statement accounting reports a function call as
 `[:call "voucha.<name>"]`. The kernel draws its deterministic ids in a fixed order that the
 reference model mirrors, and an emitted event's id decides its place among its siblings, so
 the assembly keeps the order the separate writes had; the conformance test is what catches a

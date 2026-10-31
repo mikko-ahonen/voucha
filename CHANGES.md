@@ -28,6 +28,11 @@
   effect under a terminal node, no effect stranded in DISPATCHING, event/checkpoint agreement, single
   dispatch for query/manual effects, unique idempotency keys, no stale events, replay fidelity -- each
   with a test proving it detects a hand-corrupted database.
+- The kernel's `submit-event!` and `create-tree!` call `voucha.submit_event` and
+  `voucha.create_tree`, widened with the edge-auth seam's actor and claims, a correlation key
+  and the profile: one implementation of the application contract and one event-id
+  derivation, and an undeclared event type or an unknown node is refused at submit rather
+  than recorded and rejected at processing.
 - The internal API: the worker's whole access to the tables, every read and write of the
   kernel, the dispatcher, the runtime and the operator reads, is a PL/pgSQL function in the
   `voucha` schema, `SECURITY DEFINER` with `EXECUTE` revoked from `PUBLIC`. A worker role is

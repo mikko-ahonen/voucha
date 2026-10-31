@@ -25,7 +25,7 @@ addresses it.
 | Need | Function | In a transaction with |
 |---|---|---|
 | Start a tree | `voucha.create_tree(tree_id, artifact_id, root_node_id, root_node_type)` | the application's own row for the thing the tree is about |
-| Submit an event | `voucha.submit_event(tree_id, target_node_id, event_type, payload, event_id, operator_id, operator_reason)` | the rows the event is about |
+| Submit an event | `voucha.submit_event(tree_id, target_node_id, event_type, payload, event_id, operator_id, operator_reason, actor, claims, correlation_key)` | the rows the event is about |
 | Intervene | `voucha.intervene(tree_id, node_id, event_type, payload, operator_id, reason)`, `submit_event` with the operator named | the operator's own record |
 | See a tree | the views `voucha.trees`, `voucha.nodes`, `voucha.events`, `voucha.effects`, `voucha.transitions` | anything |
 | Take an effect | `voucha.claim_effects(effect_name, participant, n)` | nothing yet |

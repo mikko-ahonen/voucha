@@ -10,8 +10,8 @@ addressed. The design note is `docs/design/sql-interface.md`.
 
 | Function | Returns | What it does |
 |---|---|---|
-| `voucha.create_tree(tree_id, artifact_id, root_node_id, root_node_type)` | the tree id | the tree, active, and its root in the node type's initial state |
-| `voucha.submit_event(tree_id, target_node_id, event_type, payload jsonb, event_id, operator_id, operator_reason)` | the event id | the event, received, for the worker to process. `payload` defaults to `{}`; `event_id` defaults to a hash of the content, so the same submission twice is one event; the operator fields default to null |
+| `voucha.create_tree(tree_id, artifact_id, root_node_id, root_node_type, profile_name, profile_version)` | the tree id | the tree, active, and its root in the node type's initial state; the profile fields default to null |
+| `voucha.submit_event(tree_id, target_node_id, event_type, payload jsonb, event_id, operator_id, operator_reason, actor, claims jsonb, correlation_key)` | the event id | the event, received, for the worker to process. `payload` defaults to `{}`; `event_id` defaults to a hash of the content, so the same submission twice is one event; everything after it defaults to null. A null target is an event that bubbles along the definition's routes |
 | `voucha.intervene(tree_id, target_node_id, event_type, payload, operator_id, reason)` | the event id | `submit_event` with the operator and the reason required |
 | `voucha.claim_effects(effect_name, participant, n)` | rows | up to `n` effects of that name waiting for a participant, oldest first, now `DISPATCHING` and held by `participant` |
 | `voucha.report_outcome(effect_instance_id, participant, outcome, payload, external_request_id)` | the report id | the outcome, `completed` or `failed`, of an effect this participant holds |
@@ -20,7 +20,9 @@ addressed. The design note is `docs/design/sql-interface.md`.
 All of them raise inside the caller's transaction, with a `voucha:` message, on an unknown
 tree, artifact, node, node type or event type, so the application finds out before it commits.
 `create_tree` needs the artifact's catalog (below); `submit_event` checks the event type only
-when the catalog is there.
+when the catalog is there. The worker's own submit and create, the Clojure `submit-event!`
+and `create-tree!` behind the admin API and the CLI, call these same functions after the
+edge-auth seam has run, so the contract has one implementation and one event-id derivation.
 
 ## Views
 
@@ -81,8 +83,8 @@ CREATE ROLE voucha_worker LOGIN PASSWORD '...';
 SELECT voucha.grant_worker('voucha_worker');
 CREATE ROLE shop_app LOGIN PASSWORD '...';
 GRANT USAGE ON SCHEMA voucha TO shop_app;
-GRANT EXECUTE ON FUNCTION voucha.create_tree(TEXT, TEXT, TEXT, TEXT) TO shop_app;
-GRANT EXECUTE ON FUNCTION voucha.submit_event(TEXT, TEXT, TEXT, JSONB, TEXT, TEXT, TEXT) TO shop_app;
+GRANT EXECUTE ON FUNCTION voucha.create_tree(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) TO shop_app;
+GRANT EXECUTE ON FUNCTION voucha.submit_event(TEXT, TEXT, TEXT, JSONB, TEXT, TEXT, TEXT, TEXT, JSONB, TEXT) TO shop_app;
 GRANT SELECT ON ALL TABLES IN SCHEMA voucha TO shop_app;
 ```
 
