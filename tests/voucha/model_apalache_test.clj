@@ -96,3 +96,17 @@
     (is (str/includes? order-tla "(~nodes[p_o].data.stock_release_pending)") "a scalar field read")
     (is (str/includes? order-tla "Properties == NoRejection /\\ ChildrenAllowed /\\ NotDead /\\ Inv_cancelled_holds_nothing /\\ Inv_one_charge_per_order /\\ Inv_shipped_is_paid"))))
 
+
+(deftest the-queue-order-after-a-guarded-auto-transition-is-a-rule
+  ;; Once the batch has paid (entered only by the screening-complete auto transition), its transactions
+  ;; are at or past screened, and an event a transaction queued after an auto request, or that survives
+  ;; the batch consuming one, is one emitted from there: not a screening result from before.
+  (let [tla (get (apa/generate sepa config) "file_batch_transaction_typed.tla")]
+    (is (str/includes? tla "(nodes[n].type = \"Batch\" /\\ \"BATCH_PAY_TRANSACTIONS\" \\in nodes[n].visited) =>\n       /\\ \\A c \\in ChildrenIn(nodes, n) : nodes[c].type = \"Transaction\" => nodes[c].state \\in {\"TX_COMPLETED\", \"TX_FAILED\", \"TX_PAYING\", \"TX_PAY_RETRY_WAIT\", \"TX_SCREENED\"}"))
+    (is (str/includes? tla "=> queue[l].evt \\in {\"TransactionFailedSettled\", \"TransactionPaid\"}"))
+    (is (str/includes? tla "=> ((nodes[n].prev = \"BATCH_SCREEN_TRANSACTIONS\" /\\ nodes[n].state = \"BATCH_PAY_TRANSACTIONS\") \\/ ~AutoOnlyEdge(\"Batch\", nodes[n].prev, nodes[n].state))"))
+    (is (str/includes? tla "(nodes[n].type = \"Batch\" /\\ \"BATCH_COMPLETED\" \\in nodes[n].visited) =>\n       /\\ \\A c \\in ChildrenIn(nodes, n) : nodes[c].type = \"Transaction\" => nodes[c].state \\in {\"TX_COMPLETED\", \"TX_FAILED\"}")
+        "settlement's target is entered by nothing else either; its children are terminal and queue nothing")
+    (is (str/includes? tla "t = \"Transaction\" /\\ ev = \"TransactionReady\" -> (\"TX_SCREENING\" \\in visited /\\ \"TX_SCREENED\" \\in visited)"))
+    (is (str/includes? tla "(nodes[c].type = \"Transaction\" /\\ \\E s \\in nodes[c].visited : s \\in {\"TX_COMPLETED\", \"TX_PAYING\", \"TX_PAY_RETRY_WAIT\"})\n         => \\E s \\in nodes[n].visited : s \\in {\"BATCH_PAY_TRANSACTIONS\"}"))
+    (is (str/includes? tla "AutoOnlyEdge(t, a, b) == (t = \"Batch\" /\\ a = \"BATCH_PAY_TRANSACTIONS\" /\\ b = \"BATCH_COMPLETED\")"))))

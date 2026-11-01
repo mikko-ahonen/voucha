@@ -495,6 +495,75 @@
           t into]
       [nt st (:from t) (distinct (guards-before t))])))
 
+(defn- routed-to
+  "The events transition `t` emits that a routing rule sends to node type `nt`."
+  [specs nt t]
+  (filter (fn [ev] (some #(and (= ev (:event %)) (= (:node-type t) (:from-node-type %)) (= nt (:to-node-type %))) (:routing specs)))
+          (:emit t)))
+
+(defn- needs-command
+  "The states of child type `ct` a child reaches only by consuming `ev`."
+  [specs ct ev]
+  (let [spec (get-in specs [:node-types ct])]
+    (remove (reach-avoiding specs ct (:initial-state spec) #{ev}) (:states spec))))
+
+(defn- first-entry-only-via?
+  "Whether a node of `nt` first enters `s` only by the auto transition `t`:
+  every other entry is on an event only a child's transition produces, from a
+  state the child reaches only by consuming a command that nothing but `t`, or
+  a transition from `s` or from a state only reached through `s`, issues."
+  [specs nt s t]
+  (let [spec (get-in specs [:node-types nt])
+        mine (filter #(= nt (:node-type %)) (:transitions specs))
+        before-s (reach-except specs nt [(:initial-state spec)] (filter #(= s (:to %)) mine))
+        commands (set (mapcat :commands mine))
+        commanders (fn [k] (filter #(some #{k} (:commands %)) mine))
+        producers (fn [ev] (filter #(some #{ev} (routed-to specs nt %)) (:transitions specs)))
+        child-types (set (mapcat :creates mine))
+        depends? (fn [c] (and (child-types (:node-type c))
+                              (some (fn [k] (and (contains? (set (needs-command specs (:node-type c) k)) (:from c))
+                                                 (every? #(or (= % t) (not (contains? before-s (:from %)))) (commanders k))))
+                                    commands)))
+        entries (remove #(or (= % t) (= s (:from %))) (filter #(= s (:to %)) mine))]
+    (and (not= s (:initial-state spec))
+         (every? (fn [e] (and (not (:auto e))
+                              (not-any? #(or (some #{(:on e)} (:emit %)) (some #{(:on e)} (:commands %))) mine)
+                              (seq (producers (:on e)))
+                              (every? depends? (producers (:on e)))))
+                 entries))))
+
+(defn- poke-order-rules
+  "What the order of a node's queue says once a cover-guarded auto transition
+  has fired, as [parent-type from to child-type closure within]: the guard held
+  then and the children only move on, so they are in the counted states or
+  what follows, and so is every event a child queued after the auto request
+  that fired the transition or after any later one. For transitions whose
+  target is first entered only through them, with no child created afterwards."
+  [specs]
+  (distinct
+   (for [t (filter :auto (:transitions specs))
+         g (cover-guards specs t)
+         :let [nt (:node-type t) ct (:child-type g) s (:to t)
+               mine (filter #(= nt (:node-type %)) (:transitions specs))
+               closure (reduce into #{} (map #(reach specs ct %) (:states g)))
+               within (set (for [c (:transitions specs) :when (and (= ct (:node-type c)) (contains? closure (:from c)))
+                                 ev (routed-to specs nt c)] ev))
+               creates-later? (some #(and (some #{ct} (:creates %)) (contains? (reach specs nt s) (:from %))) mine)]
+         :when (and (not creates-later?) (first-entry-only-via? specs nt s t))]
+     [nt (:from t) s ct (sort closure) (sort within)])))
+
+(defn- command-provenance-rules
+  "A child in a state it reaches only by consuming a command: its parent took a
+  transition that issues it, as [parent-type child-type child-states parent-states]."
+  [specs]
+  (for [[nt ts] (sort-by key (group-by :node-type (:transitions specs)))
+        k (sort (set (mapcat :commands ts)))
+        :let [created (set (mapcat :creates ts))]
+        ct (sort (set (for [c (:transitions specs) :when (and (= k (:on c)) (created (:node-type c)))] (:node-type c))))
+        :let [needs (needs-command specs ct k)]
+        :when (seq needs)]
+    [nt ct (sort needs) (sort (set (map :to (filter #(some #{k} (:commands %)) ts))))]))
+
 (defn- tables [specs]
   (let [nts (sort-by key (:node-types specs))
         case-of (fn [arms other] (if (empty? arms) other (str "CASE " (str/join "\n    [] " arms) "\n    [] OTHER -> " other)))
@@ -638,6 +707,24 @@
             (case-of (for [[nt spec] (sort-by key (:node-types specs)), st (sort (:states spec))]
                        (str "t = " (q nt) " /\\ s = " (q st) " -> " (tla-set (map q (sort (reach-except specs nt [st] []))))))
                      "{}") "\n"
+            ;; the transitions of a type that emit an event, as the states they leave and enter: a node
+            ;; that queued the event visited both
+            "\\* @type: (Str, Str, Set(Str)) => Bool;\n"
+            "EmittedFrom(t, ev, visited) == "
+            (case-of (for [[[nt ev] ts] (sort-by key (group-by (fn [[nt ev _]] [nt ev])
+                                                                (for [t (:transitions specs), ev (distinct (concat (:emit t) (:commands t)))]
+                                                                  [(:node-type t) ev [(:from t) (:to t)]])))]
+                       (str "t = " (q nt) " /\\ ev = " (q ev) " -> "
+                            (str/join " \\/ " (for [[from to] (sort (set (map last ts)))]
+                                                (str "(" (q from) " \\in visited /\\ " (q to) " \\in visited)")))))
+                     "FALSE") "\n"
+            ;; a move only an auto transition makes
+            "\\* @type: (Str, Str, Str) => Bool;\n"
+            "AutoOnlyEdge(t, a, b) == "
+            (let [edges (group-by (juxt :node-type :from :to) (:transitions specs))
+                  xs (for [[[nt a b] ts] (sort-by key edges) :when (and (some :auto ts) (every? :auto ts))]
+                       (str "(t = " (q nt) " /\\ a = " (q a) " /\\ b = " (q b) ")"))]
+              (if (empty? xs) "FALSE" (str/join " \\/ " xs))) "\n"
             ;; a command sent only when creating the child: the first event the child sees
             "\\* @type: (Str) => Bool;\n"
             "HasCreationCommand(pt) == "
@@ -755,6 +842,30 @@
                           "       \\A c \\in ChildrenIn(nodes, n) : nodes[c].type = " (q ct) " =>\n"
                           "         (\\E j \\in DOMAIN queue : queue[j].target = c /\\ queue[j].evt = " (q ev) ") \\/ nodes[c].state \\in AfterConsumed(" (q ct) ", " (q ev) ")"))]
          (if (empty? rules) "  TRUE\n" (str (str/join "\n" (distinct rules)) "\n")))
+       "\\* A child in a state it reaches only by consuming a command: its parent took a transition that issues it.\n"
+       "CommandProvenance ==\n"
+       (let [rules (for [[nt ct needs dsts] (command-provenance-rules specs)]
+                     (str "  /\\ \\A n \\in DOMAIN nodes : nodes[n].type = " (q nt) " =>\n"
+                          "       \\A c \\in ChildrenIn(nodes, n) : (nodes[c].type = " (q ct) " /\\ \\E s \\in nodes[c].visited : s \\in " (tla-set (map q needs)) ")\n"
+                          "         => \\E s \\in nodes[n].visited : s \\in " (tla-set (map q dsts))))]
+         (if (empty? rules) "  TRUE\n" (str (str/join "\n" rules) "\n")))
+       "\\* Once a cover-guarded auto transition has fired (its target visited, and nothing else enters that target\n"
+       "\\* first), its guard held then and the children only moved on: they are in the counted states or what\n"
+       "\\* follows, and so is everything they queued since. An auto request marks that point: one queued before a\n"
+       "\\* child's event, or the one the node consumed last, came after the firing, so a child's event from before\n"
+       "\\* the counted states neither follows one nor survives the node's consuming one.\n"
+       "PokeOrder ==\n"
+       (let [in-set (fn [x xs] (if (empty? xs) "FALSE" (str x " \\in " (tla-set (map q xs)))))
+             not-in (fn [x xs] (if (empty? xs) "TRUE" (str x " \\notin " (tla-set (map q xs)))))
+             from-child (fn [ct] (str "queue[l].source \\in DOMAIN nodes /\\ nodes[queue[l].source].parent = n /\\ nodes[queue[l].source].type = " (q ct)))
+             rules (for [[nt from to ct closure within] (poke-order-rules specs)]
+                     (str "  /\\ \\A n \\in DOMAIN nodes : (nodes[n].type = " (q nt) " /\\ " (q to) " \\in nodes[n].visited) =>\n"
+                          "       /\\ \\A c \\in ChildrenIn(nodes, n) : nodes[c].type = " (q ct) " => nodes[c].state \\in " (tla-set (map q closure)) "\n"
+                          "       /\\ \\A j, l \\in DOMAIN queue : (j < l /\\ queue[j].target = n /\\ queue[j].auto /\\ queue[l].target = n /\\ " (from-child ct) ")\n"
+                          "            => " (in-set "queue[l].evt" within) "\n"
+                          "       /\\ (\\E l \\in DOMAIN queue : queue[l].target = n /\\ " (from-child ct) " /\\ " (not-in "queue[l].evt" within) ")\n"
+                          "            => ((nodes[n].prev = " (q from) " /\\ nodes[n].state = " (q to) ") \\/ ~AutoOnlyEdge(" (q nt) ", nodes[n].prev, nodes[n].state))"))]
+         (if (empty? rules) "  TRUE\n" (str (str/join "\n" rules) "\n")))
        "\\* A state every entry into which creates a child of a type: such a child is there, not yet done,\n"
        "\\* or the event by which it finished is still queued for the parent.\n"
        "CreatedChildrenPresent ==\n"
@@ -1120,6 +1231,7 @@ WellFormed ==
        \\/ /\\ q.source \\in DOMAIN nodes /\\ q.sourceType = nodes[q.source].type /\\ q.eff = NoId
           /\\ (q.auto \\/ q.evt \\in EmitsOf(q.sourceType))
           /\\ (q.auto \\/ nodes[q.source].state \\in AfterEmitting(q.sourceType, q.evt))
+          /\\ (q.auto \\/ EmittedFrom(q.sourceType, q.evt, nodes[q.source].visited))
           /\\ ((q.source = nodes[q.target].parent /\\ CreationCommand(q.sourceType, q.evt))
                 => nodes[q.target].state = InitialOf(nodes[q.target].type) /\\ \\A l \\in DOMAIN queue : l < j => queue[l].target /= q.target)
           /\\ (q.source = q.target \\/ q.source = nodes[q.target].parent \\/ DescendsIn(nodes, q.source, q.target))
@@ -1166,6 +1278,7 @@ WellFormed ==
   /\\ \\A n \\in DOMAIN nodes : SelfEmitEvents(nodes[n].type, nodes[n].state) /= {} =>
        \\E j \\in DOMAIN queue : queue[j].target = n /\\ queue[j].evt \\in SelfEmitEvents(nodes[n].type, nodes[n].state)
   /\\ PokedWhenEnabled /\\ NoDeadNode /\\ GuardClosures /\\ FallbackStates /\\ CreatedChildrenPresent /\\ CommandedChildren
+  /\\ CommandProvenance /\\ PokeOrder
 TypeOK ==
   /\\ nodes = Gen(NodeBound)
   /\\ queue = Gen(QueueBound)
