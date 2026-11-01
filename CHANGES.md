@@ -180,6 +180,16 @@
   group form. The order example's induction found a charge completing after an operator's
   cancel, which neither the simulator nor TLC had reached; the example records it for a refund
   (`chargedAfterCancel`), with a test of the scenario.
+- The step check at bounds of three, SEPA: each shape it found was a state the bound-two
+  invariant admitted that needs three nodes, unreachable, and each became a rule. A node of the
+  typed specification carries the state it came from and the states it visited, variables of
+  the proof only: every visited state was entered from a visited one, the current state is
+  reachable from each of them, a queued event's source visited both ends of a transition that
+  emits it, a child in a state only a command reaches has a parent that issued it, and once a
+  cover-guarded auto transition has fired, the children are in the counted states or past them,
+  and so is everything they queued after an auto request or that survived the parent consuming
+  one. The bounds-three step is run in two halves by transition index, one memory-capped solver
+  process at a time (`docs/testing.md`).
 - The kernel's round trips: the claim is the kernel transaction's first statement
   (`event/claim-one!`, one lock held until the transaction ends, instead of a claim released
   and re-taken), the locking reads carry the tree's artifact and the clock, the auto
