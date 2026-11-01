@@ -259,29 +259,42 @@ is the inductive form of the no-dead-tree property. What is left for `--lemmas` 
 application's own: what its guards guarantee about the children, and what its fallback states
 mean.
 
-Where this stands, measured at the default bounds of two, 2026-10-31. Both examples pass all
+Where this stands, measured at the default bounds of two, 2026-11-01. Both examples pass all
 three checks with no lemma file and with their business invariants among the properties: SEPA
-(five properties) the initial state in 31 s, the step in 25 min, the implication in 35 s; the
-order example (three) in 17 s, 11 min and 18 s. The framework's properties, no rejection,
+(five properties) the initial state in 39 s, the step in 32 min, the implication in 50 s; the
+order example (three) in 21 s, 8 min and 27 s. The framework's properties, no rejection,
 children in allowed states, no quiet tree with a live root, and the examples' own hold in every
 reachable state of every input, under the abstraction above and for the bounded shapes the
 step check starts from, and the whole inductive invariant is generated from the definition.
-The bound is not a formality: a step check at bounds of three, given a 10 GB heap, found after
-68 minutes a shape the bound-two invariant admitted that needs three nodes, a batch in its
-fallback state with every transaction already screened and nothing queued, unreachable but
-not excluded, since the fallback rule could not tell which guarded path the batch had come
-from. Each node now carries the state it came from, a history variable the proof may read and
-the runtime need not keep, and the fallback rule is exact per entry; the proofs were rerun.
+
+The bound is not a formality. Run at bounds of three, the SEPA step check has found three
+shapes the bound-two invariant admitted that need three nodes, each unreachable but not
+excluded, and each became a rule about a node's history: variables the typed specification
+carries and the runtime need not keep. A batch in its fallback state with every transaction
+screened and nothing queued, which the fallback rule could not exclude without knowing which
+guarded entry the batch had taken: each node carries the state it came from, and the rule is
+exact per entry. A batch validating with paying already behind it: each node carries the
+states it visited, every one entered from a visited one, and its current state is reachable
+from each of them. And a batch in its processing state, come from paying, with a transaction's
+screening result and its settlement both still queued, though the result was queued before the
+auto request that took the batch to paying and the batch has consumed a later one since: a
+queued event's source visited both ends of a transition that emits it, a child in a state only
+a command reaches has a parent that issued it, and once a cover-guarded auto transition has
+fired, the children are in the counted states or past them, and so is everything they queued
+after an auto request or that survived the parent consuming one. Each rule took a rerun of the
+bound-two proofs above and of the bound-three checks: the initial state and the implication
+hold in about a minute each; the step runs in two halves by transition index, one solver
+process at a time with an 8 GB heap under a 28 GB address-space cap, the second half
+(transitions 30 to 59) holding in 3 h and the first finding the next shape after 4 h and
+then 11 h. The rerun with the last rule is the measurement in progress.
+
 It was not always so: the loop first produced six lemmas for SEPA, four of two structural
 shapes that are now derived, what a cover guard guarantees afterwards where it dominates and
 what a fallback state means, and two that turned out redundant with the other generated rules.
 The order example, through the same path with its schemas declared from Java, found a real
 gap on its first run, a charge completing after an operator's cancel, which no simulated or
 enumerated run had reached because none sends an operator's event; the example now handles
-it. At bounds of three the step check found its step and verified 26 of the invariant's
-conjuncts in 29 minutes, then the solver ran out of memory under a 14 GB cap; the proofs
-stand at bounds of two. `--lemmas` remains for a definition whose invariant the generator
-cannot close.
+it. `--lemmas` remains for a definition whose invariant the generator cannot close.
 
 ## The outside world's events
 
