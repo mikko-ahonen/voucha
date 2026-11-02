@@ -79,6 +79,7 @@ with an 8 GB heap under a 28 GB address-space cap for the long runs.
 | Order, the same, three business invariants | 2,2,2 | hold: 21 s, 8 min, 27 s |
 | SEPA, initial state / implication | 3,3,3 | hold: 39 s, 5 min |
 | SEPA step, transitions 0 to 29 and 30 to 59 | 3,3,3 | hold: 15 h, 3 h 21 min |
+| Travel booking, TLC, one reservation / two | instance | no violation, 117,205 distinct states / beyond four hours |
 | Travel booking, initial state / implication | 2,2,2 | hold |
 | Travel booking, step | 2,2,2 | five counterexamples so far: three generator gaps, one generator defect, one abstraction artefact (below); rerun in progress |
 
