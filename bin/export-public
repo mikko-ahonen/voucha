@@ -29,6 +29,7 @@ mkdir -p "$dest"
 dest="$(cd "$dest" && pwd)"
 
 # --- the allowlist -------------------------------------------------------------
+# Only these paths go public. research/ (the paper draft) stays internal until published.
 allow=(
   src tests dev/voucha java-src resources test-resources
   deps.edn build.clj README.md LICENSE
