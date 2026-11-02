@@ -60,6 +60,11 @@ closed.
   reversal with the provider only after a booking, and a failed trip has reversed every booking
   it made.
 
+Where the checks stand: the simulator explores 20,000 worlds of the two-reservation trip with no
+violation, the P checker 1,000 schedules with no bug, and TLC enumerates the one-reservation trip,
+117,205 distinct states, with no violation; the two-reservation trip is beyond TLC's reach in four
+hours, as a SEPA file of two transactions is. The induction's results are in the testing guide.
+
 What the transcription reads into the scenario: an empty request is cancelled at once; a record
 update or a notification that fails after its retries is recorded and the process goes on, since
 the scenario gives them no failure path; and a booking in flight is awaited, not interrupted.
