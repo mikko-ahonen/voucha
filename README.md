@@ -78,7 +78,8 @@ prove the example.
 ## Status
 
 Experimental. Implemented and tested under crash, contention and fault injection, with the
-examples proven at the default bounds, and no operating history yet. Expect interfaces to
+examples proven at the default bounds and the SEPA example at bounds of three, and no
+operating history yet. Expect interfaces to
 change. PostgreSQL only; no Maven release yet, depend on it as a git dependency.
 
 ## License

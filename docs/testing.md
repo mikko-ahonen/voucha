@@ -286,7 +286,9 @@ bound-two proofs above and of the bound-three checks: the initial state and the 
 hold in about a minute each; the step runs in two halves by transition index, one solver
 process at a time with an 8 GB heap under a 28 GB address-space cap, the second half
 (transitions 30 to 59) holding in 3 h and the first finding the next shape after 4 h and
-then 11 h. The rerun with the last rule is the measurement in progress.
+then 11 h. With the last rule, 2026-11-02, SEPA holds at bounds of three: the initial state
+in 39 s, the implication in 5 min, the step in 15 h for the first half and 3 h 21 min for the
+second. The invariant did not change shape for it; it gained rules.
 
 It was not always so: the loop first produced six lemmas for SEPA, four of two structural
 shapes that are now derived, what a cover guard guarantees afterwards where it dominates and
