@@ -19,7 +19,8 @@
   (dispatch [_ effect]
     (swap! calls conj {:op :dispatch
                        :effect-instance-id (:effect-instance-id effect)
-                       :idempotency-key (:idempotency-key effect)})
+                       :idempotency-key (:idempotency-key effect)
+                       :request (:request-payload effect)})
     (let [r (pop-script! script)]
       (if (:throw r)
         (throw (ex-info (:throw r) {:effect (:effect-instance-id effect)}))

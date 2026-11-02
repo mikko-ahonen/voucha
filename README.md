@@ -71,6 +71,7 @@ bin/voucha dev voucha.example.order/app     # run the order example with an admi
 |---|---|---|
 | [Order](docs/examples/order.md) | Java | An order and its line items: two levels, four effects, a decision state, a bounded retry. Read this one first. |
 | [SEPA payment file](docs/examples/sepa.md) | Clojure | A pain.001 file through validation, screening and settlement over two rails: four levels, retries at two levels, uncertain outcomes. |
+| [Travel booking](docs/examples/travel.md) | Clojure | OMG's BPMN travel booking scenario, transcribed: a flight and a hotel booked and charged, the client in the loop with 24-hour limits, compensation and two retry limits. |
 
 Each page has the generated state diagram and the commands to run, simulate, model-check and
 prove the example.

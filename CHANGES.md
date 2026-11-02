@@ -180,6 +180,13 @@
   group form. The order example's induction found a charge completing after an operator's
   cancel, which neither the simulator nor TLC had reached; the example records it for a refund
   (`chargedAfterCancel`), with a test of the scenario.
+- A third example, the travel booking of OMG's *BPMN 2.0 by Example* (section 9) transcribed as
+  a definition (`voucha.example.travel`, `docs/examples/travel.md`): a trip with a flight and a
+  hotel reservation, the client's replies as effects answered by callbacks with 24-hour
+  timeouts, bookings and the charge under the query policy, compensation through the
+  reservations and two retry limits, five provable business invariants. The simulator found the
+  cycle defect in its first version, a failure left from the last cycle passing for this one's.
+  The fake effect adapter records each call's request.
 - The step check at bounds of three, SEPA: each shape it found was a state the bound-two
   invariant admitted that needs three nodes, unreachable, and each became a rule. A node of the
   typed specification carries the state it came from and the states it visited, variables of
