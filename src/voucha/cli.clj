@@ -359,7 +359,7 @@
 (defn cmd-prove
   "voucha prove <ns/app-var> --root <Type> <id> --event <Event> [--payload <edn|file>]
      [--children T=n,...] [--symmetric field,...] [--out <dir>] [--max-repeat N] [--drop]
-     [--check [--liveness] [--workers N]] [--symbolic N] [--inductive [--lemmas <file>] [--bounds n,q,e]]
+     [--check [--liveness] [--workers N]] [--symbolic N] [--inductive [--lemmas <file>] [--bounds n,q,e] [--skeleton T,T:0,...]]
 
   Write a TLA+ specification of the definition -- the kernel's semantics with
   the definition's tables, every planned transition translated exactly, and
@@ -374,9 +374,11 @@
   :payloads schemas, and run Apalache: every behaviour of up to N steps, or
   the three checks of the inductive invariant, which holds for every size
   when they pass; `--lemmas` adds the application's own TLA+ predicate to it,
-  and `--bounds n,q,e` sizes the states the step check starts from (nodes,
-  queued events, effects; default 6 each). Exit 1 on a violation, with the
-  trace or the state."
+  `--bounds n,q,e` sizes the states the step check starts from (nodes,
+  queued events, effects; default 2 each), and `--skeleton Order,Item:0,Item:0`
+  pins the nodes it starts from, each as its type and the index of its parent,
+  so one run checks one tree shape. Exit 1 on a violation, with the trace or
+  the state."
   [[app-sym & args]]
   (let [opts (parse-flags args)
         root-type (get opts "--root")
@@ -399,7 +401,10 @@
                   :liveness (boolean (get opts "--liveness"))
                   :symmetric (when-let [f (get opts "--symmetric")] (str/split f #","))
                   :bounds (when-let [b (get opts "--bounds")]
-                            (zipmap [:nodes :queue :effects] (map parse-long (str/split b #","))))}
+                            (zipmap [:nodes :queue :effects] (map parse-long (str/split b #","))))
+                  :skeleton (when-let [sk (get opts "--skeleton")]
+                              (vec (for [spec (str/split sk #",") :let [[t p] (str/split spec #":")]]
+                                     [t (some-> p parse-long)])))}
           name* (model-tla/module-name (:specs artifact))
           dir (or (get opts "--out") (str "tmp/tla/" name*))
           files (model-tla/generate artifact config)]

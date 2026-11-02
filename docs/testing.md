@@ -298,6 +298,26 @@ gap on its first run, a charge completing after an operator's cancel, which no s
 enumerated run had reached because none sends an operator's event; the example now handles
 it. `--lemmas` remains for a definition whose invariant the generator cannot close.
 
+### What a bound covers, and running a larger one
+
+The bound limits the shape of the pre-state the step check starts from, so it limits what the
+proof can say. A property that relates siblings is exercised only where the siblings fit: one
+success per transaction is a pair over attempts, and two attempts under a transaction need five
+nodes, File, Batch, Transaction, Attempt, Attempt; two items under an order need three. The bound
+a property needs is the depth of the type it quantifies over plus the siblings it relates, and
+below that bound the step check preserves the invariant on shapes where the violation cannot
+occur. The proofs above are sound as stated, relative to their bound; this is what the bound
+means.
+
+A larger bound need not be one monolithic run. `--skeleton Order,Item:0,Item:0` pins the
+pre-state's nodes, each as its type and the index of its parent, so one run checks one tree
+shape and the solver no longer chooses among every shape the bound admits; the shapes a bound
+adds over the one below are few (four at four nodes for SEPA). With Apalache's
+`search.transitionFilter` the step is further split into one transition per solver process, each
+with its own timeout and memory cap and its own verdict, so a failure costs one run, and a queue
+that skips what already passed is resumable. Raise one bound at a time, nodes before queued
+events and effects. The queue in use is under `tmp/`.
+
 ## The outside world's events
 
 An event the definition handles but nothing in it produces, an operator's cancel, a caller's

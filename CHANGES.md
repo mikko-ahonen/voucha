@@ -180,6 +180,9 @@
   group form. The order example's induction found a charge completing after an operator's
   cancel, which neither the simulator nor TLC had reached; the example records it for a refund
   (`chargedAfterCancel`), with a test of the scenario.
+- `voucha prove --inductive --skeleton T,T:0,...`: pin the tree shape the step check starts
+  from, one run per shape, for step checks beyond the default bounds; the history of a node
+  must be one walk from its initial state (the travel booking's first counterexample).
 - A third example, the travel booking of OMG's *BPMN 2.0 by Example* (section 9) transcribed as
   a definition (`voucha.example.travel`, `docs/examples/travel.md`): a trip with a flight and a
   hotel reservation, the client's replies as effects answered by callbacks with 24-hour

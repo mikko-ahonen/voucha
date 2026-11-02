@@ -110,5 +110,23 @@
     (is (str/includes? tla "t = \"Transaction\" /\\ ev = \"TransactionReady\" -> (\"TX_SCREENING\" \\in visited /\\ \"TX_SCREENED\" \\in visited)"))
     (is (str/includes? tla "(nodes[c].type = \"Transaction\" /\\ \\E s \\in nodes[c].visited : s \\in {\"TX_COMPLETED\", \"TX_PAYING\", \"TX_PAY_RETRY_WAIT\"})\n         => \\E s \\in nodes[n].visited : s \\in {\"BATCH_PAY_TRANSACTIONS\"}"))
     (is (str/includes? tla "AutoOnlyEdge(t, a, b) == (t = \"Batch\" /\\ a = \"BATCH_PAY_TRANSACTIONS\" /\\ b = \"BATCH_COMPLETED\")"))
-    (is (str/includes? tla "IN visited \\subseteq ApaFoldSet(Grow, {InitialOf(t)}, StatesOf(t))") "a history is one walk from the initial state")
+    (is (str/includes? tla "Connected_Transaction(visited) ==\n  LET r0_TX_COMPLETED == FALSE\n      r0_TX_FAILED == FALSE\n      r0_TX_NEW == TRUE") "a history is one walk from the initial state: unrolled per type")
+    (is (str/includes? tla "r1_TX_VALIDATING == r0_TX_VALIDATING \\/ (\"TX_VALIDATING\" \\in visited /\\ (r0_TX_NEW))"))
+    (is (str/includes? tla "ConnectedVisited(t, visited) == CASE t = \"Attempt\" -> Connected_Attempt(visited)"))
     (is (str/includes? tla "/\\ ConnectedVisited(nodes[n].type, nodes[n].visited)"))))
+
+(deftest a-skeleton-pins-the-shape-the-step-check-starts-from
+  (let [order (compiler/compile-definition order/definition)
+        order-config {:root-type "Order" :first-event "OrderPlaced" :first-payload {:customer "C-9"}
+                      :children {"Item" 2} :max-repeat 2 :allow-drop false
+                      :bounds {:nodes 2 :queue 3 :effects 3} :skeleton [["Order" nil] ["Item" 0] ["Item" 0]]}
+        tla (get (apa/generate order order-config) "order_typed.tla")]
+    (is (str/includes? tla "Skeleton == DOMAIN nodes = 0..2 /\\ nextId = 3 /\\ nodes[0].type = \"Order\" /\\ nodes[0].parent = -1 /\\ nodes[1].type = \"Item\" /\\ nodes[1].parent = 0 /\\ nodes[2].type = \"Item\" /\\ nodes[2].parent = 0"))
+    (is (str/includes? tla "NodeBound == 3\nQueueBound == 3") "the skeleton sets the node bound")
+    (is (str/includes? tla "IndInit == TypeOK /\\ Skeleton /\\ IndInv"))
+    (is (str/includes? (get (apa/generate sepa config) "file_batch_transaction_typed.tla") "Skeleton == TRUE")
+        "without one, any shape within the bounds")
+    (when (apa/apalache)
+      (let [dir (str "tmp/apa-test/skel-" (System/nanoTime))]
+        (apa/write! dir (apa/generate order order-config))
+        (let [tc (apa/typecheck! dir "order_typed")] (is (:ok? tc) (:out tc)))))))

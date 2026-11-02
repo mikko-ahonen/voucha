@@ -733,11 +733,27 @@
             "\\* @type: (Str) => Set(Str);\n"
             "StatesOf(t) == "
             (case-of (for [[nt spec] nts] (str "t = " (q nt) " -> " (tla-set (map q (sort (:states spec)))))) "{}") "\n"
+            ;; unrolled per type as booleans, one round per state, which is cheap for the
+            ;; solver where a fold over symbolic sets is not: r_i(s) is "s reached within i
+            ;; steps through visited states", and every visited state must be reached
+            (str/join
+             (for [[nt spec] nts
+                   :let [states (sort (:states spec)) init (:initial-state spec) rounds (dec (count states))
+                         prev (fn [s] (sort (disj (set (map :from (filter #(and (= nt (:node-type %)) (= s (:to %))) (:transitions specs)))) s)))
+                         v (fn [i s] (str "r" i "_" (ident s)))]]
+               (str "\\* @type: (Set(Str)) => Bool;\n"
+                    "Connected_" (ident nt) "(visited) ==\n  LET "
+                    (str/join "\n      "
+                              (concat (for [s states] (str (v 0 s) " == " (if (= s init) "TRUE" "FALSE")))
+                                      (for [i (range 1 (inc rounds)), s states]
+                                        (str (v i s) " == " (v (dec i) s)
+                                             (let [ps (prev s)]
+                                               (when (seq ps)
+                                                 (str " \\/ (" (q s) " \\in visited /\\ (" (str/join " \\/ " (map #(v (dec i) %) ps)) "))")))))))
+                    "\n  IN " (str/join " /\\ " (for [s states] (str "(" (q s) " \\in visited => " (v rounds s) ")"))) "\n")))
             "\\* @type: (Str, Set(Str)) => Bool;\n"
-            "ConnectedVisited(t, visited) ==\n"
-            "  LET \\* @type: (Set(Str), Str) => Set(Str);\n"
-            "      Grow(reached, s0) == reached \\cup { s \\in visited : \\E p \\in reached : p \\in PrevOf(t, s) }\n"
-            "  IN visited \\subseteq ApaFoldSet(Grow, {InitialOf(t)}, StatesOf(t))\n"
+            "ConnectedVisited(t, visited) == "
+            (case-of (for [[nt _] nts] (str "t = " (q nt) " -> Connected_" (ident nt) "(visited)")) "TRUE") "\n"
             ;; a command sent only when creating the child: the first event the child sees
             "\\* @type: (Str) => Bool;\n"
             "HasCreationCommand(pt) == "
@@ -1320,7 +1336,7 @@ Accepted ==
                 ok |-> acc.ok /\\ \\A s \\in acc.states : Dst(t, s, q.evt) /= \"\" \\/ Ignores(t, s, q.evt) \\/ RouteIgnorable(q.evt, q.sourceType)]
     IN ApaFoldSeqLeft(Sim, [states |-> {nodes[n].state}, ok |-> TRUE], queue).ok
 IndInv == WellFormed /\\ Accepted /\\ Properties /\\ Lemmas
-IndInit == TypeOK /\\ IndInv
+IndInit == TypeOK /\\ Skeleton /\\ IndInv
 ")
 
 (defn- value->apa [v t]
@@ -1331,9 +1347,10 @@ IndInit == TypeOK /\\ IndInv
     (= :bool t) (tla-bool (boolean v))
     :else (fail "schema type not carried in the typed state" t)))
 
-(defn- driver [schemas* {:keys [root-type first-event first-payload children max-repeat allow-drop bounds]}]
+(defn- driver [schemas* {:keys [root-type first-event first-payload children max-repeat allow-drop bounds skeleton]}]
   (let [event-schema (scalars (get-in schemas* [:by-event first-event] {}))
         {:keys [nodes queue effects] :or {nodes 2 queue 2 effects 2}} bounds
+        nodes (if (seq skeleton) (count skeleton) nodes)
         max-children (long (reduce max 2 (vals children)))]
     (str "RootType == " (q root-type) "\n"
          "FirstEvent == " (q first-event) "\n"
@@ -1349,14 +1366,33 @@ IndInit == TypeOK /\\ IndInv
          "AllowDrop == " (tla-bool allow-drop) "\n"
          "NodeBound == " nodes "\nQueueBound == " queue "\nEffectBound == " effects "\n")))
 
+(defn- skeleton-def
+  "A skeleton pins the shape the step check starts from: these nodes, of these
+  types, under these parents, and nothing else; one run per shape instead of
+  the solver choosing among every shape the bound admits."
+  [{:keys [skeleton]}]
+  (str "\\* The tree shape the step check starts from, when pinned; TRUE for any shape within the bounds.\n"
+       "Skeleton == "
+       (if (empty? skeleton)
+         "TRUE"
+         (str "DOMAIN nodes = 0.." (dec (count skeleton)) " /\\ nextId = " (count skeleton)
+              (str/join (map-indexed (fn [i [t parent]]
+                                       (str " /\\ nodes[" i "].type = " (q t) " /\\ nodes[" i "].parent = " (if (nil? parent) -1 parent)))
+                                     skeleton))))
+       "\n"))
+
 (defn module-name [specs] (str (ident (or (get-in specs [:manifest :profile :name]) "voucha")) "_typed"))
 
 (defn generate
   "The typed TLA+ module for an artifact and a run configuration
   `{:root-type :first-event :first-payload :children :max-repeat :allow-drop
-  :bounds {:nodes :queue :effects} :lemmas \"TLA+\"}`. The root is node 0;
-  the first event's scalar payload fields are the run's; the largest value
-  in `:children` bounds how many children one step may create."
+  :bounds {:nodes :queue :effects} :skeleton [[type parent-index] ...]
+  :lemmas \"TLA+\"}`. The root is node 0; the first event's scalar payload
+  fields are the run's; the largest value in `:children` bounds how many
+  children one step may create. A skeleton pins the nodes the step check starts
+  from, in order, each as its type and the index of its parent (nil for the
+  root): one run per tree shape, which is what makes a step check at a larger
+  bound affordable, shape by shape."
   [{:keys [artifact-id specs]} {:keys [root-type first-event lemmas] :as config}]
   (when-not (get-in specs [:node-types root-type])
     (throw (ex-info (str "unknown root node type " root-type) {:type ::bad-config})))
@@ -1384,6 +1420,7 @@ IndInit == TypeOK /\\ IndInv
           (properties specs schemas*)
           "\n\\* --- the application's lemmas, for the induction ---\n"
           "Lemmas == " (or lemmas "TRUE") "\n"
+          (skeleton-def config)
           runtime-induction
           "====\n")}))
 
