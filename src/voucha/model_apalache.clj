@@ -879,7 +879,9 @@
           terminal? (fn [t] (contains? (set (get-in specs [:node-types (:node-type t) :terminal-states])) (:to t)))
           body (fn [{:keys [k to node-type plan emit effects creates commands timeout] :as t}]
                  (let [kids? (seq creates)
-                       commit (fn [counted r] (str "Commit(i, " k ", " (q to) ", " (tla-bool (terminal? t)) ", " counted ", " r ", " (q node-type) ")"))
+                       ;; the plan's result is bound once: inlined at each of its uses in Commit, the
+                       ;; copies would draw their own Gen values and could take different branches
+                       commit (fn [counted r] (str "LET r == " r " IN Commit(i, " k ", " (q to) ", " (tla-bool (terminal? t)) ", " counted ", r, " (q node-type) ")"))
                        with-kids (fn [inner] (if kids? (str "\\E kids \\in 0..MaxChildren : " inner) inner))]
                    (if plan
                      (with-kids (commit "FALSE" (str "Plan_" k "(id, n.data, q.payload, nodes, nextId, " (if kids? "kids" "0") ")")))
