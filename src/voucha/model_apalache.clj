@@ -1342,6 +1342,9 @@ WellFormed ==
                                \\* entry, and every one after the first was entered from a visited state of lower rank
                                /\\ DOMAIN nodes[n].ranks = nodes[n].visited
                                /\\ nodes[n].ranks[InitialOf(nodes[n].type)] = 0
+                               \\* the ranks are the positions of first entry: 0 to the number visited less one, all distinct
+                               /\\ \\A v \\in nodes[n].visited : nodes[n].ranks[v] \\in 0..(Cardinality(nodes[n].visited) - 1)
+                               /\\ \\A v1, v2 \\in nodes[n].visited : nodes[n].ranks[v1] = nodes[n].ranks[v2] => v1 = v2
                                /\\ \\A w \\in nodes[n].visited : w = InitialOf(nodes[n].type)
                                     \\/ \\E u \\in nodes[n].visited : u \\in PrevOf(nodes[n].type, w) /\\ nodes[n].ranks[u] < nodes[n].ranks[w]
   \\* a node came from nothing (created, still in its initial state) or from a state with a transition into its own
