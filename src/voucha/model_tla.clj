@@ -699,6 +699,16 @@ Termination == <>(IsTerminalIn(nodes, RootId))
          "/opt/tla/tla2tools.jar"
          (str (System/getProperty "user.home") "/.local/opt/tla/tla2tools.jar")]))
 
+(defn tlc-counts
+  "The states generated and distinct from TLC's output: its final summary, or
+  its last progress line when it was stopped, which carries thousands
+  separators. Nil for neither."
+  [out]
+  (let [n (fn [x] (some-> x (str/replace "," "") parse-long))]
+    (or (when-let [[_ g d] (re-find #"(\d+) states generated, (\d+) distinct states found" out)] [(n g) (n d)])
+        (when-let [[_ g d] (last (re-seq #"Progress\([^)]*\) at [^:]*:[^:]*:[^:]*: ([\d,]+) states generated \([^)]*\), ([\d,]+) distinct" out))]
+          [(n g) (n d)]))))
+
 (defn check!
   "Run TLC over the module in `dir`. Returns {:ok? :states :distinct :out :error
   :trace}: the counts TLC reports, and on a violation the trace it prints."
@@ -709,15 +719,13 @@ Termination == <>(IsTerminalIn(nodes, RootId))
                                 "-workers" (str workers) "-deadlock" "-cleanup"
                                 "-config" (str name* ".cfg") (str name* ".tla")]
                            {:timeout-ms timeout-ms})
-          [_ generated distinct*] (or (re-find #"(\d+) states generated, (\d+) distinct states found" out)
-                                      ;; a progress line, when stopped at the deadline
-                                      (last (re-seq #"(\d+) states generated \((?:[\d,]+ s/min, )?[^)]*\), (\d+) distinct" out)))
+          [generated distinct*] (tlc-counts out)
           error (second (re-find #"(?m)^Error: (.*)$" out))
           trace (when error (second (re-find #"(?s)(State 1:.*?)(?:\n\d+ states generated|\z)" out)))]
       {:ok? (and (not timed-out?) (= 0 exit) (nil? error) (str/includes? out "No error has been found"))
        :timed-out? timed-out?
-       :states (some-> generated parse-long)
-       :distinct (some-> distinct* parse-long)
+       :states generated
+       :distinct distinct*
        :error error
        :trace trace
        :out out})
