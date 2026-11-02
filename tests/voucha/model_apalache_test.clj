@@ -7,6 +7,7 @@
             [clojure.test :refer [deftest is testing]]
             [voucha.compiler :as compiler]
             [voucha.example.order :as order]
+            [voucha.example.travel :as travel]
             [voucha.model-apalache :as apa]
             [voucha.profiles.file-batch-transaction :as fbt]))
 
@@ -130,3 +131,15 @@
       (let [dir (str "tmp/apa-test/skel-" (System/nanoTime))]
         (apa/write! dir (apa/generate order order-config))
         (let [tc (apa/typecheck! dir "order_typed")] (is (:ok? tc) (:out tc)))))))
+
+(deftest what-one-branch-of-a-plan-produces-is-never-present-with-the-other-branch-s
+  ;; The travel booking's request either searches or, with nothing to book, tells itself so:
+  ;; the search effect and the self-emitted event are never present together. The rule needs a
+  ;; transition that fires once per node; SEPA's branching plans are all self-emit against
+  ;; self-emit, which the queue simulation already covers, so SEPA gets no rule.
+  (let [tla (get (apa/generate (compiler/compile-definition travel/definition)
+                               {:root-type "Trip" :first-event "ReservationRequested" :first-payload {:client "C1"}
+                                :children {"Reservation" 2} :max-repeat 2 :allow-drop false})
+                 "travel_booking_typed.tla")]
+    (is (str/includes? tla "BranchExclusion ==\n  /\\ \\A n \\in DOMAIN nodes : nodes[n].type = \"Trip\" =>\n       ~(\\E e \\in DOMAIN effects : effects[e].owner = n /\\ effects[e].spec = \"inventory.search\")\n       \\/ ~(\\E j \\in DOMAIN queue : queue[j].target = n /\\ queue[j].source = n /\\ queue[j].evt = \"NothingToBook\")"))
+    (is (str/includes? (get (apa/generate sepa config) "file_batch_transaction_typed.tla") "BranchExclusion ==\n  TRUE"))))

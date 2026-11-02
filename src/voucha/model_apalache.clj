@@ -564,6 +564,41 @@
         :when (seq needs)]
     [nt ct (sort needs) (sort (set (map :to (filter #(some #{k} (:commands %)) ts))))]))
 
+(defn- branch-products
+  "What a vector of plan ops produces that stays visible: the effects it
+  creates and the events it queues for the node itself, as [effects self-emits]."
+  [specs nt ops]
+  (let [all (handler-ops ops)]
+    [(set (for [[kind & args] all :when (#{:call :store} kind)] (first args)))
+     (set (keep (fn [[kind & args]]
+                  (case kind
+                    :emit (when-not (routed? specs nt (first args)) (first args))
+                    :emit-to (when (= :self (first args)) (second args))
+                    nil))
+                all))]))
+
+(defn- branch-exclusion-rules
+  "A plan that branches at its top level produces one branch's effects and
+  self-emits or the other's. For a transition that fires at most once per
+  node (its from-state is not reachable from its to-state), an effect only it
+  creates and a self-emit only it queues, from different branches, are never
+  present together: as [node-type effect event]."
+  [specs]
+  (distinct
+   (for [t (:transitions specs)
+         :let [nt (:node-type t)
+               mine (filter #(= nt (:node-type %)) (:transitions specs))
+               only-creator? (fn [e] (every? #(or (= % t) (not (some #{e} (:effects %)))) mine))
+               only-emitter? (fn [v] (every? #(or (= % t) (not (contains? (self-emits specs %) v))) mine))]
+         :when (and (:plan t) (not (contains? (reach specs nt (:to t)) (:from t))))
+         [kind _ then-ops else-ops] (:plan t)
+         :when (= :if kind)
+         :let [[ea va] (branch-products specs nt then-ops) [eb vb] (branch-products specs nt else-ops)]
+         [e v] (concat (for [e ea v vb :when (and (not (ea v)) (not (eb e)) (not (vb e)))] [e v])
+                       (for [e eb v va :when (and (not (ea e)) (not (va e)))] [e v]))
+         :when (and (only-creator? e) (only-emitter? v))]
+     [nt e v])))
+
 (defn- tables [specs]
   (let [nts (sort-by key (:node-types specs))
         case-of (fn [arms other] (if (empty? arms) other (str "CASE " (str/join "\n    [] " arms) "\n    [] OTHER -> " other)))
@@ -894,6 +929,15 @@
                           "            => " (in-set "queue[l].evt" within) "\n"
                           "       /\\ (\\E l \\in DOMAIN queue : queue[l].target = n /\\ " (from-child ct) " /\\ " (not-in "queue[l].evt" within) ")\n"
                           "            => ((nodes[n].prev = " (q from) " /\\ nodes[n].state = " (q to) ") \\/ ~AutoOnlyEdge(" (q nt) ", nodes[n].prev, nodes[n].state))"))]
+         (if (empty? rules) "  TRUE\n" (str (str/join "\n" rules) "\n")))
+       "\\* A plan that branches produces one branch's effects and self-emits or the other's: for a transition that\n"
+       "\\* fires once per node, an effect only it creates and a self-emit only it queues, from different branches,\n"
+       "\\* are never present together.\n"
+       "BranchExclusion ==\n"
+       (let [rules (for [[nt e v] (branch-exclusion-rules specs)]
+                     (str "  /\\ \\A n \\in DOMAIN nodes : nodes[n].type = " (q nt) " =>\n"
+                          "       ~(\\E e \\in DOMAIN effects : effects[e].owner = n /\\ effects[e].spec = " (q e) ")\n"
+                          "       \\/ ~(\\E j \\in DOMAIN queue : queue[j].target = n /\\ queue[j].source = n /\\ queue[j].evt = " (q v) ")"))]
          (if (empty? rules) "  TRUE\n" (str (str/join "\n" rules) "\n")))
        "\\* A state every entry into which creates a child of a type: such a child is there, not yet done,\n"
        "\\* or the event by which it finished is still queued for the parent.\n"
@@ -1309,7 +1353,7 @@ WellFormed ==
   /\\ \\A n \\in DOMAIN nodes : SelfEmitEvents(nodes[n].type, nodes[n].state) /= {} =>
        \\E j \\in DOMAIN queue : queue[j].target = n /\\ queue[j].evt \\in SelfEmitEvents(nodes[n].type, nodes[n].state)
   /\\ PokedWhenEnabled /\\ NoDeadNode /\\ GuardClosures /\\ FallbackStates /\\ CreatedChildrenPresent /\\ CommandedChildren
-  /\\ CommandProvenance /\\ PokeOrder
+  /\\ CommandProvenance /\\ PokeOrder /\\ BranchExclusion
 TypeOK ==
   /\\ nodes = Gen(NodeBound)
   /\\ queue = Gen(QueueBound)
