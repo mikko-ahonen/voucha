@@ -1,0 +1,126 @@
+# Verification notes: the models, the proof and where it stands
+
+Internal. The user-facing guide is `docs/testing.md`; this file keeps what it used to carry:
+how the TLA+ specification, the typed specification and the inductive invariant are built,
+and the measurements. The paper draft under `research/` is the write-up.
+
+## The TLA+ specification and TLC
+
+`voucha prove` writes the simulator's model as a TLA+ specification and, with `--check`, runs
+TLC over it. Where the P checker samples schedules, TLC enumerates every reachable state of the
+instance, deduplicated and across cores, and reports the exact count, a bound rather than a
+statistic: the order example's one-line order has 219 distinct states, an operator's cancel at
+every moment among them; the SEPA file of one transaction 166,353. The invariants checked are no
+rejected event, no child in a state its parent forbids, no quiescent tree with a live root, and
+the definition's business invariants; with `--liveness` also that a terminal node never moves
+and that the tree finishes under weak fairness. A violation comes with the state sequence.
+
+Children that are alike are the lever for larger instances. `--symmetric tx-id` declares the
+nodes the payload's `tx-id` fields name interchangeable: TLC identifies states that differ only
+by a permutation of them, which divides the state space by up to the factorial of their number.
+Their records must be identical apart from the id; TLC does not check that. The specification
+keeps collections as sets and the queue in receipt order without numbering, so that a
+permutation of ids maps a state to a state. Enumeration stops between one and two transactions
+per batch for SEPA: four levels with effects at the leaves and events routed up multiply the
+interleavings, and symmetry did not bring the two-transaction instance within reach.
+
+## The typed specification and the inductive invariant
+
+TLC checks one instance. A property that holds for every tree size needs an inductive
+invariant: a predicate true of the initial state, preserved by every step, and implying the
+property. `voucha prove --inductive` generates the typed specification Apalache needs, from the
+definition's `:data` schemas per node type and `:payloads` per event, and runs the three checks.
+`--symbolic N` runs Apalache's bounded symbolic check instead, every behaviour of up to N steps.
+
+The typed specification is an abstraction of the model, kept to what a proof reads. Node ids
+are integers allocated fresh. A node's data is a record of the scalar fields of its type's
+`:data` schema and a payload a record of the scalar fields of the `:payloads` schemas;
+collections are not carried. A plan that creates one child per record of a collection creates
+instead some number of children, chosen by the checker up to the largest `--children` bound,
+each commanded with an arbitrary record of the scalars its schema declares, and a count or a sum
+over a collection is an arbitrary integer: every input is covered, and the properties hold of
+the abstraction only if they hold of every input. There is no absent value: a field has its
+type's default, and a field a handler asks about with `:nil?` is declared `[:maybe T]`. The
+definition is specialised per transition, one action each with literal states, guards,
+destination and emits, and no table indexed by a symbolic value, which is what makes a step
+cheap for the solver.
+
+The invariant the induction checks is the conjunction of what the runtime guarantees of any
+state, derived from the definition, the properties, and the application's lemmas (`TRUE`
+unless `--lemmas` supplies a predicate; no example needs any). The derived part: children are
+of the types their parent creates, and the parent is in the creating transition's target state
+or one reachable from it; a queued event is one its target's type handles, from nothing (the
+first event, or an effect's outcome, matched to an effect the target owns in that status), from
+the target itself, its parent, or a descendant, and the sender visited both ends of a
+transition that emits it; an auto request names an auto transition and there is at most one per
+node; a creation command is the first event its fresh child sees; each node accepts its queued
+events in order from its state now, simulated as a fold over the queue; outcome events carry
+their effect instance, only the last instance of a specification a node requested can be
+pending, a live effect's owner is in a state where it awaits it, and a node in a state entered
+by an unconditional request has one pending; a node whose auto transition is enabled has
+something queued, a node in a state entered only by emitting to itself has that event queued, a
+state entered by a branching plan holds one branch's products and never both; a child in a
+state only a command reaches has a parent that issued it; what a cover guard guarantees of the
+children afterwards, what a fallback state means, and what an auto request says of the queue's
+order once a cover-guarded auto transition has fired; and a node that is not done has an event
+or a live effect on its own line of ancestors and descendants, the inductive form of the
+no-dead-tree property. Two history variables the runtime need not keep carry it: each node's
+previous state and the set of states it visited, every one entered from a visited one, the
+whole set one walk from the initial state, and the current state reachable from each.
+
+## Where this stands
+
+Measured on one development host (8 cores, 30 GB), 2026-11-02, one solver process at a time
+with an 8 GB heap under a 28 GB address-space cap for the long runs.
+
+| Check | Bounds | Result |
+|---|---|---|
+| SEPA, initial state / step / implication, five business invariants | 2,2,2 | hold: 39 s, 32 min, 50 s |
+| Order, the same, three business invariants | 2,2,2 | hold: 21 s, 8 min, 27 s |
+| SEPA, initial state / implication | 3,3,3 | hold: 39 s, 5 min |
+| SEPA step, transitions 0 to 29 and 30 to 59 | 3,3,3 | hold: 15 h, 3 h 21 min |
+| Travel booking, initial state / implication | 2,2,2 | hold |
+| Travel booking, step | 2,2,2 | three counterexamples so far, each a generator rule (below); rerun in progress |
+
+Every counterexample to induction read so far was a state the runtime cannot produce, and each
+became a rule the generator derives for any definition. At bounds of three SEPA found three,
+all about history: a batch in its fallback state whose entry the fallback rule could not tell
+(the previous state), a batch validating with paying behind it (the current state reachable from
+every visited one), and a batch in processing with a transaction's screening result and its
+settlement both queued though the result predates the auto request the batch has consumed since
+(what an auto request says of the queue's order, with command and emit provenance). The travel
+booking, the third example and the first not designed alongside the generator, found three in
+its first day at bounds of two: a visited set that skipped a state because a self-loop passed
+for its entry (the history is one walk from the initial state), and two from one plan whose
+branches exclude each other, an effect in one and a self-emit in the other (what one branch
+produces is never present with the other's; a state entered by a branching plan holds one
+branch's products; an awaiting state needs an unconditional request).
+
+The bound limits the shape of the pre-state the step check starts from, so it limits what the
+proof can say. A property that relates siblings is exercised only where the siblings fit: one
+success per transaction is a pair over attempts, and two attempts under a transaction need five
+nodes; two items under an order need three. The bound a property needs is the depth of the type
+it quantifies over plus the siblings it relates. `--skeleton` pins the pre-state's nodes, each
+as its type and the index of its parent, so one run checks one tree shape; with Apalache's
+`search.transitionFilter` the step is further split into one transition per solver process,
+each with its own timeout, cap and verdict, resumable. The queue in use is under `tmp/`
+(`apa-queue-skel.sh`, `apa-jobs-4.txt`): the base proofs again with the new rules, the travel
+booking at bounds three and with lost outcomes, the order with two items, SEPA's four shapes at
+four nodes and the five-node shape with two attempts.
+
+## The outside world's events
+
+An event the definition handles but nothing in it produces, an operator's cancel, a caller's
+command, comes from outside. The simulator and the TLC specification inject each such event
+once per node and event wherever the node's state handles it (`compiler/external-events`); the
+P model and the typed specification do not yet (tickets #3 and #4). The order example's cancel
+during a charge in flight was found by the induction first, from a well-formed state with the
+cancel's effect already queued, and is in reach of the simulator and TLC since.
+
+## Business invariants in the proof
+
+The provable class, over the tree, the effects and scalar fields with quantifiers, joins the
+typed specification's properties and is proven with the framework's; the checkable class, with
+a count, a sum or a collection field, is left to the simulator, the models and the oracle, and
+the report names it. Cardinality is stated as pair quantifiers (at most one, exactly one, none),
+which keeps the encoding cheap for the solver.

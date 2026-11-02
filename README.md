@@ -49,6 +49,7 @@ git clone https://github.com/mikko-ahonen/voucha && cd voucha
 clojure -T:build javac                      # compile the Java SDK (once)
 clojure -X:test                             # run the test suite
 bin/voucha dev voucha.example.order/app     # run the order example with an admin API on :8710
+bin/voucha verify voucha.example.order/app  # explore and prove it, ten minutes by default
 ```
 
 [Getting started](docs/getting-started.md) walks through the example and your first process.

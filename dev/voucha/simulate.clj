@@ -181,11 +181,13 @@
   "Depth-first over every interleaving from `m`, de-duplicating worlds, to
   `max-worlds`. Returns {:explored n :terminal n :complete? bool :violations [..]}
   where each violation carries the move path that produced it."
-  [m handlers script root-id {:keys [max-attempts max-worlds expected absent max-violations inject]
+  [m handlers script root-id {:keys [max-attempts max-worlds expected absent max-violations inject deadline-ms]
                               :or {max-attempts default-max-attempts max-worlds 20000 max-violations 5 inject true}}]
   (loop [stack [[m []]] seen #{} explored 0 terminal 0 violations []]
-    (if (or (empty? stack) (>= explored max-worlds) (>= (count violations) max-violations))
+    (if (or (empty? stack) (>= explored max-worlds) (>= (count violations) max-violations)
+            (and deadline-ms (> (System/currentTimeMillis) deadline-ms) (pos? explored)))
       {:explored explored :terminal terminal :complete? (and (empty? stack) (< explored max-worlds))
+       :timed-out? (boolean (and deadline-ms (seq stack) (> (System/currentTimeMillis) deadline-ms)))
        :violations violations}
       (let [[w path] (peek stack) stack (pop stack) k (world-key w)]
         (if (contains? seen k)

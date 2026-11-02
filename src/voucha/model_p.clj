@@ -1140,26 +1140,25 @@ spec Liveness observes eAllDone {
 
 ;; --- running the checker ---------------------------------------------------------
 
-(defn- run-tool! [dir & cmd]
-  (let [pb (doto (ProcessBuilder. ^java.util.List (vec cmd))
-             (.directory (java.io.File. ^String dir))
-             (.redirectErrorStream true))
-        proc (.start pb)
-        out (slurp (.getInputStream proc))]
-    {:exit (.waitFor proc) :out out}))
+(defn- run-tool! [dir opts & cmd]
+  ((requiring-resolve 'voucha.subprocess/run!) dir (vec cmd) opts))
 
 (defn check!
   "Compile the project in `dir` with `p compile` and run `p check` over
   `schedules` schedules. Returns {:ok? :bugs :out :trace}, the trace being the
   checker's readable trace of the first bug, when there is one."
-  [dir name* {:keys [schedules] :or {schedules 1000}}]
-  (let [c (run-tool! dir "p" "compile")]
-    (if-not (zero? (:exit c))
+  [dir name* {:keys [schedules timeout-ms] :or {schedules 1000}}]
+  (let [c (run-tool! dir {} "p" "compile")]
+    (if-not (= 0 (:exit c))
       {:ok? false :bugs nil :out (:out c) :error "p compile failed"}
-      (let [r (run-tool! dir "p" "check" "-tc" "tcVoucha" "--schedules" (str schedules))
+      (let [r (run-tool! dir {:timeout-ms timeout-ms} "p" "check" "-tc" "tcVoucha" "--schedules" (str schedules))
             bugs (some->> (re-find #"Found (\d+) bug" (:out r)) second parse-long)
+            ;; the schedules explored so far, when stopped at the deadline
+            explored (some->> (re-seq #"(?m)^.*?(\d+)\s*(?:/|of)\s*\d+ schedules" (:out r)) last second parse-long)
             trace (java.io.File. ^String dir (str "PCheckerOutput/BugFinding/" name* "_0_0.txt"))]
-        {:ok? (and (zero? (:exit r)) (= 0 bugs))
+        {:ok? (and (not (:timed-out? r)) (= 0 (:exit r)) (= 0 bugs))
+         :timed-out? (:timed-out? r)
+         :schedules (if (:timed-out? r) explored schedules)
          :bugs bugs
          :out (:out r)
          :trace (when (and bugs (pos? bugs) (.isFile trace)) (slurp trace))}))))

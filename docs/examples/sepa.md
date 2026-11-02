@@ -66,9 +66,11 @@ curl -XPOST localhost:8710/event -d '{"tree-id":"t1","node-id":"F1","event-type"
 curl localhost:8710/tree/t1
 ```
 
-Every interleaving of a small file, in memory, and the P model of the definition:
+Everything the tools reach, within ten minutes, from the scenario the app declares, or each
+alone:
 
 ```bash
+bin/voucha verify voucha.example.batch/app
 bin/voucha simulate voucha.example.batch/app --root File F1 --event FileReceived --payload file.edn
 bin/voucha model voucha.example.batch/app --root File F1 --event FileReceived --payload file.edn --check
 bin/voucha prove voucha.example.batch/app --root File F1 --event FileReceived --payload file.edn --check

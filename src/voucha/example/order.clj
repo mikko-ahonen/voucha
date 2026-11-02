@@ -59,4 +59,8 @@
                (order-data/place-orders! ds artifact-id {:n n :seed (or seed 1)}))
    :report order-data/report
    :effect-adapters {}
-   :store-adapters {}})
+   :store-adapters {}
+   ;; what `voucha verify` checks by default: one order of one line
+   :verify {:root-type "Order" :root-id "O1" :first-event "OrderPlaced"
+            :payload {:customer "C-9" :items [{:item-id "O1-L1" :sku "SKU-A" :qty 2 :price 10}]}
+            :children {"Item" 2} :max-repeat 2}})

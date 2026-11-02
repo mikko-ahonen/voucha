@@ -78,6 +78,15 @@ the stock back.
 
 ## Try it
 
+Check it, ten minutes by default: every interleaving of one order, the P checker, every
+reachable state with TLC, and the proof ([testing.md](../testing.md)):
+
+```bash
+bin/voucha verify voucha.example.order/app
+```
+
+Run it:
+
 ```bash
 bin/voucha dev voucha.example.order/app --scenario 20
 ```

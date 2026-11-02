@@ -22,4 +22,10 @@
   {:definition fbt/definition
    :handlers handlers
    :effect-adapters {}
-   :store-adapters {}})
+   :store-adapters {}
+   ;; what `voucha verify` checks by default: one batch of one instant and one standard transfer
+   :verify {:root-type "File" :root-id "F1" :first-event "FileReceived"
+            :payload {:name "f" :batches [{:batch-id "B1" :control-sum 300 :count 2
+                                           :transactions [{:tx-id "B1-T1" :amount 100 :payment-type "INST"}
+                                                          {:tx-id "B1-T2" :amount 200 :payment-type "SCT"}]}]}
+            :children {"Batch" 2 "Transaction" 2} :max-repeat 3}})

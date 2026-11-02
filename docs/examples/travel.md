@@ -78,8 +78,13 @@ The client's answers are callbacks: `POST /simulate/callback` with the trip's id
 correlation key and `client.offer` or `client.card-request` as the effect, and
 `POST /simulate/timeouts` is the 24 hours passing.
 
-Every interleaving, the P model and the TLC specification, with `tmp/travel.edn` holding the
-request above:
+Everything the tools reach, within ten minutes, from the scenario the app declares:
+
+```bash
+bin/voucha verify voucha.example.travel/app
+```
+
+Or each alone, with `tmp/travel.edn` holding the request above:
 
 ```bash
 bin/voucha simulate voucha.example.travel/app --root Trip T1 --event ReservationRequested --payload tmp/travel.edn

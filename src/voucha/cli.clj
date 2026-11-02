@@ -210,7 +210,9 @@
                 --scenario (assoc :scenario (parse-long --scenario))
                 --seed (assoc :seed (parse-long --seed)))))))
 
-(defn cmd-verify
+(defn cmd-verify-replay
+  "voucha verify-replay <tree> <ns/app-var> -- re-run every recorded handler of a
+  tree and compare with what was committed; exit 1 on a divergence."
   [[tree-id definition-sym]]
   (let [handlers (:handlers (load-var definition-sym))
         result (with-db #(replay/verify-deterministic % tree-id handlers))]
@@ -452,6 +454,165 @@
                 (do (println "NOT PROVEN: strengthen the lemmas from the state shown (--lemmas <file with a TLA+ predicate>)")
                     (System/exit 1))))))))))
 
+(defn- parse-budget
+  "A duration such as 10m, 2h, 90s or 1h30m, in milliseconds."
+  [s]
+  (let [ms (reduce + 0 (for [[_ n u] (re-seq #"(\d+)\s*([smhd])" (str s))]
+                         (* (parse-long n) (case u "s" 1000 "m" 60000 "h" 3600000 "d" 86400000))))]
+    (when (pos? ms) ms)))
+
+(defn- fmt-duration [ms]
+  (let [s (quot ms 1000)]
+    (cond (< ms 10000) (format "%.1f s" (/ ms 1000.0))
+          (< s 120) (str s " s")
+          (< s 7200) (format "%d min" (quot s 60))
+          :else (format "%.1f h" (/ s 3600.0)))))
+
+(defn cmd-verify
+  "voucha verify <ns/app-var> [--budget 10m] [--only simulate,model,tlc,prove] [--skip ...] [--out <dir>]
+     [--bounds n,q,e] [--drop] [--root <Type> <id> --event <Event> [--payload <edn|file>] [--children T=n,...]]
+
+  Check a process at every level the tools reach, within a time budget: compile
+  it; explore every interleaving of its scenario in the simulator; run the P
+  checker over sampled schedules; enumerate every reachable state of the
+  scenario with TLC; and run the three checks of the inductive invariant with
+  Apalache, which is a proof for every tree size when they pass. The scenario
+  is the app's :verify map (root type and id, first event, payload, children
+  bounds), or the flags. The budget (default 10m) is shared out over the
+  stages; a stage that does not finish says so, and a larger budget takes it
+  further. A checker that is not installed is skipped and named. Exit 1 on
+  any violation."
+  [[app-sym & args]]
+  (let [opts (parse-flags args)]
+    (when-not app-sym
+      (throw (ex-info "usage: voucha verify <ns/app-var> [--budget 10m] [--only stages] [--skip stages] [--out <dir>] [--bounds n,q,e] [--drop] [--root <Type> <id> --event <Event> [--payload <edn|file>] [--children T=n,...]]"
+                      {:type ::usage})))
+    (let [app (load-var app-sym)
+          definition (or (:definition app) app)
+          handlers (:handlers app)
+          root-id (let [[_ _ id] (drop-while #(not= "--root" %) args)]
+                    (when (and id (not (str/starts-with? id "--"))) id))
+          from-flags (cond-> {}
+                       (get opts "--root") (assoc :root-type (get opts "--root"))
+                       root-id (assoc :root-id root-id)
+                       (get opts "--event") (assoc :first-event (get opts "--event"))
+                       (get opts "--payload") (assoc :payload (read-payload (get opts "--payload")))
+                       (get opts "--children") (assoc :children (into {} (for [kv (str/split (get opts "--children") #",") :when (seq kv)
+                                                                               :let [[t n] (str/split kv #"=")]]
+                                                                           [t (or (some-> n parse-long) 1)]))))
+          {:keys [root-type root-id first-event payload children max-repeat symmetric]}
+          (merge {:max-repeat 3 :children {} :payload {}} (:verify app) from-flags)]
+      (when-not (and root-type root-id first-event)
+        (throw (ex-info (str "no scenario to verify: give the app map a :verify {:root-type :root-id :first-event :payload :children}, "
+                             "or --root <Type> <id> --event <Event> [--payload ...]")
+                        {:type ::usage})))
+      (let [budget (or (some-> (get opts "--budget") parse-budget) (* 10 60000))
+            only (some-> (get opts "--only") (str/split #",") set)
+            skip (some-> (get opts "--skip") (str/split #",") set)
+            run? (fn [stage] (and (or (nil? only) (contains? only stage)) (not (and skip (contains? skip stage)))))
+            shares {"simulate" 0.10 "model" 0.15 "tlc" 0.25 "prove" 0.50}
+            active (filter run? ["simulate" "model" "tlc" "prove"])
+            total-share (reduce + 0.0 (map shares active))
+            stage-ms (fn [stage] (long (* budget (/ (shares stage) (max total-share 0.0001)))))
+            errors (compiler/validate definition)
+            _ (when (seq errors) (println (compiler/explain errors)) (System/exit 1))
+            artifact (compiler/compile-definition definition)
+            specs (:specs artifact)
+            invs (:invariants specs)
+            provable (count (filter #(= :provable (:class %)) (vals invs)))
+            config {:root-type root-type :root-id root-id :first-event first-event :first-payload payload
+                    :children children :max-repeat max-repeat :allow-drop (boolean (get opts "--drop"))
+                    :symmetric symmetric
+                    :bounds (when-let [b (get opts "--bounds")]
+                              (zipmap [:nodes :queue :effects] (map parse-long (str/split b #","))))}
+            out-dir (or (get opts "--out") (str "tmp/verify/" (model-tla/module-name specs)))
+            results (atom [])
+            row (fn [stage status detail ms]
+                  (swap! results conj {:stage stage :status status})
+                  (println (format "  %-9s %-11s %-70s %s" stage (name status) detail (if ms (fmt-duration ms) ""))))
+            timed (fn [f] (let [t0 (System/currentTimeMillis) r (f)] [r (- (System/currentTimeMillis) t0)]))]
+        (println (format "verify %s: one %s %s from %s, budget %s" app-sym root-type root-id first-event (fmt-duration budget)))
+        (row "compile" :ok (format "%d transition(s), %d invariant(s): %d provable, %d checkable; %d warning(s)"
+                                   (count (:transitions specs)) (count invs) provable (- (count invs) provable) (count (:warnings artifact)))
+             nil)
+        ;; every interleaving of the scenario, in memory
+        (when (run? "simulate")
+          (if-let [explore (try (requiring-resolve 'voucha.simulate/explore) (catch Exception _ nil))]
+            (if-not handlers
+              (row "simulate" :skipped "the app map has no :handlers" nil)
+              (let [world-from (requiring-resolve 'voucha.simulate/world-from)
+                    script @(requiring-resolve 'voucha.simulate/any-outcome)
+                    world (world-from specs root-type root-id first-event payload)
+                    [r ms] (timed #(explore world handlers script root-id {:max-worlds Long/MAX_VALUE
+                                                                          :deadline-ms (+ (System/currentTimeMillis) (stage-ms "simulate"))}))]
+                (cond
+                  (seq (:violations r))
+                  (do (row "simulate" :VIOLATION (format "%d violation(s) in %d worlds; the first:" (count (:violations r)) (:explored r)) ms)
+                      (let [{:keys [property node-id detail path]} (first (:violations r))]
+                        (println (format "    %s at %s: %s" (name property) node-id detail))
+                        (doseq [p path] (println "      " p))))
+                  (:complete? r) (row "simulate" :ok (format "every interleaving: %d worlds, %d finished, no violation" (:explored r) (:terminal r)) ms)
+                  :else (row "simulate" :incomplete (format "%d worlds, no violation; not every interleaving within the budget" (:explored r)) ms))))
+            (row "simulate" :skipped "needs the :dev alias (bin/voucha has it)" nil)))
+        ;; the P checker over sampled schedules
+        (when (run? "model")
+          (let [name* (model-p/project-name specs) dir (str out-dir "/p")]
+            (model-p/write! dir (model-p/generate artifact config))
+            (let [[r ms] (timed #(try (model-p/check! dir name* {:schedules 1000 :timeout-ms (stage-ms "model")})
+                                      (catch java.io.IOException _ {:missing? true})))]
+              (cond
+                (:missing? r) (row "model" :skipped "the P checker is not installed (p on the PATH)" nil)
+                (:error r) (row "model" :error (:error r) ms)
+                (:ok? r) (row "model" :ok "P: 1000 schedules, no bug" ms)
+                (:timed-out? r) (row "model" :incomplete (format "P: %s schedules within the budget, no bug" (or (:schedules r) "some")) ms)
+                :else (do (row "model" :VIOLATION (format "P: %s bug(s); the trace is under %s/PCheckerOutput/BugFinding" (:bugs r) dir) ms)
+                          (when (:trace r) (println (:trace r))))))))
+        ;; every reachable state of the scenario
+        (when (run? "tlc")
+          (let [name* (model-tla/module-name specs) dir (str out-dir "/tla")]
+            (model-tla/write! dir (model-tla/generate artifact config))
+            (let [[r ms] (timed #(model-tla/check! dir name* {:timeout-ms (stage-ms "tlc")}))]
+              (cond
+                (and (not (:ok? r)) (str/blank? (:out r))) (row "tlc" :skipped (:error r) nil)
+                (:ok? r) (row "tlc" :ok (format "TLC: every reachable state, %d distinct, no violation" (:distinct r)) ms)
+                (:timed-out? r) (row "tlc" :incomplete (format "TLC: %s states so far, no violation; not every state within the budget" (or (:distinct r) "some")) ms)
+                (:error r) (do (row "tlc" :VIOLATION (str "TLC: " (:error r)) ms) (when (:trace r) (println (:trace r))))
+                :else (row "tlc" :error (str/trim (last (str/split-lines (:out r)))) ms)))))
+        ;; the proof: the three checks of the inductive invariant
+        (when (run? "prove")
+          (let [name* (model-apalache/module-name specs) dir (str out-dir "/apa")
+                typed (try (model-apalache/generate artifact config) (catch clojure.lang.ExceptionInfo e e))]
+            (if (instance? Throwable typed)
+              (row "prove" :skipped (str "the typed specification needs :data and :payloads schemas: " (ex-message typed)) nil)
+              (if-not (model-apalache/apalache)
+                (row "prove" :skipped "Apalache is not installed (APALACHE_MC or ~/.local/opt/apalache)" nil)
+                (do (model-apalache/write! dir typed)
+                    (let [tc (model-apalache/typecheck! dir name*)]
+                      (if-not (:ok? tc)
+                        (row "prove" :error "the typed specification does not type-check (see --out)" nil)
+                        (let [[{:keys [init step implies proven?]} ms]
+                              (timed #(model-apalache/induction! dir name* {:deadline-ms (+ (System/currentTimeMillis) (stage-ms "prove"))}))
+                              word (fn [r] (cond (:ok? r) "holds" (:violated? r) "FAILS" (:timed-out? r) "not finished" :else "error"))
+                              detail (format "initial state %s, implication %s, step %s" (word init) (word implies) (word step))
+                              bounds (or (:bounds config) {:nodes 2 :queue 2 :effects 2})]
+                          (cond
+                            proven? (row "prove" :ok (format "proven for every tree size the bounds admit (%d,%d,%d): %s" (:nodes bounds) (:queue bounds) (:effects bounds) detail) ms)
+                            (some :violated? [init step implies])
+                            (do (row "prove" :VIOLATION (str detail "; the state shown is a counterexample to induction") ms)
+                                (doseq [r [init implies step] :when (:violated? r)] (println (or (:counterexample r) (:out r)))))
+                            (some :timed-out? [init step implies]) (row "prove" :incomplete (str detail " within the budget") ms)
+                            :else (row "prove" :error detail ms))))))))))
+        (let [statuses (map :status @results)
+              violated (map :stage (filter #(= :VIOLATION (:status %)) @results))
+              incomplete (map :stage (filter #(= :incomplete (:status %)) @results))
+              proven? (some #(and (= "prove" (:stage %)) (= :ok (:status %))) @results)]
+          (cond
+            (seq violated) (do (println (format "RESULT: VIOLATION found by %s" (str/join ", " violated))) (System/exit 1))
+            (seq incomplete) (println (format "RESULT: no violation found; %s did not finish within %s, a larger --budget takes them further"
+                                              (str/join ", " incomplete) (fmt-duration budget)))
+            proven? (println "RESULT: no violation, and the properties are proven for every tree size the bounds admit")
+            :else (println "RESULT: no violation found")))))))
+
 (def commands
   {"init" cmd-init
    "dev" cmd-dev
@@ -465,6 +626,7 @@
    "send-event" cmd-send-event
    "replay" cmd-replay
    "verify" cmd-verify
+   "verify-replay" cmd-verify-replay
    "check" cmd-check
    "model" cmd-model
    "simulate" cmd-simulate

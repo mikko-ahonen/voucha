@@ -538,4 +538,9 @@
   {:definition definition
    :handlers handlers
    :effect-adapters {}
-   :store-adapters {}})
+   :store-adapters {}
+   ;; what `voucha verify` checks by default: one trip with a flight and a hotel
+   :verify {:root-type "Trip" :root-id "T1" :first-event "ReservationRequested"
+            :payload {:client "C1" :reservations [{:reservation-id "T1-F" :kind "flight"}
+                                                  {:reservation-id "T1-H" :kind "hotel"}]}
+            :children {"Reservation" 2} :max-repeat 2}})

@@ -180,6 +180,13 @@
   group form. The order example's induction found a charge completing after an operator's
   cancel, which neither the simulator nor TLC had reached; the example records it for a refund
   (`chargedAfterCancel`), with a test of the scenario.
+- `voucha verify <app>`: one command for the checks, within a time budget (default 10m)
+  shared over the stages: compile, every interleaving in the simulator, the P checker, TLC,
+  and the induction with Apalache. The scenario is the app map's `:verify` entry; a stage that
+  does not finish says so, a larger `--budget` takes it further, a missing checker is skipped
+  and named. The checkers run under deadlines (`voucha.subprocess`). The determinism check is
+  `voucha verify-replay`. The testing guide is rewritten for readers who are not verification
+  specialists; the formal notes and measurements moved to `docs/design/verification-notes.md`.
 - `voucha prove --inductive --skeleton T,T:0,...`: pin the tree shape the step check starts
   from, one run per shape, for step checks beyond the default bounds; the history of a node
   must be one walk from its initial state (the travel booking's first counterexample).

@@ -20,7 +20,8 @@
   Transitions on code handlers are abstracted as in the P model: every emit
   alternative is a separate step, bounded by `max-repeat`."
   (:require [clojure.string :as str]
-            [voucha.compiler :as compiler]))
+            [voucha.compiler :as compiler]
+            [voucha.subprocess :as subprocess]))
 
 ;; --- TLA+ text ---------------------------------------------------------------------
 
@@ -701,21 +702,20 @@ Termination == <>(IsTerminalIn(nodes, RootId))
 (defn check!
   "Run TLC over the module in `dir`. Returns {:ok? :states :distinct :out :error
   :trace}: the counts TLC reports, and on a violation the trace it prints."
-  [dir name* {:keys [workers] :or {workers "auto"}}]
+  [dir name* {:keys [workers timeout-ms] :or {workers "auto"}}]
   (if-let [jar (tla2tools)]
-    (let [pb (doto (ProcessBuilder. ^java.util.List
-                                    ["java" "-XX:+UseParallelGC" "-cp" jar "tlc2.TLC"
-                                     "-workers" (str workers) "-deadlock" "-cleanup"
-                                     "-config" (str name* ".cfg") (str name* ".tla")])
-               (.directory (java.io.File. ^String dir))
-               (.redirectErrorStream true))
-          proc (.start pb)
-          out (slurp (.getInputStream proc))
-          exit (.waitFor proc)
-          [_ generated distinct*] (re-find #"(\d+) states generated, (\d+) distinct states found" out)
+    (let [{:keys [exit out timed-out?]}
+          (subprocess/run! dir ["java" "-XX:+UseParallelGC" "-cp" jar "tlc2.TLC"
+                                "-workers" (str workers) "-deadlock" "-cleanup"
+                                "-config" (str name* ".cfg") (str name* ".tla")]
+                           {:timeout-ms timeout-ms})
+          [_ generated distinct*] (or (re-find #"(\d+) states generated, (\d+) distinct states found" out)
+                                      ;; a progress line, when stopped at the deadline
+                                      (last (re-seq #"(\d+) states generated \((?:[\d,]+ s/min, )?[^)]*\), (\d+) distinct" out)))
           error (second (re-find #"(?m)^Error: (.*)$" out))
           trace (when error (second (re-find #"(?s)(State 1:.*?)(?:\n\d+ states generated|\z)" out)))]
-      {:ok? (and (zero? exit) (nil? error) (str/includes? out "No error has been found"))
+      {:ok? (and (not timed-out?) (= 0 exit) (nil? error) (str/includes? out "No error has been found"))
+       :timed-out? timed-out?
        :states (some-> generated parse-long)
        :distinct (some-> distinct* parse-long)
        :error error

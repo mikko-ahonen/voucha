@@ -1549,16 +1549,13 @@ IndInit == TypeOK /\\ Skeleton /\\ IndInv
                                             (or (.listFiles (java.io.File. (str (System/getProperty "user.home") "/.local/opt/apalache")))
                                                 []))))))))
 
-(defn- run! [dir args]
-  (let [launcher (apalache)]
-    (if-not launcher
-      {:exit 2 :out "apalache-mc not found: set APALACHE_MC or install it under ~/.local/opt/apalache"}
-      (let [pb (doto (ProcessBuilder. ^java.util.List (into [launcher] args))
-                 (.directory (java.io.File. ^String dir))
-                 (.redirectErrorStream true))
-            proc (.start pb)
-            out (slurp (.getInputStream proc))]
-        {:exit (.waitFor proc) :out out}))))
+(defn- run!
+  ([dir args] (run! dir args nil))
+  ([dir args timeout-ms]
+   (let [launcher (apalache)]
+     (if-not launcher
+       {:exit 2 :out "apalache-mc not found: set APALACHE_MC or install it under ~/.local/opt/apalache"}
+       ((requiring-resolve 'voucha.subprocess/run!) dir (into [launcher] args) {:timeout-ms timeout-ms})))))
 
 (defn- counterexample [dir out]
   (when-let [f (some->> (re-find #"(?m)^.*Check the counterexample in:\s*\n?\s*(\S+counterexample\S*\.tla)" out) second)]
@@ -1569,7 +1566,8 @@ IndInit == TypeOK /\\ Skeleton /\\ IndInv
 (defn- outcome [dir r]
   (let [out (:out r)]
     (cond
-      (not (zero? (:exit r)))
+      (:timed-out? r) {:ok? false :timed-out? true :error "not finished within the time budget" :out out}
+      (not (= 0 (:exit r)))
       (if (re-find #"EXITCODE: ERROR \(12\)" out)
         {:ok? false :violated? true :out out :counterexample (counterexample dir out)}
         {:ok? false :error (or (some->> (re-find #"(?m)^(.*(?:rror|Error).*)$" out) second) "apalache failed") :out out})
@@ -1586,9 +1584,13 @@ IndInit == TypeOK /\\ Skeleton /\\ IndInv
 (defn induction!
   "The three checks of the inductive invariant. Returns a map of :init :step
   :implies, each an outcome, and :proven? when all three hold."
-  [dir name*]
-  (let [init (outcome dir (run! dir ["check" "--init=Init" "--next=Next" "--inv=IndInv" "--length=0" (str name* ".tla")]))
-        step (outcome dir (run! dir ["check" "--init=IndInit" "--next=Next" "--inv=IndInv" "--length=1" (str name* ".tla")]))
-        implies (outcome dir (run! dir ["check" "--init=IndInit" "--next=Next" "--inv=Properties" "--length=0" (str name* ".tla")]))]
-    {:init init :step step :implies implies
-     :proven? (and (:ok? init) (:ok? step) (:ok? implies))}))
+  ([dir name*] (induction! dir name* {}))
+  ([dir name* {:keys [deadline-ms]}]
+   (let [left (fn [] (when deadline-ms (max 1000 (- deadline-ms (System/currentTimeMillis)))))
+         check (fn [args] (outcome dir (run! dir (conj args (str name* ".tla")) (left))))
+         ;; the cheap checks first, so a budget too small for the step still answers two questions
+         init (check ["check" "--init=Init" "--next=Next" "--inv=IndInv" "--length=0"])
+         implies (check ["check" "--init=IndInit" "--next=Next" "--inv=Properties" "--length=0"])
+         step (check ["check" "--init=IndInit" "--next=Next" "--inv=IndInv" "--length=1"])]
+     {:init init :step step :implies implies
+      :proven? (and (:ok? init) (:ok? step) (:ok? implies))})))
