@@ -828,35 +828,6 @@
                   xs (for [[[nt a b] ts] (sort-by key edges) :when (and (some :auto ts) (every? :auto ts))]
                        (str "(t = " (q nt) " /\\ a = " (q a) " /\\ b = " (q b) ")"))]
               (if (empty? xs) "FALSE" (str/join " \\/ " xs))) "\n"
-            ;; the states of a type, and whether a set of visited states is connected from the
-            ;; initial one through the transitions: a node's history is one walk, so every state
-            ;; it visited was reached from the initial state through states it visited. The
-            ;; per-state rule above cannot say this where a state has a self-loop or lies on a
-            ;; cycle; the closure, grown once per state, can.
-            "\\* @type: (Str) => Set(Str);\n"
-            "StatesOf(t) == "
-            (case-of (for [[nt spec] nts] (str "t = " (q nt) " -> " (tla-set (map q (sort (:states spec)))))) "{}") "\n"
-            ;; unrolled per type as booleans, one round per state, which is cheap for the
-            ;; solver where a fold over symbolic sets is not: r_i(s) is "s reached within i
-            ;; steps through visited states", and every visited state must be reached
-            (str/join
-             (for [[nt spec] nts
-                   :let [states (sort (:states spec)) init (:initial-state spec) rounds (dec (count states))
-                         prev (fn [s] (sort (disj (set (map :from (filter #(and (= nt (:node-type %)) (= s (:to %))) (:transitions specs)))) s)))
-                         v (fn [i s] (str "r" i "_" (ident s)))]]
-               (str "\\* @type: (Set(Str)) => Bool;\n"
-                    "Connected_" (ident nt) "(visited) ==\n  LET "
-                    (str/join "\n      "
-                              (concat (for [s states] (str (v 0 s) " == " (if (= s init) "TRUE" "FALSE")))
-                                      (for [i (range 1 (inc rounds)), s states]
-                                        (str (v i s) " == " (v (dec i) s)
-                                             (let [ps (prev s)]
-                                               (when (seq ps)
-                                                 (str " \\/ (" (q s) " \\in visited /\\ (" (str/join " \\/ " (map #(v (dec i) %) ps)) "))")))))))
-                    "\n  IN " (str/join " /\\ " (for [s states] (str "(" (q s) " \\in visited => " (v rounds s) ")"))) "\n")))
-            "\\* @type: (Str, Set(Str)) => Bool;\n"
-            "ConnectedVisited(t, visited) == "
-            (case-of (for [[nt _] nts] (str "t = " (q nt) " -> Connected_" (ident nt) "(visited)")) "TRUE") "\n"
             ;; a command sent only when creating the child: the first event the child sees
             "\\* @type: (Str) => Bool;\n"
             "HasCreationCommand(pt) == "
@@ -1044,7 +1015,7 @@
 (defn- aliases [{:keys [data payload]}]
   (str "\\* @typeAlias: data = " (tla-type data) ";\n"
        "\\* @typeAlias: payload = " (tla-type payload) ";\n"
-       "\\* @typeAlias: node = { type: Str, state: Str, prev: Str, visited: Set(Str), parent: Int, data: $data };\n"
+       "\\* @typeAlias: node = { type: Str, state: Str, prev: Str, visited: Set(Str), ranks: Str -> Int, parent: Int, data: $data };\n"
        "\\* @typeAlias: queued = { target: Int, evt: Str, eff: Int, auto: Bool, source: Int, sourceType: Str, payload: $payload };\n"
        "\\* @typeAlias: effect = { owner: Int, spec: Str, status: Str, timeout: Str };\n"
        "\\* @typeAlias: peffect = { spec: Str, timeout: Str };\n"
@@ -1161,9 +1132,14 @@ Commit(i, k, dst, terminal, counted, r, ntype) ==
       id == q.target
       n == nodes[id]
       rest == Remove(queue, i)
-      nodes1 == [nodes EXCEPT ![id] = [@ EXCEPT !.state = dst, !.prev = n.state, !.visited = @ \\cup {dst}, !.data = r.data]]
+      \\* the history: the states visited, and the order they were first entered in, which is what makes
+      \\* one walk from the initial state a local rule (each state after the first has an earlier predecessor)
+      nodes1 == [nodes EXCEPT ![id] = [@ EXCEPT !.state = dst, !.prev = n.state, !.visited = @ \\cup {dst},
+                                       !.ranks = IF dst \\in n.visited THEN n.ranks
+                                                 ELSE [x \\in n.visited \\cup {dst} |-> IF x = dst THEN Cardinality(n.visited) ELSE n.ranks[x]],
+                                       !.data = r.data]]
       \\* @type: (Int -> $node, $child) => Int -> $node;
-      AddKid(ns, c) == ns @@ (c.id :> [type |-> c.type, state |-> InitialOf(c.type), prev |-> \"\", visited |-> {InitialOf(c.type)}, parent |-> id, data |-> DefaultData])
+      AddKid(ns, c) == ns @@ (c.id :> [type |-> c.type, state |-> InitialOf(c.type), prev |-> \"\", visited |-> {InitialOf(c.type)}, ranks |-> [s \\in {InitialOf(c.type)} |-> 0], parent |-> id, data |-> DefaultData])
       nodes2 == ApaFoldSet(AddKid, nodes1, r.children)
       \\* @type: ($effect) => $effect;
       Cancel(e) == IF e.owner = id /\\ e.status \\in Live THEN [e EXCEPT !.status = \"CANCELLED\"] ELSE e
@@ -1230,7 +1206,7 @@ EffectMove(i) ==
         \\/ AllowDrop /\\ Outcome(i, \"LOST\", e.timeout)
 
 Init ==
-  /\\ nodes = [x \\in {0} |-> [type |-> RootType, state |-> InitialOf(RootType), prev |-> \"\", visited |-> {InitialOf(RootType)}, parent |-> NoId, data |-> DefaultData]]
+  /\\ nodes = [x \\in {0} |-> [type |-> RootType, state |-> InitialOf(RootType), prev |-> \"\", visited |-> {InitialOf(RootType)}, ranks |-> [s \\in {InitialOf(RootType)} |-> 0], parent |-> NoId, data |-> DefaultData]]
   /\\ queue = << [target |-> 0, evt |-> FirstEvent, eff |-> NoId, auto |-> FALSE, source |-> NoId, sourceType |-> \"\", payload |-> FirstPayload] >>
   /\\ effects = <<>>
   /\\ bad = FALSE
@@ -1362,8 +1338,12 @@ WellFormed ==
                                     /\\ (s = InitialOf(nodes[n].type) \\/ \\E p \\in nodes[n].visited : p \\in PrevOf(nodes[n].type, s))
                                     \\* and the trajectory is a path: the current state lies ahead of every visited one
                                     /\\ nodes[n].state \\in ReachOf(nodes[n].type, s)
-                               \\* and the whole history is one walk from the initial state
-                               /\\ ConnectedVisited(nodes[n].type, nodes[n].visited)
+                               \\* and the whole history is one walk from the initial state: the states are ranked by first
+                               \\* entry, and every one after the first was entered from a visited state of lower rank
+                               /\\ DOMAIN nodes[n].ranks = nodes[n].visited
+                               /\\ nodes[n].ranks[InitialOf(nodes[n].type)] = 0
+                               /\\ \\A w \\in nodes[n].visited : w = InitialOf(nodes[n].type)
+                                    \\/ \\E u \\in nodes[n].visited : u \\in PrevOf(nodes[n].type, w) /\\ nodes[n].ranks[u] < nodes[n].ranks[w]
   \\* a node came from nothing (created, still in its initial state) or from a state with a transition into its own
   /\\ \\A n \\in DOMAIN nodes : (nodes[n].prev = \"\" /\\ nodes[n].state = InitialOf(nodes[n].type))
                                \\/ nodes[n].prev \\in PrevOf(nodes[n].type, nodes[n].state)

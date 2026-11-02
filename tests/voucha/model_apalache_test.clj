@@ -111,10 +111,9 @@
     (is (str/includes? tla "t = \"Transaction\" /\\ ev = \"TransactionReady\" -> (\"TX_SCREENING\" \\in visited /\\ \"TX_SCREENED\" \\in visited)"))
     (is (str/includes? tla "(nodes[c].type = \"Transaction\" /\\ \\E s \\in nodes[c].visited : s \\in {\"TX_COMPLETED\", \"TX_PAYING\", \"TX_PAY_RETRY_WAIT\"})\n         => \\E s \\in nodes[n].visited : s \\in {\"BATCH_PAY_TRANSACTIONS\"}"))
     (is (str/includes? tla "AutoOnlyEdge(t, a, b) == (t = \"Batch\" /\\ a = \"BATCH_PAY_TRANSACTIONS\" /\\ b = \"BATCH_COMPLETED\")"))
-    (is (str/includes? tla "Connected_Transaction(visited) ==\n  LET r0_TX_COMPLETED == FALSE\n      r0_TX_FAILED == FALSE\n      r0_TX_NEW == TRUE") "a history is one walk from the initial state: unrolled per type")
-    (is (str/includes? tla "r1_TX_VALIDATING == r0_TX_VALIDATING \\/ (\"TX_VALIDATING\" \\in visited /\\ (r0_TX_NEW))"))
-    (is (str/includes? tla "ConnectedVisited(t, visited) == CASE t = \"Attempt\" -> Connected_Attempt(visited)"))
-    (is (str/includes? tla "/\\ ConnectedVisited(nodes[n].type, nodes[n].visited)"))))
+    (is (str/includes? tla "ranks: Str -> Int") "the order of first entry is a history variable")
+    (is (str/includes? tla "\\E u \\in nodes[n].visited : u \\in PrevOf(nodes[n].type, w) /\\ nodes[n].ranks[u] < nodes[n].ranks[w]")
+        "a history is one walk from the initial state: every state after the first entered from one of lower rank")))
 
 (deftest a-skeleton-pins-the-shape-the-step-check-starts-from
   (let [order (compiler/compile-definition order/definition)
