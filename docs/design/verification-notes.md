@@ -80,7 +80,7 @@ with an 8 GB heap under a 28 GB address-space cap for the long runs.
 | SEPA, initial state / implication | 3,3,3 | hold: 39 s, 5 min |
 | SEPA step, transitions 0 to 29 and 30 to 59 | 3,3,3 | hold: 15 h, 3 h 21 min |
 | Travel booking, initial state / implication | 2,2,2 | hold |
-| Travel booking, step | 2,2,2 | three counterexamples so far, each a generator rule (below); rerun in progress |
+| Travel booking, step | 2,2,2 | five counterexamples so far: three generator gaps, one generator defect, one abstraction artefact (below); rerun in progress |
 
 Every counterexample to induction read so far was a state the runtime cannot produce, and each
 became a rule the generator derives for any definition. At bounds of three SEPA found three,
@@ -95,6 +95,34 @@ for its entry (the history is one walk from the initial state), and two from one
 branches exclude each other, an effect in one and a self-emit in the other (what one branch
 produces is never present with the other's; a state entered by a branching plan holds one
 branch's products; an awaiting state needs an unconditional request).
+
+Two corrections of 2026-11-02. First, the generated transition passed the plan's result to
+`Commit` as an argument, and Apalache inlines an argument at each of its uses, so each copy drew
+its own `Gen` values: the copy that decided the effects could take one branch of the plan while
+the copy that decided the events took the other. The travel booking's request then left neither
+its search nor its nothing-to-book event behind, from the initial state itself. The result is
+now bound once with a LET; the duplication only added behaviours, so nothing proven before is
+weakened, and every plan was being translated several times over. Second, Apalache's transition
+numbering, read from its intermediate modules (`--write-intermediate`): Drop is 0, Refuse 1, the
+four effect moves 2 to 5 (dispatch, complete, fail, lost; the last disabled without `--drop`),
+and the fired transitions follow from 6. SEPA therefore has 61 transitions, 0 to 60, and the two
+bounds-three halves covered 0 to 59. Transition 60, the attempt's failed reversal, run alone,
+is disabled at bounds three, as every Attempt transition is: an Attempt sits at depth four, so
+no three-node shape holds one. The bounds-three result stands, with that footnote: at three
+nodes the attempt level is vacuous, and the four-node shape File, Batch, Transaction, Attempt is
+the first to exercise it.
+
+The travel booking's counterexamples at bounds two, in order: a visited set that skipped a
+state because a self-loop passed for its entry (the history is one walk from the initial state);
+a search effect live beside a queued nothing-to-book event, which turned out to be the inlining
+defect above, though the rule it prompted is true and stays (what one branch of a plan produces
+is never present with the other's); a trip in its searching state with no search pending after
+the nothing-to-book branch (an awaiting state needs an unconditional request; a state entered by
+a branching plan holds one branch's products); the defect itself; and a request that created no
+reservation while taking the search branch, since the abstraction chooses the number of
+children independently of the count the plan tests (a created child is present only where its
+creation is on every path, not inside a loop over a collection). A precision improvement left
+for later: tie the abstract count of a collection to the number of children created from it.
 
 The bound limits the shape of the pre-state the step check starts from, so it limits what the
 proof can say. A property that relates siblings is exercised only where the siblings fit: one

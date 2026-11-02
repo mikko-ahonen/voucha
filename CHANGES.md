@@ -187,6 +187,13 @@
   and named. The checkers run under deadlines (`voucha.subprocess`). The determinism check is
   `voucha verify-replay`. The testing guide is rewritten for readers who are not verification
   specialists; the formal notes and measurements moved to `docs/design/verification-notes.md`.
+- The typed specification binds a plan's result once per transition: inlined at each use, the
+  copies drew their own arbitrary values and could take different branches of the plan, a
+  spurious behaviour the travel booking exposed; every plan was also translated several times
+  over. Two rules corrected for plans that branch or loop: an awaiting state needs an
+  unconditional request, and a created child is present only where its creation is on every
+  path; two added: a state entered by a branching plan holds one branch's products, and never
+  both.
 - `voucha prove --inductive --skeleton T,T:0,...`: pin the tree shape the step check starts
   from, one run per shape, for step checks beyond the default bounds; the history of a node
   must be one walk from its initial state (the travel booking's first counterexample).
