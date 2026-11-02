@@ -243,7 +243,7 @@ We described an implemented transactional state runtime for hierarchical busines
 ## Open items for the authors
 
 - Reproduce the subset's grammar and the IR in an appendix, with one Java method, its Clojure equivalent, its IR, and the generated P, TLA+ and typed TLA+ side by side.
-- Decide whether to model the resolution policies as steps (section 3.4) before claiming anything about them.
+- Decided (2 November 2026): the resolution policies stay abstracted to outcome events and the paper claims nothing about them; section 3.4 and the limitations say so. Target: an arXiv preprint once the travel booking's induction and the shape-by-shape step checks at four and five nodes are in; a venue after that.
 - Rerun the induction at bounds of four, or make the bound-independence argument; bounds of three cost 18 h of solving for SEPA's step and found three shapes, all closed by history rules.
 - Run the loop on a third definition, written by someone else, to test the claim that the generated rules suffice.
 - Verify the inductive-invariant-inference references added to section 7.4 [45–55]; the positioning against Kondo's regular invariants is the one to defend.
