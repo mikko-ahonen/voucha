@@ -81,7 +81,7 @@ with an 8 GB heap under a 28 GB address-space cap for the long runs.
 | SEPA step, transitions 0 to 29 and 30 to 59 | 3,3,3 | hold: 15 h, 3 h 21 min |
 | Travel booking, TLC, one reservation / two | instance | no violation, 117,205 distinct states / beyond four hours |
 | Travel booking, initial state / implication | 2,2,2 | hold |
-| Travel booking, step | 2,2,2 | five counterexamples so far: three generator gaps, one generator defect, one abstraction artefact (below); rerun in progress |
+| Travel booking, step | 2,2,2 | holds, 1 h 9 min, after five counterexamples: three generator gaps, one generator defect, one abstraction artefact (below); no lemma |
 
 Every counterexample to induction read so far was a state the runtime cannot produce, and each
 became a rule the generator derives for any definition. At bounds of three SEPA found three,

@@ -28,7 +28,7 @@ and the permissions.
 - **Mistakes are compile errors.** Unreachable states, dead ends, unhandled outcomes and
   rules that can never be satisfied are caught before anything runs.
 - **Proven, not just tested.** The inductive invariant is generated from the definition, and
-  both examples are proven with their business invariants and no hand-written lemma.
+  all three examples are proven with their business invariants and no hand-written lemma.
 - **SQL is the interface.** Submit events from your own transaction, carry out effects as a
   participant in one transaction, from any language with a PostgreSQL driver.
 - **Operable.** `voucha why` names what blocks a node. Interventions are events with an

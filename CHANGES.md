@@ -203,6 +203,8 @@
   timeouts, bookings and the charge under the query policy, compensation through the
   reservations and two retry limits, five provable business invariants. The simulator found the
   cycle defect in its first version, a failure left from the last cycle passing for this one's.
+  Proven at the default bounds with no lemma, after five counterexamples to induction that were
+  the generator's and the translation's, not the process's.
   The fake effect adapter records each call's request.
 - The step check at bounds of three, SEPA: each shape it found was a state the bound-two
   invariant admitted that needs three nodes, unreachable, and each became a rule. A node of the
