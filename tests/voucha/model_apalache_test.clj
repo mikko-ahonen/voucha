@@ -142,4 +142,8 @@
                                 :children {"Reservation" 2} :max-repeat 2 :allow-drop false})
                  "travel_booking_typed.tla")]
     (is (str/includes? tla "BranchExclusion ==\n  /\\ \\A n \\in DOMAIN nodes : nodes[n].type = \"Trip\" =>\n       ~(\\E e \\in DOMAIN effects : effects[e].owner = n /\\ effects[e].spec = \"inventory.search\")\n       \\/ ~(\\E j \\in DOMAIN queue : queue[j].target = n /\\ queue[j].source = n /\\ queue[j].evt = \"NothingToBook\")"))
+    (is (str/includes? tla "BranchPresence ==\n  /\\ \\A n \\in DOMAIN nodes : (nodes[n].type = \"Trip\" /\\ nodes[n].state = \"TRIP_SEARCHING\") =>\n       (\\E e \\in DOMAIN effects : effects[e].owner = n /\\ effects[e].spec \\in {\"inventory.search\"} /\\ Pending(e))\n       \\/ (\\E j \\in DOMAIN queue : queue[j].target = n /\\ queue[j].source = n /\\ queue[j].evt \\in {\"NothingToBook\"})")
+        "a node in the state the branching plan enters holds one branch's products")
+    (is (not (str/includes? tla "spec = \"inventory.search\" -> {\"TRIP_SEARCHING\"")) "the conditional call does not make searching an awaiting state")
+    (is (str/includes? tla "t = \"Trip\" /\\ spec = \"client.offer\" -> {\"TRIP_OFFERED\"}") "an unconditional call does")
     (is (str/includes? (get (apa/generate sepa config) "file_batch_transaction_typed.tla") "BranchExclusion ==\n  TRUE"))))

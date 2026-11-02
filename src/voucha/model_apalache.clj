@@ -564,6 +564,34 @@
         :when (seq needs)]
     [nt ct (sort needs) (sort (set (map :to (filter #(some #{k} (:commands %)) ts))))]))
 
+(defn- always-calls?
+  "Whether a transition's plan creates the effect on every path; a code
+  handler that declares it is taken to."
+  [{:keys [plan effects]} spec]
+  (letfn [(ops? [ops]
+            (some (fn [[kind & args]]
+                    (case kind
+                      (:call :store) (= spec (first args))
+                      :if (and (ops? (second args)) (ops? (nth args 2)))
+                      :let (ops? (rest args))
+                      false))
+                  ops))]
+    (if plan (boolean (ops? plan)) (boolean (some #{spec} effects)))))
+
+(defn- awaiting-states
+  "The states in which a node of `nt` is sure to have `spec` pending: reached
+  from a transition that always requests it, without the outcome events, and
+  not also reachable there from an entry that may not have requested it."
+  [specs nt spec]
+  (let [mine (filter #(= nt (:node-type %)) (:transitions specs))
+        final (set (keep (get-in specs [:effects spec]) [:completion-event :failure-event :timeout-event]))
+        terminal (set (get-in specs [:node-types nt :terminal-states]))
+        always (filter #(and (some #{spec} (:effects %)) (always-calls? % spec)) mine)
+        region (reduce into #{} (map #(reach-avoiding specs nt (:to %) final) always))
+        entries (filter #(and (contains? region (:to %)) (not (contains? region (:from %))) (not (some #{%} always))) mine)
+        tainted (reduce into #{} (map #(reach-avoiding specs nt (:to %) final) entries))]
+    (sort (remove terminal (remove tainted region)))))
+
 (defn- branch-products
   "What a vector of plan ops produces that stays visible: the effects it
   creates and the events it queues for the node itself, as [effects self-emits]."
@@ -598,6 +626,23 @@
                        (for [e eb v va :when (and (not (ea e)) (not (va e)))] [e v]))
          :when (and (only-creator? e) (only-emitter? v))]
      [nt e v])))
+
+(defn- branch-presence-rules
+  "A state entered only by a transition whose plan branches at its top level,
+  with no transition from the state to itself: a node there holds one branch's
+  products, an effect pending or a self-emit queued. As [node-type state
+  [[effects self-emits] ...]], for branches that all produce something."
+  [specs]
+  (for [t (:transitions specs)
+        :let [nt (:node-type t) st (:to t)
+              mine (filter #(= nt (:node-type %)) (:transitions specs))
+              entries (filter #(and (= st (:to %)) (not= st (:from %))) mine)]
+        :when (and (:plan t) (= [t] entries) (not-any? #(and (= st (:from %)) (= st (:to %))) mine))
+        [kind _ then-ops else-ops] (:plan t)
+        :when (= :if kind)
+        :let [branches [(branch-products specs nt then-ops) (branch-products specs nt else-ops)]]
+        :when (every? (fn [[es vs]] (or (seq es) (seq vs))) branches)]
+    [nt st branches]))
 
 (defn- tables [specs]
   (let [nts (sort-by key (:node-types specs))
@@ -695,6 +740,14 @@
                                  states (remove (set (get-in specs [:node-types nt :terminal-states]))
                                                 (reduce into #{} (map #(reach-avoiding specs nt (:to %) final) (filter #(some #{spec} (:effects %)) ts))))]]
                        (str "t = " (q nt) " /\\ spec = " (q spec) " -> " (tla-set (map q (sort states)))))
+                     "{}") "\n"
+            ;; the states in which a node is sure to have the effect pending: entered by a transition
+            ;; that always requests it, and by nothing that may not have
+            "\\* @type: (Str, Str) => Set(Str);\n"
+            "AwaitingStates(t, spec) == "
+            (case-of (for [[nt ts] (sort-by key by-type), spec (sort (set (mapcat :effects ts)))
+                           :let [states (awaiting-states specs nt spec)] :when (seq states)]
+                       (str "t = " (q nt) " /\\ spec = " (q spec) " -> " (tla-set (map q states))))
                      "{}") "\n"
             ;; states every transition into which queues an event for the node itself: transient, never
             ;; idle; the events those transitions queue, one of which is pending while the node is there
@@ -933,6 +986,17 @@
        "\\* A plan that branches produces one branch's effects and self-emits or the other's: for a transition that\n"
        "\\* fires once per node, an effect only it creates and a self-emit only it queues, from different branches,\n"
        "\\* are never present together.\n"
+       "\\* A state entered only by a plan that branches, and not left for itself: a node there holds one branch's\n"
+       "\\* products, an effect pending or a self-emit queued.\n"
+       "BranchPresence ==\n"
+       (let [present (fn [[es vs]]
+                       (str/join " \\/ "
+                                 (concat (when (seq es) [(str "(\\E e \\in DOMAIN effects : effects[e].owner = n /\\ effects[e].spec \\in " (tla-set (map q (sort es))) " /\\ Pending(e))")])
+                                         (when (seq vs) [(str "(\\E j \\in DOMAIN queue : queue[j].target = n /\\ queue[j].source = n /\\ queue[j].evt \\in " (tla-set (map q (sort vs))) ")")]))))
+             rules (for [[nt st branches] (branch-presence-rules specs)]
+                     (str "  /\\ \\A n \\in DOMAIN nodes : (nodes[n].type = " (q nt) " /\\ nodes[n].state = " (q st) ") =>\n"
+                          "       " (str/join "\n       \\/ " (map present branches))))]
+         (if (empty? rules) "  TRUE\n" (str (str/join "\n" rules) "\n")))
        "BranchExclusion ==\n"
        (let [rules (for [[nt e v] (branch-exclusion-rules specs)]
                      (str "  /\\ \\A n \\in DOMAIN nodes : nodes[n].type = " (q nt) " =>\n"
@@ -1344,7 +1408,7 @@ WellFormed ==
   /\\ \\A e1, e2 \\in DOMAIN effects : (e1 < e2 /\\ effects[e1].owner = effects[e2].owner /\\ effects[e1].spec = effects[e2].spec) => ~Pending(e1)
   \\* a node in a state where it awaits an effect has one pending
   /\\ \\A n \\in DOMAIN nodes : \\A spec \\in EffectSpecs :
-       nodes[n].state \\in LiveOwnerStates(nodes[n].type, spec) => \\E e \\in DOMAIN effects : effects[e].owner = n /\\ effects[e].spec = spec /\\ Pending(e)
+       nodes[n].state \\in AwaitingStates(nodes[n].type, spec) => \\E e \\in DOMAIN effects : effects[e].owner = n /\\ effects[e].spec = spec /\\ Pending(e)
   /\\ \\A j \\in DOMAIN queue : queue[j].eff = NoId \\/ queue[j].eff \\in DOMAIN effects
   \\* an auto request is the node's own; a fresh child, still in its initial state, has its creation command queued
   /\\ \\A j \\in DOMAIN queue : queue[j].auto => queue[j].source = queue[j].target
@@ -1353,7 +1417,7 @@ WellFormed ==
   /\\ \\A n \\in DOMAIN nodes : SelfEmitEvents(nodes[n].type, nodes[n].state) /= {} =>
        \\E j \\in DOMAIN queue : queue[j].target = n /\\ queue[j].evt \\in SelfEmitEvents(nodes[n].type, nodes[n].state)
   /\\ PokedWhenEnabled /\\ NoDeadNode /\\ GuardClosures /\\ FallbackStates /\\ CreatedChildrenPresent /\\ CommandedChildren
-  /\\ CommandProvenance /\\ PokeOrder /\\ BranchExclusion
+  /\\ CommandProvenance /\\ PokeOrder /\\ BranchExclusion /\\ BranchPresence
 TypeOK ==
   /\\ nodes = Gen(NodeBound)
   /\\ queue = Gen(QueueBound)
