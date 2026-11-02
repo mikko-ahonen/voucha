@@ -578,6 +578,21 @@
                   ops))]
     (if plan (boolean (ops? plan)) (boolean (some #{spec} effects)))))
 
+(defn- always-creates?
+  "Whether a transition's plan creates a child of `ct` on every path: not inside
+  an :each, which may run zero times, nor a :when. A code handler that
+  declares the type is taken to."
+  [{:keys [plan creates]} ct]
+  (letfn [(ops? [ops]
+            (some (fn [[kind & args]]
+                    (case kind
+                      :child (= ct (second args))
+                      :if (and (ops? (second args)) (ops? (nth args 2)))
+                      :let (ops? (rest args))
+                      false))
+                  ops))]
+    (if plan (boolean (ops? plan)) (boolean (some #{ct} creates)))))
+
 (defn- awaiting-states
   "The states in which a node of `nt` is sure to have `spec` pending: reached
   from a transition that always requests it, without the outcome events, and
@@ -1005,11 +1020,12 @@
                           "       ~(\\E e \\in DOMAIN effects : effects[e].owner = n /\\ effects[e].spec = " (q e) ")\n"
                           "       \\/ ~(\\E j \\in DOMAIN queue : queue[j].target = n /\\ queue[j].source = n /\\ queue[j].evt = " (q v) ")"))]
          (if (empty? rules) "  TRUE\n" (str (str/join "\n" rules) "\n")))
-       "\\* A state every entry into which creates a child of a type: such a child is there, not yet done,\n"
-       "\\* or the event by which it finished is still queued for the parent.\n"
+       "\\* A state every entry into which creates a child of a type, on every path of its plan: such a child is\n"
+       "\\* there, not yet done, or the event by which it finished is still queued for the parent.\n"
        "CreatedChildrenPresent ==\n"
        (let [rules (for [[[nt st] incoming] (sort-by key (group-by (juxt :node-type :to) (remove #(= (:from %) (:to %)) (:transitions specs))))
-                         :let [common (reduce clojure.set/intersection (map (comp set :creates) incoming))]
+                         :let [common (reduce clojure.set/intersection
+                                              (map (fn [t] (set (filter #(always-creates? t %) (:creates t)))) incoming))]
                          :when (and (seq incoming) (seq common))
                          ct (sort common)]
                      (str "  /\\ \\A n \\in DOMAIN nodes : (nodes[n].type = " (q nt) " /\\ nodes[n].state = " (q st) ") =>\n"
