@@ -725,6 +725,19 @@
                   xs (for [[[nt a b] ts] (sort-by key edges) :when (and (some :auto ts) (every? :auto ts))]
                        (str "(t = " (q nt) " /\\ a = " (q a) " /\\ b = " (q b) ")"))]
               (if (empty? xs) "FALSE" (str/join " \\/ " xs))) "\n"
+            ;; the states of a type, and whether a set of visited states is connected from the
+            ;; initial one through the transitions: a node's history is one walk, so every state
+            ;; it visited was reached from the initial state through states it visited. The
+            ;; per-state rule above cannot say this where a state has a self-loop or lies on a
+            ;; cycle; the closure, grown once per state, can.
+            "\\* @type: (Str) => Set(Str);\n"
+            "StatesOf(t) == "
+            (case-of (for [[nt spec] nts] (str "t = " (q nt) " -> " (tla-set (map q (sort (:states spec)))))) "{}") "\n"
+            "\\* @type: (Str, Set(Str)) => Bool;\n"
+            "ConnectedVisited(t, visited) ==\n"
+            "  LET \\* @type: (Set(Str), Str) => Set(Str);\n"
+            "      Grow(reached, s0) == reached \\cup { s \\in visited : \\E p \\in reached : p \\in PrevOf(t, s) }\n"
+            "  IN visited \\subseteq ApaFoldSet(Grow, {InitialOf(t)}, StatesOf(t))\n"
             ;; a command sent only when creating the child: the first event the child sees
             "\\* @type: (Str) => Bool;\n"
             "HasCreationCommand(pt) == "
@@ -1207,6 +1220,8 @@ WellFormed ==
                                     /\\ (s = InitialOf(nodes[n].type) \\/ \\E p \\in nodes[n].visited : p \\in PrevOf(nodes[n].type, s))
                                     \\* and the trajectory is a path: the current state lies ahead of every visited one
                                     /\\ nodes[n].state \\in ReachOf(nodes[n].type, s)
+                               \\* and the whole history is one walk from the initial state
+                               /\\ ConnectedVisited(nodes[n].type, nodes[n].visited)
   \\* a node came from nothing (created, still in its initial state) or from a state with a transition into its own
   /\\ \\A n \\in DOMAIN nodes : (nodes[n].prev = \"\" /\\ nodes[n].state = InitialOf(nodes[n].type))
                                \\/ nodes[n].prev \\in PrevOf(nodes[n].type, nodes[n].state)

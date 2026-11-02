@@ -109,4 +109,6 @@
         "settlement's target is entered by nothing else either; its children are terminal and queue nothing")
     (is (str/includes? tla "t = \"Transaction\" /\\ ev = \"TransactionReady\" -> (\"TX_SCREENING\" \\in visited /\\ \"TX_SCREENED\" \\in visited)"))
     (is (str/includes? tla "(nodes[c].type = \"Transaction\" /\\ \\E s \\in nodes[c].visited : s \\in {\"TX_COMPLETED\", \"TX_PAYING\", \"TX_PAY_RETRY_WAIT\"})\n         => \\E s \\in nodes[n].visited : s \\in {\"BATCH_PAY_TRANSACTIONS\"}"))
-    (is (str/includes? tla "AutoOnlyEdge(t, a, b) == (t = \"Batch\" /\\ a = \"BATCH_PAY_TRANSACTIONS\" /\\ b = \"BATCH_COMPLETED\")"))))
+    (is (str/includes? tla "AutoOnlyEdge(t, a, b) == (t = \"Batch\" /\\ a = \"BATCH_PAY_TRANSACTIONS\" /\\ b = \"BATCH_COMPLETED\")"))
+    (is (str/includes? tla "IN visited \\subseteq ApaFoldSet(Grow, {InitialOf(t)}, StatesOf(t))") "a history is one walk from the initial state")
+    (is (str/includes? tla "/\\ ConnectedVisited(nodes[n].type, nodes[n].visited)"))))
