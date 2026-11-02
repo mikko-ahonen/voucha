@@ -1,13 +1,14 @@
-# A Transactional State Runtime for Hierarchical Business Processes over Autonomous Services, with Verification Derived from the Executable Handlers
+# Proving Hierarchical Business Processes from Their Executable Handlers: A Transactional State Runtime with a Generated Inductive Invariant
 
-Working research-paper draft — 2 November 2026, revised after the third example and the shape-by-shape tooling
-Authors: [To be added] Status: System-description draft with first measurements. Whether the contribution is new is an open question this draft exists to settle; see the open items at the end.
+Mikko Ahonen, voucha (mikko@voucha.net)
+
+Preprint draft, 2 November 2026. Everything stated as measured was measured; the rows marked in progress are running at the time of writing, and the status note at the end says what remains.
 
 ## Abstract
 
 Coordinating a business process across autonomous services is difficult when the services commit local state independently, messages are delayed, and the outcome of an external operation can remain unknown after a timeout or a crash. Distributed ACID transactions require the participants' cooperation; sagas and durable workflows place the correctness obligations on application-specific retry and compensation logic [42]. We describe an implemented runtime that keeps the control state of a business process in one durable hierarchical state machine, a tree of typed nodes. Processing an input event is one database transaction that writes one checkpoint and durably records the intents for the external operations the handler requested. The operations run after commit, independently of the runtime, and report their outcomes as events; an outcome that never arrives is represented as unknown, never as failure.
 
-The transition handlers are executable: a restricted subset of Clojure, and annotated Java methods read by an extractor, into one intermediate representation (IR) the runtime itself interprets. From the same IR the tooling generates a P model, a TLA+ specification for exhaustive checking by TLC, and a typed, abstracted TLA+ specification for Apalache, on which an inductive invariant is checked: the initial state satisfies it, every step preserves it, and it implies the properties, which is a proof for every tree size when the three checks pass. The invariant is generated from the definition. On both examples, a four-level SEPA file process in Clojure and an order process in Java, the three checks pass with no lemma written by hand, for the framework's properties, that no event is rejected, no child is in a state its parent forbids and no tree goes quiet before finishing, and for the examples' declared business invariants, that a payment never succeeds without its debit, a transaction is never paid twice, an order never ships unpaid and is never charged twice while a request may still be acted on. The SEPA checks pass again when the step check starts from any three-node shape instead of two. A third example, OMG's travel booking scenario transcribed from *BPMN 2.0 by Example*, a saga with the client in the loop, compensation and two retry limits, was the first definition not shaped alongside the generator: its first day at bounds of two produced five counterexamples to induction, three of them guarantees the generator did not yet derive, one a defect in the translation of plans that branch, one an artefact of the abstraction, and no lemma. Every counterexample to induction read on the way, more than twenty, was a guarantee of the runtime the invariant lacked, and each is now derived from the definition; the three found at the larger bound are about history, which two variables the runtime need not keep let the invariant state. The induction also found a defect no simulated or enumerated run had reached, an operator's cancel while a charge was in flight. A conformance suite runs the same event sequences through the runtime and the model, and a differential test runs the same orders through the Java methods and the plans extracted from them. We report the measurements: the state counts TLC visits, where enumeration stops, what a proof step costs and where the solver stops. We position the runtime against artifact-centric business process management, supervisory control, verified reconcilers, transactional serverless functions, model-to-code systems and inductive invariant inference. We do not claim a proof that the translation preserves the semantics of every handler, a model of PostgreSQL's transaction and locking behaviour, or anything about an external participant beyond what the kernel records.
+The transition handlers are executable: a restricted subset of Clojure, and annotated Java methods read by an extractor, into one intermediate representation (IR) the runtime itself interprets. From the same IR the tooling generates a P model, a TLA+ specification for exhaustive checking by TLC, and a typed, abstracted TLA+ specification for Apalache, on which an inductive invariant is checked: the initial state satisfies it, every step preserves it, and it implies the properties, which is a proof for every tree size when the three checks pass. The invariant is generated from the definition. On the two examples developed alongside it, a four-level SEPA file process in Clojure and an order process in Java, the three checks pass with no lemma written by hand, for the framework's properties, that no event is rejected, no child is in a state its parent forbids and no tree goes quiet before finishing, and for the examples' declared business invariants, that a payment never succeeds without its debit, a transaction is never paid twice, an order never ships unpaid and is never charged twice while a request may still be acted on. The SEPA checks pass again when the step check starts from any three-node shape instead of two. A third example, OMG's travel booking scenario transcribed from *BPMN 2.0 by Example*, a saga with the client in the loop, compensation and two retry limits, was the first definition not shaped alongside the generator: its first day at bounds of two produced five counterexamples to induction, three of them guarantees the generator did not yet derive, one a defect in the translation of plans that branch, one an artefact of the abstraction, and no lemma. Every counterexample to induction read on the way, more than twenty, was a guarantee of the runtime the invariant lacked, and each is now derived from the definition; the three found at the larger bound are about history, which two variables the runtime need not keep let the invariant state. The induction also found a defect no simulated or enumerated run had reached, an operator's cancel while a charge was in flight. A conformance suite runs the same event sequences through the runtime and the model, and a differential test runs the same orders through the Java methods and the plans extracted from them. We report the measurements: the state counts TLC visits, where enumeration stops, what a proof step costs and where the solver stops. We position the runtime against artifact-centric business process management, supervisory control, verified reconcilers, transactional serverless functions, model-to-code systems and inductive invariant inference. We do not claim a proof that the translation preserves the semantics of every handler, a model of PostgreSQL's transaction and locking behaviour, or anything about an external participant beyond what the kernel records.
 
 Keywords: hierarchical state machines; transactional orchestration; system-of-systems; intents; uncertain outcomes; model checking; TLA+; P; Apalache; inductive invariants; business process verification.
 
@@ -47,7 +48,7 @@ An unresolved charge is represented as possibly applied, not as failed. Dependin
 
 ### 3.1 Definitions and plans
 
-A definition declares the node types with their states, initial and terminal states, counters, the states their children may be in per parent state, and the events each state ignores; the transitions, each with its guards (parent or ancestor state, counter comparisons, counters covering the children, no outstanding effects); the routing of events from one node type to an ancestor type; and the effect specifications with their dispatch, completion, failure and timeout events. Every transition has a plan: a list of operations (set and increment a field, request an effect, await its outcome, emit an event, create a child, loop over a collection, branch) over expressions on the node's data and the event's payload. Plans in the Clojure subset are the data the runtime interprets. Annotated Java methods in a declared subset are read from source into the same IR; a method outside the subset fails assembly by name, or is kept as code and abstracted by the models to everything the definition says it may do. The compiler derives from each plan the events it emits, the effects it requests, the children it creates and the commands it sends them, and rejects a plan that disagrees with the transition's declaration. The grammar of the subset is in the definition reference of the repository; the paper's appendix should reproduce it.
+A definition declares the node types with their states, initial and terminal states, counters, the states their children may be in per parent state, and the events each state ignores; the transitions, each with its guards (parent or ancestor state, counter comparisons, counters covering the children, no outstanding effects); the routing of events from one node type to an ancestor type; and the effect specifications with their dispatch, completion, failure and timeout events. Every transition has a plan: a list of operations (set and increment a field, request an effect, await its outcome, emit an event, create a child, loop over a collection, branch) over expressions on the node's data and the event's payload. Plans in the Clojure subset are the data the runtime interprets. Annotated Java methods in a declared subset are read from source into the same IR; a method outside the subset fails assembly by name, or is kept as code and abstracted by the models to everything the definition says it may do. The compiler derives from each plan the events it emits, the effects it requests, the children it creates and the commands it sends them, and rejects a plan that disagrees with the transition's declaration. The grammar of the subset is in the definition reference of the repository; Appendix A summarises it and shows one transition in every form, the Java method, the plan extracted from it, its P, its TLA+ and its typed TLA+.
 
 ### 3.2 One event, one transaction
 
@@ -127,8 +128,8 @@ An event the definition handles but nothing in it produces, an operator's cancel
 | An unknown outcome is never read as failure | Runtime policies; the models abstract them to outcome events | Effect lifecycle and stranded-effect tests; `--drop` in the models |
 | The models are the handlers | Plans in the declared subset; code handlers are abstracted | Conformance suite, Java differential test, fault-injection tests |
 | S1–S3 hold of the instance | The instance checked, bounds and fairness stated | TLC state counts, section 8 |
-| S1–S3 hold for every size | Under the abstraction of 5.3, and relative to the bounded shapes the step check starts from | Both examples at bounds of two and SEPA at bounds of three: all three checks pass, no lemmas, section 8.3 |
-| Business invariants | The provable class, under the same abstraction and bounds; the checkable class by the simulator, the models and the oracle only | Both examples: proven with the framework's properties, section 10 |
+| S1–S3 hold for every size | Under the abstraction of 5.3, and relative to the bounded shapes the step check starts from | All three examples at bounds of two and SEPA at bounds of three: all three checks pass, no lemmas, section 8.3 |
+| Business invariants | The provable class, under the same abstraction and bounds; the checkable class by the simulator, the models and the oracle only | All three examples: proven with the framework's properties, section 10 |
 
 ## 7. Relation to existing research
 
@@ -191,7 +192,7 @@ Four defects are planted in the test suite. Removing the rule by which a failed 
 
 The bounds are the sizes of the arbitrary state the step check starts from: nodes, queued events, effects. The first version of the typed specification, carrying the nested collections of the data, exhausted an 8 GB heap at the first step; the abstraction of section 5.3 and the specialisation made a step cost seconds.
 
-The loop of section 5.3 was then run with the step check as the oracle, on SEPA and then on the order example through the same path with its schemas declared from Java. Some twenty counterexamples to induction were read at bounds of two, and three more at bounds of three (below). Every one was a state the runtime cannot produce, and every one became a rule derived from the definition, which the generator produces for any definition: the structural rules of section 5.3, the two lemma shapes SEPA first needed, and the six rules about effect instances the order example needed. Neither example needs a lemma file. With the examples' provable business invariants among the properties, all three checks pass on both: the properties S1 to S3, and that a payment never succeeds without its debit, a transaction is never paid twice, a settled batch's transactions are settled, an order never ships unpaid, is never charged twice while a request may still be acted on, and holds no stock once cancelled, hold in every reachable state of every input, under the abstraction of 5.3 and relative to the bounded shapes.
+The loop of section 5.3 was then run with the step check as the oracle, on SEPA and then on the order example through the same path with its schemas declared from Java. Some twenty counterexamples to induction were read at bounds of two, and three more at bounds of three (below). Every one was a state the runtime cannot produce, and every one became a rule derived from the definition, which the generator produces for any definition: the structural rules of section 5.3, the two lemma shapes SEPA first needed, and the six rules about effect instances the order example needed. No example needs a lemma file. With the examples' provable business invariants among the properties, all three checks pass on all three: the properties S1 to S3, and that a payment never succeeds without its debit, a transaction is never paid twice, a settled batch's transactions are settled, an order never ships unpaid, is never charged twice while a request may still be acted on, and holds no stock once cancelled, a trip is confirmed on exactly one completed charge and every reservation booked, a reservation is reversed with its provider only after a booking, and a failed trip has reversed every booking it made, hold in every reachable state of every input, under the abstraction of 5.3 and relative to the bounded shapes.
 
 The order example's first step check also found a real defect: an operator's cancel while a charge was in flight, after which the charge completed and its event reached a node that could not take it. No run of the simulator or of TLC had reached it, because neither sent an operator's event; the induction starts from every well-formed state. The example now defers a cancel until the charge settles and records a completed charge for a refund. The simulator and TLC since inject the events nothing in the definition produces (section 5.5), and with that TLC found the same cancel landing in two more states that had no answer to it, now handled or declared ignored; the SEPA definition gained the corresponding ignores for a cancel after screening and for outcomes a cancel overtook.
 
@@ -215,7 +216,7 @@ RQ7 — Generality of the derived invariant. Run the loop on a definition writte
 
 A definition states, as an `:invariants` section, properties of every tree beyond what the framework checks, in the plan IR's expression language over the nodes (types, states, parents, subtrees, data) and the effects (names, owners, statuses), with named predicates inlined by the compiler. Two findings of the design's review shape it. Properties split into *provable*, over the tree, the effects and scalar fields with quantifiers, and *checkable*, anything with a count, a sum or a collection field. And cardinality is stated as pair quantifiers, at most one, exactly one, none, since cardinality is among the costly encodings for the solver; every property the examples need has that form.
 
-Implemented: the compiler validates every name against the definition and derives each property's class; the simulator evaluates the properties on every world it explores and the runtime oracle over every tree's rows, a violation naming the property and the node it fails for; the P model asserts them after every step and the TLC specification checks them as invariants, both classes; and the provable ones join the typed specification's properties, so the induction proves them (section 8.3). SEPA declares five, all provable; the order four, one checkable (the total charged is the lines' total, a sum). Each example has a test that a planted defect the framework's properties cannot see is caught by its own property: an attempt that reports its debit done without requesting it is found by the simulator on the first world that pays it, and by TLC and the P checker. The first evaluation also found the reference model cancelling a terminal node's completed effects along with the live ones, which the kernel does not, a divergence the conformance suite had never compared.
+Implemented: the compiler validates every name against the definition and derives each property's class; the simulator evaluates the properties on every world it explores and the runtime oracle over every tree's rows, a violation naming the property and the node it fails for; the P model asserts them after every step and the TLC specification checks them as invariants, both classes; and the provable ones join the typed specification's properties, so the induction proves them (section 8.3). SEPA declares five, all provable; the order four, one checkable (the total charged is the lines' total, a sum); the travel booking five, all provable. Each example has a test that a planted defect the framework's properties cannot see is caught by its own property: an attempt that reports its debit done without requesting it is found by the simulator on the first world that pays it, and by TLC and the P checker. The first evaluation also found the reference model cancelling a terminal node's completed effects along with the live ones, which the kernel does not, a divergence the conformance suite had never compared.
 
 The headline example is "one charge request per order", stated over every charge effect the provider may have acted on, not cancelled before dispatch and not definitely failed, since the example retries a refused charge under a new key; a request that timed out here may have succeeded there, so it still counts, and a retry after it is the violation. Whether the provider honoured the idempotency key is the adapter's contract, outside the kernel's record.
 
@@ -239,28 +240,102 @@ The headline example is "one charge request per order", stated over every charge
 
 The methodological point is that executable handler logic in a restricted application language permits mechanical derivation of the formal artifacts, through a bounded check, an exhaustive check and an induction, with no separate design to maintain. Its novelty must be judged against executable statechart translations and verified controllers, and against the measurements of section 8, which show where each backend stops.
 
-The results reframe the claim: the inductive invariant of a queued hierarchical state machine is a function of its definition, on two examples of different shape and authoring language, with no lemma written by hand, and the declared business invariants ride on it without lemmas of their own. The loop that found the rules was a dialogue with the solver; for a third definition it is a check, until a counterexample names a guarantee the generator does not yet derive. That places the work against inductive invariant inference for distributed protocols (section 7.4) rather than against code-to-specification correspondence alone: the generator is to this runtime what Kondo's regular invariants are to message passing, a fixed schema of guarantees instantiated per definition, with the application's part left to be written, here empty.
+The results reframe the claim: the inductive invariant of a queued hierarchical state machine is a function of its definition, on three examples of different shape and authoring language, the third written by someone else, with no lemma written by hand, and the declared business invariants ride on it without lemmas of their own. The loop that found the rules was a dialogue with the solver; for the third definition it was a check that failed five times in a day, each time naming a guarantee the generator did not yet derive or a defect in the tooling, and then passed. That places the work against inductive invariant inference for distributed protocols (section 7.4) rather than against code-to-specification correspondence alone: the generator is to this runtime what Kondo's regular invariants are to message passing, a fixed schema of guarantees instantiated per definition, with the application's part left to be written, here empty.
 
 Three extensions would strengthen a publication. The third definition, written by someone else, is in hand and is doing what it was for: in one day it found three guarantees the generator lacked, a defect in the translation of branching plans, and an artefact of the abstraction, and needed no lemma; its step check closed without one on the sixth run. Trace validation or a refinement proof would close the gap between the models and the PostgreSQL-backed runtime. Modelling the resolution policies as steps against a participant contract would let the models say something about the policies themselves, and connect to partial-observation supervisory control: the strongest global invariant enforceable with a given mix of retryable, queryable and manually resolvable operations.
 
 ## 13. Conclusion
 
-We described an implemented transactional state runtime for hierarchical business processes over autonomous services: each event is one atomic checkpoint with its durable intents; participants act independently and report asynchronously; unresolved effects are explicit and resolved by declared policies. The executable Java and Clojure handlers are extracted into one IR and translated into P, into TLA+ for exhaustive checking with symmetry reduction, and into a typed, abstracted TLA+ specification on which an inductive invariant, derived from the definition, is checked by Apalache. The measurements say where enumeration stops, what a proof step costs and where the solver stops. The claim is limited: the framework's properties and the examples' declared business invariants are checked exhaustively for instances, and proven for every size on both examples under a stated abstraction and relative to a bound, with an invariant generated entirely from the definition; runtime refinement remains outside. Whether this conjunction is a contribution is the question the open items below are meant to settle.
+We described an implemented transactional state runtime for hierarchical business processes over autonomous services: each event is one atomic checkpoint with its durable intents; participants act independently and report asynchronously; unresolved effects are explicit and resolved by declared policies. The executable Java and Clojure handlers are extracted into one IR and translated into P, into TLA+ for exhaustive checking with symmetry reduction, and into a typed, abstracted TLA+ specification on which an inductive invariant, derived from the definition, is checked by Apalache. The measurements say where enumeration stops, what a proof step costs and where the solver stops. The claim is limited: the framework's properties and the examples' declared business invariants are checked exhaustively for instances, and proven for every size on all three examples under a stated abstraction and relative to a bound, with an invariant generated entirely from the definition and no lemma; runtime refinement remains outside. The status note lists what is running and what remains.
 
-## Open items for the authors
+## Status note
 
-- Reproduce the subset's grammar and the IR in an appendix, with one Java method, its Clojure equivalent, its IR, and the generated P, TLA+ and typed TLA+ side by side.
-- Decided (2 November 2026): the resolution policies stay abstracted to outcome events and the paper claims nothing about them; section 3.4 and the limitations say so. Target: an arXiv preprint once the travel booking's induction and the shape-by-shape step checks at four and five nodes are in; a venue after that.
-- Rerun the induction at bounds of four, or make the bound-independence argument; bounds of three cost 18 h of solving for SEPA's step and found three shapes, all closed by history rules.
-- The third definition (the travel booking) is proven at bounds of two; its induction at bounds of three and with lost outcomes is in the queue.
-- Tie the abstract count of a collection to the number of children created from it, so the abstraction stops choosing them independently.
-- Rerun the base proofs with the plan result bound once and report what a step costs now.
-- Verify the inductive-invariant-inference references added to section 7.4 [45–55]; the positioning against Kondo's regular invariants is the one to defend.
-- The P model does not inject the outside world's events; add it, so the three checkers agree on coverage.
-- Grow the planted-defect set (RQ2) and build the per-construct fidelity corpus (RQ1).
-- Verify every 2026 reference, in particular the preprints and the consortium announcement, before submission.
-- Section 8.1's TLC counts predate the SEPA definition's last ignore rules; rerun them.
-- Choose a title; the current one states the category (a transactional state runtime) rather than the mechanism.
+What is running at the time of writing, with the shape-by-shape tooling of section 8.3: the base proofs again under the corrected translation, to report what a step costs now; the travel booking at bounds of three and with lost outcomes; the order example with two items; SEPA's four shapes at four nodes and the five-node shape with two attempts under one transaction, the first that exercises the pair property over attempts. The queue is resumable and its ledger records each verdict and duration.
+
+What remains for a submission beyond the preprint: the per-construct fidelity corpus (RQ1) and a larger planted-defect set (RQ2); injection of the outside world's events into the P model and the typed specification, which the simulator and TLC already do; tying the abstract count of a collection to the number of children created from it; trace validation or a refinement argument between the models and the runtime; and a baseline comparison (RQ6).
+
+References: the USENIX entries [50, 51, 52, 54] were checked against the proceedings pages, and [45, 46, 48, 49, 55, 47] against Crossref; [53] is cited by venue and pages, its DOI unresolved at the time of writing; the 2026 preprints and the consortium announcement [33, 34, 41] are cited as found and should be re-checked before submission; section 8.1's TLC counts predate the SEPA definition's last ignore rules and should be rerun.
+
+## Appendix A. The subset, and one transition in every form
+
+The Java subset the extractor reads is the plan builder and what feeds it: reads of the node's data and the event's payload through a small value library (`Values.field`, `Values.number`, `Values.count`, `Values.isEmpty`), `equals` and `toString`, literals and locals, arithmetic and comparisons, the conditional expression, a request map built with `put`, an `if` whose branches return, a `for` over a collection that extends the plan or sums a term, and calls to the class's own private helpers, which are inlined. A method outside it fails assembly with the construct named, or is marked as code and abstracted. The plan IR the kernel interprets has the ops `set`, `inc`, `call`, `store`, `await`, `emit`, `emit-to`, `child`, `timeout`, `each`, `let`, `when` and `if`, over expressions on the node's data, the payload, bound variables, counters, collection size and sums, arithmetic, comparison and logic; names of events, effects and child types are literals, never computed.
+
+The order example's first transition, an order placed, in every form the tooling produces. The Java method, as written by the application:
+
+```java
+@Transition(nodeType = "Order", from = "ORDER_NEW", on = "OrderPlaced", to = "ORDER_VALIDATING",
+            emit = {"OrderValid", "OrderRejected"})
+public IPersistentMap placed(NodeContext ctx, Event event) {
+    Object items = event.payload("items");
+    boolean empty = Values.isEmpty(items);
+    return ctx.plan()
+        .state("ORDER_VALIDATING")
+        .set("customer", event.payload("customer"))
+        .set("items", items)
+        .emitTo(ctx.nodeId(), empty ? "OrderRejected" : "OrderValid")
+        .build();
+}
+```
+
+The plan the extractor reads from it, which is the IR the kernel runs and what a Clojure definition would write directly:
+
+```clojure
+{:node-type "Order" :from "ORDER_NEW" :on "OrderPlaced" :to "ORDER_VALIDATING"
+ :plan [[:set [:customer] [:payload :customer]]
+        [:set [:items] [:payload :items]]
+        [:if [:= [:count [:payload :items]] 0]
+         [[:emit-to :self "OrderRejected"]]
+         [[:emit-to :self "OrderValid"]]]]}
+```
+
+Its P translation, a function of the kernel machine over dynamic values:
+
+```
+// Order.ORDER_NEW -on OrderPlaced-> ORDER_VALIDATING
+fun Plan_15(node: string, payload: map[string, any], ti: int) {
+  var d0: map[string, any];
+  d0 = nodeData[node];
+  nodeData[node] = SetIn1(nodeData[node], "customer", Get(payload, "customer"));
+  nodeData[node] = SetIn1(nodeData[node], "items", Get(payload, "items"));
+  if ((Count(Get(payload, "items")) == 0)) {
+    Enqueue(node, E_OrderRejected, false, node, nodeType[node], EmptyMap());
+  } else {
+    Enqueue(node, E_OrderValid, false, node, nodeType[node], EmptyMap());
+  }
+}
+```
+
+Its TLA+ operator for TLC, over the same dynamic values, an accumulator threaded through the ops:
+
+```
+\* Order.ORDER_NEW -on OrderPlaced-> ORDER_VALIDATING
+Plan_16(node, d0, payload, ns) ==
+  LET a39 == [Acc0(d0) EXCEPT !.data = Put(@, "customer", Get(payload, "customer"))] IN
+  LET a40 == [a39 EXCEPT !.data = Put(@, "items", Get(payload, "items"))] IN
+  LET a41 == IF Eq(Count(Get(payload, "items")), 0)
+             THEN [a40 EXCEPT !.events = Append(@, [target |-> node, evt |-> "OrderRejected",
+                                                    source |-> node, sourceType |-> ns[node].type, payload |-> EmptyMap])]
+             ELSE [a40 EXCEPT !.events = Append(@, [target |-> node, evt |-> "OrderValid",
+                                                    source |-> node, sourceType |-> ns[node].type, payload |-> EmptyMap])]
+  IN a41
+```
+
+And its typed operator for Apalache, over the schema's scalar fields: the collection is not carried, so its count is an arbitrary integer, and the record field is typed:
+
+```
+\* 16: Order.ORDER_NEW -on OrderPlaced-> ORDER_VALIDATING
+Plan_16(node, d0, payload, ns, fresh, kids) ==
+  LET a37 == [Acc0(d0, fresh) EXCEPT !.data = [@ EXCEPT !.customer = payload.customer]] IN
+  LET a38 == a37 IN
+  LET a39 == IF Gen(1) = 0
+             THEN [a38 EXCEPT !.events = Append(@, [target |-> node, evt |-> "OrderRejected", eff |-> NoId, auto |-> FALSE,
+                                                    source |-> node, sourceType |-> ns[node].type, payload |-> DefaultPayload])]
+             ELSE [a38 EXCEPT !.events = Append(@, [target |-> node, evt |-> "OrderValid", eff |-> NoId, auto |-> FALSE,
+                                                    source |-> node, sourceType |-> ns[node].type, payload |-> DefaultPayload])]
+  IN a39
+```
+
+The transition's action binds the result once and commits it, `LET r == Plan_16(id, n.data, q.payload, nodes, nextId, kids) IN Commit(i, 16, "ORDER_VALIDATING", FALSE, FALSE, r, "Order")`, which is the binding section 5.4 describes.
 
 ## References
 
@@ -316,6 +391,6 @@ We described an implemented transactional state runtime for hierarchical busines
 [50] T. Hance, M. Heule, R. Martins, and B. Parno. “Finding Invariants of Distributed Systems: It's a Small (Enough) World After All.” NSDI, 2021. https://www.usenix.org/conference/nsdi21/presentation/hance
 [51] J. Yao, R. Tao, R. Gu, J. Nieh, S. Jana, and G. Ryan. “DistAI: Data-Driven Automated Invariant Learning for Distributed Protocols.” OSDI, 2021. https://www.usenix.org/conference/osdi21/presentation/yao
 [52] J. Yao, R. Tao, R. Gu, and J. Nieh. “DuoAI: Fast, Automated Inference of Inductive Invariants for Verifying Distributed Protocols.” OSDI, 2022. https://www.usenix.org/conference/osdi22/presentation/yao
-[53] W. Schultz, I. Dardik, and S. Tripakis. “Plain and Simple Inductive Invariant Inference for Distributed Protocols in TLA+.” FMCAD, 2022. https://doi.org/10.34727/2022/isbn.978-3-85448-053-2_36
+[53] W. Schultz, I. Dardik, and S. Tripakis. “Plain and Simple Inductive Invariant Inference for Distributed Protocols in TLA+.” FMCAD, 2022, pp. 273–283. TU Wien Academic Press.
 [54] T. N. Zhang, T. Hance, M. Kapritsos, T. Chajed, and B. Parno. “Inductive Invariants That Spark Joy: Using Invariant Taxonomies to Streamline Distributed Protocol Proofs.” OSDI, 2024. https://www.usenix.org/conference/osdi24/presentation/zhang-nuda
 [55] I. Konnov, J. Kukovec, and T.-H. Tran. “TLA+ Model Checking Made Symbolic.” Proceedings of the ACM on Programming Languages 3 (OOPSLA), Article 123, 2019. https://doi.org/10.1145/3360549
