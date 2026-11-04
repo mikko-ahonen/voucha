@@ -677,8 +677,7 @@
      "\\* the history of a fresh node: its initial state entered first, nothing else yet\n"
      "\\* @type: (Str) => Str -> Int;\n"
      "FreshRanks(t) == [s \\in AllStates |-> IF s = InitialOf(t) THEN 0 ELSE -1]\n"
-     "\\* @type: (Str -> Int) => Int;\n"
-     "NVisited(ranks) == Cardinality({s \\in AllStates : ranks[s] >= 0})\n"
+
      (str/join (for [[nt {:keys [counters]}] nts, [cname {:keys [child-type when-child-enters]}] (sort-by key counters)]
                  (str "\\* @type: (Int -> $node, Int) => Bool;\n"
                       (counted-name nt cname) "(ns, c) == ns[c].type = " (q child-type) " /\\ ns[c].state \\in " (tla-set (map q when-child-enters)) "\n"
@@ -1028,7 +1027,7 @@
 (defn- aliases [{:keys [data payload]}]
   (str "\\* @typeAlias: data = " (tla-type data) ";\n"
        "\\* @typeAlias: payload = " (tla-type payload) ";\n"
-       "\\* @typeAlias: node = { type: Str, state: Str, prev: Str, ranks: Str -> Int, parent: Int, data: $data };\n"
+       "\\* @typeAlias: node = { type: Str, state: Str, prev: Str, ranks: Str -> Int, nv: Int, parent: Int, data: $data };\n"
        "\\* @typeAlias: queued = { target: Int, evt: Str, eff: Int, auto: Bool, source: Int, sourceType: Str, payload: $payload };\n"
        "\\* @typeAlias: effect = { owner: Int, spec: Str, status: Str, timeout: Str };\n"
        "\\* @typeAlias: peffect = { spec: Str, timeout: Str };\n"
@@ -1147,12 +1146,13 @@ Commit(i, k, dst, terminal, counted, r, ntype) ==
       rest == Remove(queue, i)
       \\* the history: the rank of each state is the order it was first entered in (-1 for never), which
       \\* is what makes one walk from the initial state a local rule (each state after the first has an
-      \\* earlier predecessor); a state entered for the first time takes the next rank
+      \\* earlier predecessor); a state entered for the first time takes the node's next rank, `nv`
       nodes1 == [nodes EXCEPT ![id] = [@ EXCEPT !.state = dst, !.prev = n.state,
-                                       !.ranks = IF n.ranks[dst] >= 0 THEN n.ranks ELSE [n.ranks EXCEPT ![dst] = NVisited(n.ranks)],
+                                       !.ranks = IF n.ranks[dst] >= 0 THEN n.ranks ELSE [n.ranks EXCEPT ![dst] = n.nv],
+                                       !.nv = IF n.ranks[dst] >= 0 THEN n.nv ELSE n.nv + 1,
                                        !.data = r.data]]
       \\* @type: (Int -> $node, $child) => Int -> $node;
-      AddKid(ns, c) == ns @@ (c.id :> [type |-> c.type, state |-> InitialOf(c.type), prev |-> \"\", ranks |-> FreshRanks(c.type), parent |-> id, data |-> DefaultData])
+      AddKid(ns, c) == ns @@ (c.id :> [type |-> c.type, state |-> InitialOf(c.type), prev |-> \"\", ranks |-> FreshRanks(c.type), nv |-> 1, parent |-> id, data |-> DefaultData])
       nodes2 == ApaFoldSet(AddKid, nodes1, r.children)
       \\* @type: ($effect) => $effect;
       Cancel(e) == IF e.owner = id /\\ e.status \\in Live THEN [e EXCEPT !.status = \"CANCELLED\"] ELSE e
@@ -1219,7 +1219,7 @@ EffectMove(i) ==
         \\/ AllowDrop /\\ e.timeout /= \"\" /\\ Outcome(i, \"LOST\", e.timeout)
 
 Init ==
-  /\\ nodes = [x \\in {0} |-> [type |-> RootType, state |-> InitialOf(RootType), prev |-> \"\", ranks |-> FreshRanks(RootType), parent |-> NoId, data |-> DefaultData]]
+  /\\ nodes = [x \\in {0} |-> [type |-> RootType, state |-> InitialOf(RootType), prev |-> \"\", ranks |-> FreshRanks(RootType), nv |-> 1, parent |-> NoId, data |-> DefaultData]]
   /\\ queue = << [target |-> 0, evt |-> FirstEvent, eff |-> NoId, auto |-> FALSE, source |-> NoId, sourceType |-> \"\", payload |-> FirstPayload] >>
   /\\ effects = <<>>
   /\\ bad = FALSE
@@ -1343,7 +1343,8 @@ Init ==
   previous state are visited, a state of another type is never, a visited state
   lies behind the current one and, after the first, was entered from a visited
   predecessor of lower rank, so the whole history is one walk from the initial
-  state; the ranks are 0 to the number visited less one, all distinct."
+  state; the ranks are distinct and below the node's count of first entries, `nv`, which is
+  what a new entry takes (a counter in place of a cardinality, which the solver paid for)."
   [specs]
   (let [nts (sort-by key (:node-types specs))
         all (sort (set (mapcat (comp :states val) nts)))
@@ -1363,10 +1364,10 @@ Init ==
                                       (str "         /\\ (r[" (q a) "] = r[" (q b) "] => r[" (q a) "] = -1)\n"))))))]
     (str "  \\* the history of each node, as the rank of each state: the order of first entry, -1 for never; one walk\n"
          "  \\* from the initial state (every visited state after the first has a visited predecessor of lower rank),\n"
-         "  \\* the current state ahead of every visited one, the ranks the positions 0 to the number visited less one\n"
+         "  \\* the current state ahead of every visited one, the ranks distinct and below the node's next rank\n"
          "  /\\ \\A n \\in DOMAIN nodes :\n"
-         "       LET r == nodes[n].ranks nv == NVisited(nodes[n].ranks) IN\n"
-         "       /\\ r[nodes[n].state] >= 0\n"
+         "       LET r == nodes[n].ranks nv == nodes[n].nv IN\n"
+         "       /\\ nv >= 1 /\\ r[nodes[n].state] >= 0\n"
          "       /\\ (nodes[n].prev = \"\" \\/ (nodes[n].prev \\in AllStates /\\ r[nodes[n].prev] >= 0))\n"
          "       /\\ \\A s \\in AllStates : r[s] >= -1 /\\ r[s] < nv\n"
          "       /\\ CASE " (str/join "\n         [] " (map per-type nts)) "\n         [] OTHER -> FALSE\n")))
