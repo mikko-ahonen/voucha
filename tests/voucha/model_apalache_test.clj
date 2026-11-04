@@ -103,17 +103,19 @@
   ;; are at or past screened, and an event a transaction queued after an auto request, or that survives
   ;; the batch consuming one, is one emitted from there: not a screening result from before.
   (let [tla (get (apa/generate sepa config) "file_batch_transaction_typed.tla")]
-    (is (str/includes? tla "(nodes[n].type = \"Batch\" /\\ \"BATCH_PAY_TRANSACTIONS\" \\in nodes[n].visited) =>\n       /\\ \\A c \\in ChildrenIn(nodes, n) : nodes[c].type = \"Transaction\" => nodes[c].state \\in {\"TX_COMPLETED\", \"TX_FAILED\", \"TX_PAYING\", \"TX_PAY_RETRY_WAIT\", \"TX_SCREENED\"}"))
+    (is (str/includes? tla "(nodes[n].type = \"Batch\" /\\ nodes[n].ranks[\"BATCH_PAY_TRANSACTIONS\"] >= 0) =>\n       /\\ \\A c \\in ChildrenIn(nodes, n) : nodes[c].type = \"Transaction\" => nodes[c].state \\in {\"TX_COMPLETED\", \"TX_FAILED\", \"TX_PAYING\", \"TX_PAY_RETRY_WAIT\", \"TX_SCREENED\"}"))
     (is (str/includes? tla "=> queue[l].evt \\in {\"TransactionFailedSettled\", \"TransactionPaid\"}"))
     (is (str/includes? tla "=> ((nodes[n].prev = \"BATCH_SCREEN_TRANSACTIONS\" /\\ nodes[n].state = \"BATCH_PAY_TRANSACTIONS\") \\/ ~AutoOnlyEdge(\"Batch\", nodes[n].prev, nodes[n].state))"))
-    (is (str/includes? tla "(nodes[n].type = \"Batch\" /\\ \"BATCH_COMPLETED\" \\in nodes[n].visited) =>\n       /\\ \\A c \\in ChildrenIn(nodes, n) : nodes[c].type = \"Transaction\" => nodes[c].state \\in {\"TX_COMPLETED\", \"TX_FAILED\"}")
+    (is (str/includes? tla "(nodes[n].type = \"Batch\" /\\ nodes[n].ranks[\"BATCH_COMPLETED\"] >= 0) =>\n       /\\ \\A c \\in ChildrenIn(nodes, n) : nodes[c].type = \"Transaction\" => nodes[c].state \\in {\"TX_COMPLETED\", \"TX_FAILED\"}")
         "settlement's target is entered by nothing else either; its children are terminal and queue nothing")
-    (is (str/includes? tla "t = \"Transaction\" /\\ ev = \"TransactionReady\" -> (\"TX_SCREENING\" \\in visited /\\ \"TX_SCREENED\" \\in visited)"))
-    (is (str/includes? tla "(nodes[c].type = \"Transaction\" /\\ \\E s \\in nodes[c].visited : s \\in {\"TX_COMPLETED\", \"TX_PAYING\", \"TX_PAY_RETRY_WAIT\"})\n         => \\E s \\in nodes[n].visited : s \\in {\"BATCH_PAY_TRANSACTIONS\"}"))
+    (is (str/includes? tla "t = \"Transaction\" /\\ ev = \"TransactionReady\" -> (ranks[\"TX_SCREENING\"] >= 0 /\\ ranks[\"TX_SCREENED\"] >= 0)"))
+    (is (str/includes? tla "(nodes[c].type = \"Transaction\" /\\ \\E s \\in {\"TX_COMPLETED\", \"TX_PAYING\", \"TX_PAY_RETRY_WAIT\"} : nodes[c].ranks[s] >= 0)\n         => \\E s \\in {\"BATCH_PAY_TRANSACTIONS\"} : nodes[n].ranks[s] >= 0"))
     (is (str/includes? tla "AutoOnlyEdge(t, a, b) == (t = \"Batch\" /\\ a = \"BATCH_PAY_TRANSACTIONS\" /\\ b = \"BATCH_COMPLETED\")"))
     (is (str/includes? tla "ranks: Str -> Int") "the order of first entry is a history variable")
-    (is (str/includes? tla "\\E u \\in nodes[n].visited : u \\in PrevOf(nodes[n].type, w) /\\ nodes[n].ranks[u] < nodes[n].ranks[w]")
-        "a history is one walk from the initial state: every state after the first entered from one of lower rank")))
+    (is (str/includes? tla "/\\ r[\"TX_SCREENED\"] >= 0 => nodes[n].state \\in {\"TX_COMPLETED\", \"TX_FAILED\", \"TX_PAYING\", \"TX_PAY_RETRY_WAIT\", \"TX_SCREENED\"}\n              /\\ ((r[\"TX_SCREENING\"] >= 0 /\\ r[\"TX_SCREENING\"] < r[\"TX_SCREENED\"]))")
+        "a history is one walk from the initial state: every state after the first entered from one of lower rank")
+    (is (str/includes? tla "nodes = [i \\in DOMAIN g |-> [g[i] EXCEPT !.ranks = [s \\in AllStates |-> Gen(1)]]]")
+        "the history is drawn over the whole state set, not bounded by the node bound")))
 
 (deftest a-skeleton-pins-the-shape-the-step-check-starts-from
   (let [order (compiler/compile-definition order/definition)

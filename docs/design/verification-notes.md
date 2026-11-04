@@ -55,8 +55,9 @@ the target itself, its parent, or a descendant, and the sender visited both ends
 transition that emits it; an auto request names an auto transition and there is at most one per
 node; a creation command is the first event its fresh child sees; each node accepts its queued
 events in order from its state now, simulated as a fold over the queue; outcome events carry
-their effect instance, only the last instance of a specification a node requested can be
-pending, a live effect's owner is in a state where it awaits it, and a node in a state entered
+their effect instance, a lost call's timeout event is the one its effect or its requesting
+transition declares and a call with neither is only ever awaited, only the last instance of a
+specification a node requested can be pending, a live effect's owner is in a state where it awaits it, and a node in a state entered
 by an unconditional request has one pending; a node whose auto transition is enabled has
 something queued, a node in a state entered only by emitting to itself has that event queued, a
 state entered by a branching plan holds one branch's products and never both; a child in a
@@ -65,10 +66,31 @@ children afterwards, what a fallback state means, and what an auto request says 
 order once a cover-guarded auto transition has fired; and a node that is not done has an event
 or a live effect on its own line of ancestors and descendants, the inductive form of the
 no-dead-tree property. Two history variables the runtime need not keep carry it: each node's
-previous state and the set of states it visited, every one entered from a visited one, the
-whole set one walk from the initial state, and the current state reachable from each.
+previous state and, for each state of its type, the rank at which it first entered it (none for
+never): the initial state first, every other visited state entered from a visited predecessor
+of lower rank, so the history is one walk from the initial state, the current state reachable
+from every visited one, and the ranks the positions 0 to the number visited less one. The rules
+are generated per type and per state as literals, so that no table is indexed by a symbolic
+state; the ranks are drawn in the initial predicate by a constructor over the whole state set,
+not by `Gen`, for the reason in the correction of 2026-11-04 below.
 
 ## Where this stands
+
+**Correction of 2026-11-04, which supersedes the table below until the reruns land.** The
+pre-state of the step check is drawn with Apalache's `Gen(NodeBound)`, and `Gen` bounds every
+collection inside the value it generates, the visited set and the rank function of each node
+included. With the history required to be one walk from the initial state (the rule added
+2026-11-02), a node in a state more than `NodeBound - 1` hops from its initial state had no
+representable pre-state, so its transitions were reported disabled and never checked: the
+order at bounds 2, run transition by transition, passed only the three transitions out of its
+first two states and found 27 "disabled". The whole-step passes with that rule, the travel
+booking at bounds 2 among them, say no more than that. The rule before it let a self-loop stand
+in for a predecessor, so the SEPA bounds-3 result reached deeper, but under the same cap on the
+history's size. The history is now a rank per state over the whole state set, built by a
+constructor; the first run under it, the order at bounds 2, admits every transition and takes
+64 s for the initial state and 93 s for the implication where the capped encoding took 23 s
+and 27 s. The results below are being re-established and the table will be replaced.
+
 
 Measured on one development host (8 cores, 30 GB), 2026-11-02, one solver process at a time
 with an 8 GB heap under a 28 GB address-space cap for the long runs.

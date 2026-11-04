@@ -666,6 +666,7 @@
         routes (sort-by (juxt :event :from-node-type) routes)]
     (str
      "Types == " (tla-set (map (comp q key) nts)) "\n"
+     "AllStates == " (tla-set (map q (sort (set (mapcat (comp :states val) nts))))) "\n"
      "Events == " (tla-set (map q (sort (:events specs)))) "\n"
      "\\* @type: (Str) => Str;\n"
      "InitialOf(t) == " (case-of (for [[nt s] nts] (str "t = " (q nt) " -> " (q (:initial-state s)))) "\"\"") "\n"
@@ -673,6 +674,11 @@
      "IsTerminal(t, s) == " (case-of (for [[nt s] nts] (str "t = " (q nt) " -> s \\in " (tla-set (map q (:terminal-states s))))) "FALSE") "\n"
      "\\* @type: (Str, Str) => Bool;\n"
      "IsState(t, s) == " (case-of (for [[nt s] nts] (str "t = " (q nt) " -> s \\in " (tla-set (map q (:states s))))) "FALSE") "\n"
+     "\\* the history of a fresh node: its initial state entered first, nothing else yet\n"
+     "\\* @type: (Str) => Str -> Int;\n"
+     "FreshRanks(t) == [s \\in AllStates |-> IF s = InitialOf(t) THEN 0 ELSE -1]\n"
+     "\\* @type: (Str -> Int) => Int;\n"
+     "NVisited(ranks) == Cardinality({s \\in AllStates : ranks[s] >= 0})\n"
      (str/join (for [[nt {:keys [counters]}] nts, [cname {:keys [child-type when-child-enters]}] (sort-by key counters)]
                  (str "\\* @type: (Int -> $node, Int) => Bool;\n"
                       (counted-name nt cname) "(ns, c) == ns[c].type = " (q child-type) " /\\ ns[c].state \\in " (tla-set (map q when-child-enters)) "\n"
@@ -812,14 +818,14 @@
                      "{}") "\n"
             ;; the transitions of a type that emit an event, as the states they leave and enter: a node
             ;; that queued the event visited both
-            "\\* @type: (Str, Str, Set(Str)) => Bool;\n"
-            "EmittedFrom(t, ev, visited) == "
+            "\\* @type: (Str, Str, Str -> Int) => Bool;\n"
+            "EmittedFrom(t, ev, ranks) == "
             (case-of (for [[[nt ev] ts] (sort-by key (group-by (fn [[nt ev _]] [nt ev])
                                                                 (for [t (:transitions specs), ev (distinct (concat (:emit t) (:commands t)))]
                                                                   [(:node-type t) ev [(:from t) (:to t)]])))]
                        (str "t = " (q nt) " /\\ ev = " (q ev) " -> "
                             (str/join " \\/ " (for [[from to] (sort (set (map last ts)))]
-                                                (str "(" (q from) " \\in visited /\\ " (q to) " \\in visited)")))))
+                                                (str "(ranks[" (q from) "] >= 0 /\\ ranks[" (q to) "] >= 0)")))))
                      "FALSE") "\n"
             ;; a move only an auto transition makes
             "\\* @type: (Str, Str, Str) => Bool;\n"
@@ -850,7 +856,14 @@
               (if (empty? xs) "FALSE" (str/join " \\/ " xs))) "\n"))
      (str/join (for [[op field] [["Dispatch" :dispatch-event] ["Completion" :completion-event] ["Failure" :failure-event]]]
                  (str "\\* @type: (Str) => Str;\n"
-                      op "(spec) == " (case-of (for [[n e] (sort-by key (:effects specs)) :when (field e)] (str "spec = " (q n) " -> " (q (field e)))) "\"\"") "\n"))))))
+                      op "(spec) == " (case-of (for [[n e] (sort-by key (:effects specs)) :when (field e)] (str "spec = " (q n) " -> " (q (field e)))) "\"\"") "\n")))
+     ;; the event a lost call's timeout queues: the effect's own, else the timeout of the transition that
+     ;; requested it, else none, in which case a lost answer is only ever awaited
+     "\\* @type: (Str) => Set(Str);\n"
+     "TimeoutsOf(spec) == "
+     (case-of (for [[n _] (sort-by key (:effects specs))]
+                (str "spec = " (q n) " -> " (tla-set (map q (sort (set (for [tr (:transitions specs) :when (some #{n} (:effects tr))] (timeout-of specs tr n))))))))
+              "{}") "\n")))
 
 (declare runtime-steps)
 
@@ -943,7 +956,7 @@
                                                           (some #{ct} (:creates %)) (not (some #{ev} (:commands %))))
                                                     (mine nt))]
                          :when (not creates-again?)]
-                     (str "  /\\ \\A n \\in DOMAIN nodes : (nodes[n].type = " (q nt) " /\\ " (q (:to t)) " \\in nodes[n].visited) =>\n"
+                     (str "  /\\ \\A n \\in DOMAIN nodes : (nodes[n].type = " (q nt) " /\\ nodes[n].ranks[" (q (:to t)) "] >= 0) =>\n"
                           "       \\A c \\in ChildrenIn(nodes, n) : nodes[c].type = " (q ct) " =>\n"
                           "         (\\E j \\in DOMAIN queue : queue[j].target = c /\\ queue[j].evt = " (q ev) ") \\/ nodes[c].state \\in AfterConsumed(" (q ct) ", " (q ev) ")"))]
          (if (empty? rules) "  TRUE\n" (str (str/join "\n" (distinct rules)) "\n")))
@@ -951,8 +964,8 @@
        "CommandProvenance ==\n"
        (let [rules (for [[nt ct needs dsts] (command-provenance-rules specs)]
                      (str "  /\\ \\A n \\in DOMAIN nodes : nodes[n].type = " (q nt) " =>\n"
-                          "       \\A c \\in ChildrenIn(nodes, n) : (nodes[c].type = " (q ct) " /\\ \\E s \\in nodes[c].visited : s \\in " (tla-set (map q needs)) ")\n"
-                          "         => \\E s \\in nodes[n].visited : s \\in " (tla-set (map q dsts))))]
+                          "       \\A c \\in ChildrenIn(nodes, n) : (nodes[c].type = " (q ct) " /\\ \\E s \\in " (tla-set (map q needs)) " : nodes[c].ranks[s] >= 0)\n"
+                          "         => \\E s \\in " (tla-set (map q dsts)) " : nodes[n].ranks[s] >= 0"))]
          (if (empty? rules) "  TRUE\n" (str (str/join "\n" rules) "\n")))
        "\\* Once a cover-guarded auto transition has fired (its target visited, and nothing else enters that target\n"
        "\\* first), its guard held then and the children only moved on: they are in the counted states or what\n"
@@ -964,7 +977,7 @@
              not-in (fn [x xs] (if (empty? xs) "TRUE" (str x " \\notin " (tla-set (map q xs)))))
              from-child (fn [ct] (str "queue[l].source \\in DOMAIN nodes /\\ nodes[queue[l].source].parent = n /\\ nodes[queue[l].source].type = " (q ct)))
              rules (for [[nt from to ct closure within] (poke-order-rules specs)]
-                     (str "  /\\ \\A n \\in DOMAIN nodes : (nodes[n].type = " (q nt) " /\\ " (q to) " \\in nodes[n].visited) =>\n"
+                     (str "  /\\ \\A n \\in DOMAIN nodes : (nodes[n].type = " (q nt) " /\\ nodes[n].ranks[" (q to) "] >= 0) =>\n"
                           "       /\\ \\A c \\in ChildrenIn(nodes, n) : nodes[c].type = " (q ct) " => nodes[c].state \\in " (tla-set (map q closure)) "\n"
                           "       /\\ \\A j, l \\in DOMAIN queue : (j < l /\\ queue[j].target = n /\\ queue[j].auto /\\ queue[l].target = n /\\ " (from-child ct) ")\n"
                           "            => " (in-set "queue[l].evt" within) "\n"
@@ -1015,7 +1028,7 @@
 (defn- aliases [{:keys [data payload]}]
   (str "\\* @typeAlias: data = " (tla-type data) ";\n"
        "\\* @typeAlias: payload = " (tla-type payload) ";\n"
-       "\\* @typeAlias: node = { type: Str, state: Str, prev: Str, visited: Set(Str), ranks: Str -> Int, parent: Int, data: $data };\n"
+       "\\* @typeAlias: node = { type: Str, state: Str, prev: Str, ranks: Str -> Int, parent: Int, data: $data };\n"
        "\\* @typeAlias: queued = { target: Int, evt: Str, eff: Int, auto: Bool, source: Int, sourceType: Str, payload: $payload };\n"
        "\\* @typeAlias: effect = { owner: Int, spec: Str, status: Str, timeout: Str };\n"
        "\\* @typeAlias: peffect = { spec: Str, timeout: Str };\n"
@@ -1132,14 +1145,14 @@ Commit(i, k, dst, terminal, counted, r, ntype) ==
       id == q.target
       n == nodes[id]
       rest == Remove(queue, i)
-      \\* the history: the states visited, and the order they were first entered in, which is what makes
-      \\* one walk from the initial state a local rule (each state after the first has an earlier predecessor)
-      nodes1 == [nodes EXCEPT ![id] = [@ EXCEPT !.state = dst, !.prev = n.state, !.visited = @ \\cup {dst},
-                                       !.ranks = IF dst \\in n.visited THEN n.ranks
-                                                 ELSE [x \\in n.visited \\cup {dst} |-> IF x = dst THEN Cardinality(n.visited) ELSE n.ranks[x]],
+      \\* the history: the rank of each state is the order it was first entered in (-1 for never), which
+      \\* is what makes one walk from the initial state a local rule (each state after the first has an
+      \\* earlier predecessor); a state entered for the first time takes the next rank
+      nodes1 == [nodes EXCEPT ![id] = [@ EXCEPT !.state = dst, !.prev = n.state,
+                                       !.ranks = IF n.ranks[dst] >= 0 THEN n.ranks ELSE [n.ranks EXCEPT ![dst] = NVisited(n.ranks)],
                                        !.data = r.data]]
       \\* @type: (Int -> $node, $child) => Int -> $node;
-      AddKid(ns, c) == ns @@ (c.id :> [type |-> c.type, state |-> InitialOf(c.type), prev |-> \"\", visited |-> {InitialOf(c.type)}, ranks |-> [s \\in {InitialOf(c.type)} |-> 0], parent |-> id, data |-> DefaultData])
+      AddKid(ns, c) == ns @@ (c.id :> [type |-> c.type, state |-> InitialOf(c.type), prev |-> \"\", ranks |-> FreshRanks(c.type), parent |-> id, data |-> DefaultData])
       nodes2 == ApaFoldSet(AddKid, nodes1, r.children)
       \\* @type: ($effect) => $effect;
       Cancel(e) == IF e.owner = id /\\ e.status \\in Live THEN [e EXCEPT !.status = \"CANCELLED\"] ELSE e
@@ -1203,10 +1216,10 @@ EffectMove(i) ==
   \\/ /\\ e.status \\in Live /\\ ~(e.status = \"CREATED\" /\\ d /= \"\")
      /\\ \\/ Outcome(i, \"COMPLETED\", Completion(e.spec))
         \\/ f /= \"\" /\\ Outcome(i, \"FAILED\", f)
-        \\/ AllowDrop /\\ Outcome(i, \"LOST\", e.timeout)
+        \\/ AllowDrop /\\ e.timeout /= \"\" /\\ Outcome(i, \"LOST\", e.timeout)
 
 Init ==
-  /\\ nodes = [x \\in {0} |-> [type |-> RootType, state |-> InitialOf(RootType), prev |-> \"\", visited |-> {InitialOf(RootType)}, ranks |-> [s \\in {InitialOf(RootType)} |-> 0], parent |-> NoId, data |-> DefaultData]]
+  /\\ nodes = [x \\in {0} |-> [type |-> RootType, state |-> InitialOf(RootType), prev |-> \"\", ranks |-> FreshRanks(RootType), parent |-> NoId, data |-> DefaultData]]
   /\\ queue = << [target |-> 0, evt |-> FirstEvent, eff |-> NoId, auto |-> FALSE, source |-> NoId, sourceType |-> \"\", payload |-> FirstPayload] >>
   /\\ effects = <<>>
   /\\ bad = FALSE
@@ -1323,6 +1336,41 @@ Init ==
          "Properties == NoRejection /\\ ChildrenAllowed /\\ NotDead"
          (str/join (map #(str " /\\ " (invariant-name (key %))) provable)) "\n")))
 
+(defn- history-rules
+  "The history of a node, as the rank of each state: the order of first entry,
+  -1 for never. All literal, per type and per state, so that no table is
+  indexed by a symbolic state: the initial state is rank 0, the current and the
+  previous state are visited, a state of another type is never, a visited state
+  lies behind the current one and, after the first, was entered from a visited
+  predecessor of lower rank, so the whole history is one walk from the initial
+  state; the ranks are 0 to the number visited less one, all distinct."
+  [specs]
+  (let [nts (sort-by key (:node-types specs))
+        all (sort (set (mapcat (comp :states val) nts)))
+        preds (fn [nt st] (sort (set (map :from (filter #(and (= nt (:node-type %)) (= st (:to %))) (:transitions specs))))))
+        per-type (fn [[nt spec]]
+                   (let [states (sort (:states spec)) init (:initial-state spec) mine (set states)]
+                     (str "nodes[n].type = " (q nt) " ->\n"
+                          "         /\\ r[" (q init) "] = 0\n"
+                          (str/join (for [s all :when (not (mine s))] (str "         /\\ r[" (q s) "] = -1\n")))
+                          (str/join (for [s states]
+                                      (str "         /\\ r[" (q s) "] >= 0 => nodes[n].state \\in " (tla-set (map q (sort (reach-except specs nt [s] []))))
+                                           (when (not= s init)
+                                             (str "\n              /\\ (" (if (empty? (preds nt s)) "FALSE"
+                                                                               (str/join " \\/ " (for [p (preds nt s)] (str "(r[" (q p) "] >= 0 /\\ r[" (q p) "] < r[" (q s) "])")))) ")"))
+                                           "\n")))
+                          (str/join (for [[a b] (for [a states b states :when (neg? (compare a b))] [a b])]
+                                      (str "         /\\ (r[" (q a) "] = r[" (q b) "] => r[" (q a) "] = -1)\n"))))))]
+    (str "  \\* the history of each node, as the rank of each state: the order of first entry, -1 for never; one walk\n"
+         "  \\* from the initial state (every visited state after the first has a visited predecessor of lower rank),\n"
+         "  \\* the current state ahead of every visited one, the ranks the positions 0 to the number visited less one\n"
+         "  /\\ \\A n \\in DOMAIN nodes :\n"
+         "       LET r == nodes[n].ranks nv == NVisited(nodes[n].ranks) IN\n"
+         "       /\\ r[nodes[n].state] >= 0\n"
+         "       /\\ (nodes[n].prev = \"\" \\/ (nodes[n].prev \\in AllStates /\\ r[nodes[n].prev] >= 0))\n"
+         "       /\\ \\A s \\in AllStates : r[s] >= -1 /\\ r[s] < nv\n"
+         "       /\\ CASE " (str/join "\n         [] " (map per-type nts)) "\n         [] OTHER -> FALSE\n")))
+
 (def ^:private runtime-induction "
 \\* --- the inductive invariant: a well-formed state, the properties, and the application's lemmas ---
 WellFormed ==
@@ -1330,29 +1378,14 @@ WellFormed ==
   /\\ nodes[0].parent = NoId /\\ nodes[0].type = RootType
   /\\ \\A n \\in DOMAIN nodes : n >= 0 /\\ n < nextId /\\ nodes[n].type \\in Types /\\ IsState(nodes[n].type, nodes[n].state)
   /\\ \\A n \\in DOMAIN nodes : n /= 0 => (nodes[n].parent \\in DOMAIN nodes /\\ nodes[n].parent < n)
-  \\* the states a node has visited: its initial one, its current one, states of its type
-  /\\ \\A n \\in DOMAIN nodes : nodes[n].state \\in nodes[n].visited /\\ InitialOf(nodes[n].type) \\in nodes[n].visited
-                               /\\ (nodes[n].prev = \"\" \\/ nodes[n].prev \\in nodes[n].visited)
-                               /\\ \\A s \\in nodes[n].visited : IsState(nodes[n].type, s)
-                                    \\* every visited state but the first was entered from a visited state
-                                    /\\ (s = InitialOf(nodes[n].type) \\/ \\E p \\in nodes[n].visited : p \\in PrevOf(nodes[n].type, s))
-                                    \\* and the trajectory is a path: the current state lies ahead of every visited one
-                                    /\\ nodes[n].state \\in ReachOf(nodes[n].type, s)
-                               \\* and the whole history is one walk from the initial state: the states are ranked by first
-                               \\* entry, and every one after the first was entered from a visited state of lower rank
-                               /\\ DOMAIN nodes[n].ranks = nodes[n].visited
-                               /\\ nodes[n].ranks[InitialOf(nodes[n].type)] = 0
-                               \\* the ranks are the positions of first entry: 0 to the number visited less one, all distinct
-                               /\\ \\A v \\in nodes[n].visited : nodes[n].ranks[v] \\in 0..(Cardinality(nodes[n].visited) - 1)
-                               /\\ \\A v1, v2 \\in nodes[n].visited : nodes[n].ranks[v1] = nodes[n].ranks[v2] => v1 = v2
-                               /\\ \\A w \\in nodes[n].visited : w = InitialOf(nodes[n].type)
-                                    \\/ \\E u \\in nodes[n].visited : u \\in PrevOf(nodes[n].type, w) /\\ nodes[n].ranks[u] < nodes[n].ranks[w]
+HISTORY_RULES
   \\* a node came from nothing (created, still in its initial state) or from a state with a transition into its own
   /\\ \\A n \\in DOMAIN nodes : (nodes[n].prev = \"\" /\\ nodes[n].state = InitialOf(nodes[n].type))
                                \\/ nodes[n].prev \\in PrevOf(nodes[n].type, nodes[n].state)
   /\\ \\A j \\in DOMAIN queue : queue[j].target \\in DOMAIN nodes /\\ queue[j].evt \\in Events
   /\\ \\A j \\in DOMAIN effects : effects[j].owner \\in DOMAIN nodes /\\ effects[j].spec \\in EffectSpecs
                                /\\ effects[j].status \\in {\"CREATED\", \"DISPATCHED\", \"COMPLETED\", \"FAILED\", \"CANCELLED\", \"LOST\"}
+                               /\\ effects[j].timeout \\in TimeoutsOf(effects[j].spec)
   \\* what the runtime guarantees: children of the types their parent creates, events the
   \\* target handles, auto requests for auto transitions and one per node, effects of the owner's type
   /\\ \\A n \\in DOMAIN nodes : n /= 0 => MayCreate(nodes[nodes[n].parent].type, nodes[n].type)
@@ -1371,7 +1404,7 @@ WellFormed ==
        \\/ /\\ q.source \\in DOMAIN nodes /\\ q.sourceType = nodes[q.source].type /\\ q.eff = NoId
           /\\ (q.auto \\/ q.evt \\in EmitsOf(q.sourceType))
           /\\ (q.auto \\/ nodes[q.source].state \\in AfterEmitting(q.sourceType, q.evt))
-          /\\ (q.auto \\/ EmittedFrom(q.sourceType, q.evt, nodes[q.source].visited))
+          /\\ (q.auto \\/ EmittedFrom(q.sourceType, q.evt, nodes[q.source].ranks))
           /\\ ((q.source = nodes[q.target].parent /\\ CreationCommand(q.sourceType, q.evt))
                 => nodes[q.target].state = InitialOf(nodes[q.target].type) /\\ \\A l \\in DOMAIN queue : l < j => queue[l].target /= q.target)
           /\\ (q.source = q.target \\/ q.source = nodes[q.target].parent \\/ DescendsIn(nodes, q.source, q.target))
@@ -1420,7 +1453,11 @@ WellFormed ==
   /\\ PokedWhenEnabled /\\ NoDeadNode /\\ GuardClosures /\\ FallbackStates /\\ CreatedChildrenPresent /\\ CommandedChildren
   /\\ CommandProvenance /\\ PokeOrder /\\ BranchExclusion /\\ BranchPresence
 TypeOK ==
-  /\\ nodes = Gen(NodeBound)
+  \\* the history is not bounded by the node bound: Gen bounds every collection it generates, so the ranks
+  \\* are drawn per state over the whole state set instead
+  /\\ LET \\* @type: Int -> $node;
+         g == Gen(NodeBound)
+     IN nodes = [i \\in DOMAIN g |-> [g[i] EXCEPT !.ranks = [s \\in AllStates |-> Gen(1)]]]
   /\\ queue = Gen(QueueBound)
   /\\ effects = Gen(EffectBound)
   /\\ bad \\in BOOLEAN
@@ -1530,7 +1567,7 @@ IndInit == TypeOK /\\ Skeleton /\\ IndInv
           "\n\\* --- the application's lemmas, for the induction ---\n"
           "Lemmas == " (or lemmas "TRUE") "\n"
           (skeleton-def config)
-          runtime-induction
+          (str/replace runtime-induction "HISTORY_RULES\n" (history-rules specs))
           "====\n")}))
 
 (defn write! [dir files]
