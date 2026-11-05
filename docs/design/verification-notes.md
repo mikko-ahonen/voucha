@@ -69,31 +69,55 @@ no-dead-tree property. Two history variables the runtime need not keep carry it:
 previous state and, for each state of its type, the rank at which it first entered it (none for
 never): the initial state first, every other visited state entered from a visited predecessor
 of lower rank, so the history is one walk from the initial state, the current state reachable
-from every visited one, and the ranks the positions 0 to the number visited less one. The rules
-are generated per type and per state as literals, so that no table is indexed by a symbolic
-state; the ranks are drawn in the initial predicate by a constructor over the whole state set,
-not by `Gen`, for the reason in the correction of 2026-11-04 below.
+from every visited one, and the ranks distinct and below the node's counter of first entries,
+which a first entry takes and increments (a counter rather than the cardinality of the visited
+states, which halved the solver's cost on SEPA). The rules are generated per type and per state
+as literals, so that no table is indexed by a symbolic state; the ranks are drawn in the initial
+predicate by a constructor over the whole state set, not by `Gen`, for the reason in the
+correction of 2026-11-04 below.
 
 ## Where this stands
 
-**Correction of 2026-11-04, which supersedes the table below until the reruns land.** The
-pre-state of the step check is drawn with Apalache's `Gen(NodeBound)`, and `Gen` bounds every
-collection inside the value it generates, the visited set and the rank function of each node
-included. With the history required to be one walk from the initial state (the rule added
-2026-11-02), a node in a state more than `NodeBound - 1` hops from its initial state had no
-representable pre-state, so its transitions were reported disabled and never checked: the
-order at bounds 2, run transition by transition, passed only the three transitions out of its
-first two states and found 27 "disabled". The whole-step passes with that rule, the travel
-booking at bounds 2 among them, say no more than that. The rule before it let a self-loop stand
-in for a predecessor, so the SEPA bounds-3 result reached deeper, but under the same cap on the
-history's size. The history is now a rank per state over the whole state set, built by a
-constructor; the first run under it, the order at bounds 2, admits every transition and takes
-64 s for the initial state and 93 s for the implication where the capped encoding took 23 s
-and 27 s. The results below are being re-established and the table will be replaced.
+**Correction of 2026-11-04.** The pre-state of the step check is drawn with Apalache's
+`Gen(NodeBound)`, and `Gen` bounds every collection inside the value it generates, the visited
+set and the rank function of each node included. With the history required to be one walk from
+the initial state (the rule added 2026-11-02), a node in a state more than `NodeBound - 1` hops
+from its initial state had no representable pre-state, so its transitions were reported
+disabled and never checked: the order at bounds 2, run transition by transition, passed only the
+three transitions out of its first two states and found 27 "disabled". The whole-step passes
+with that rule, the travel booking at bounds 2 among them, said no more than that. The rule
+before it let a self-loop stand in for a predecessor, so the SEPA bounds-3 result reached
+deeper, under the same cap on the history's size. The history is now a rank per state over the
+whole state set, built by a constructor, with a per-node counter for the next rank; the earlier
+rows are kept below the line as the record of the loop, and the proof claims rest on the reruns
+above it.
 
+The reruns, 2026-11-04 and 05, one transition per solver process (`search.transitionFilter`),
+the invariant checked after the step only (`search.invariantFilter=1->.*`; the pre-state
+satisfies it by construction), 8 GB heap, 28 GB cap:
 
-Measured on one development host (8 cores, 30 GB), 2026-11-02, one solver process at a time
-with an 8 GB heap under a 28 GB address-space cap for the long runs.
+| Check | Bounds | Result |
+|---|---|---|
+| Order, initial state / implication | 2,2,2 | hold: 54 s, 75 s |
+| Order, step: 24 transitions pass, 6 disabled | 2,2,2 | holds: 1 h 6 min of solving, 2 to 6.5 min each; the disabled are the three operator cancels and Refuse (the typed spec does not inject outside events yet), the lost move without `--drop`, and the dispatch move (no dispatch event declared) |
+| SEPA, initial state / implication | 2,2,2 | hold: 2 min, 24 min |
+| SEPA, step: 17 transitions pass, 17 disabled, 27 vacuous | 2,2,2 | holds: 9 h 20 min of solving for the passes, 27 to 48 min each, under 5 GB; the vacuous ones are every Transaction and Attempt transition, which two nodes cannot hold, skipped from the bound alone; the disabled are the Batch transitions on events only a Transaction emits, the two pending branches whose guards need one, and the same generic moves as the order |
+
+Under the capped encoding the same SEPA step took 32 min in one process and the order 8 min,
+which is the measure of how little was being checked. What a transition costs now is the cost
+of the pre-state: SEPA's first solver query, which satisfies the whole invariant over any
+history, takes about 24 min before the step is even considered; a cardinality in the history
+rules (the number of visited states, which a first entry used as its rank) doubled that and
+ran the solver to 18 GB, and a per-node counter in its place halved it. The arrays SMT encoding
+(`--smt-encoding=arrays`) used a fifth of the memory and segfaulted twice without a verdict.
+
+The generator also writes, per transition, the nodes it needs before it can fire at all: its
+type's depth plus one, and when its event is emitted only by other node types, the shallowest
+emitter's depth plus one; the queue skips what the bound cannot hold as "vacuous" instead of
+paying the solver 27 min to say "disabled". The travel booking with lost outcomes and the
+three-, four- and five-node shapes are queued under this encoding (`tmp/apa-jobs-6.txt`).
+
+Before the correction (the record of the loop; superseded as proof claims):
 
 | Check | Bounds | Result |
 |---|---|---|

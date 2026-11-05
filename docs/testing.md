@@ -22,9 +22,13 @@ verify voucha.example.order/app: one Order O1 from OrderPlaced, budget 10 min
   simulate  ok          every interleaving: 414 worlds, 60 finished, no violation         0.7 s
   model     ok          P: 1000 schedules, no bug                                         25 s
   tlc       ok          TLC: every reachable state, 219 distinct, no violation            3.1 s
-  prove     ok          proven for every tree size the bounds admit (2,2,2): ...          8 min
-RESULT: no violation, and the properties are proven for every tree size the bounds admit
+  prove     incomplete  initial state holds, implication holds, step not finished within the budget   5 min
+RESULT: no violation found; prove did not finish within 10 min, a larger --budget takes them further
 ```
+
+The proof is the stage the default budget does not reach: the order's step check takes about an
+hour of solving, SEPA's about ten, so `--budget 2h` finishes the order and the line becomes
+`proven for every tree size the bounds admit (2,2,2)`.
 
 Each stage ends one of four ways:
 

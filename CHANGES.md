@@ -203,9 +203,21 @@
   timeouts, bookings and the charge under the query policy, compensation through the
   reservations and two retry limits, five provable business invariants. The simulator found the
   cycle defect in its first version, a failure left from the last cycle passing for this one's.
-  Proven at the default bounds with no lemma, after five counterexamples to induction that were
-  the generator's and the translation's, not the process's.
+  Passed the induction at the default bounds with no lemma, after five counterexamples to
+  induction that were the generator's and the translation's, not the process's; the proof is
+  being rerun under the corrected history (below).
   The fake effect adapter records each call's request.
+- The history of a node is a rank per state over the whole state set, drawn by a constructor,
+  with a per-node counter for the next rank. Before, the visited set and the ranks were drawn
+  inside the node by `Gen`, which bounds every collection it generates at the node bound, so
+  with the history one walk from the initial state a node more than `NodeBound - 1` hops from
+  its start had no pre-state: its transitions were reported disabled and never checked, and the
+  bounds-2 passes of 2 and 3 November checked little (the order: 3 transitions of 30). The order
+  and SEPA are re-proven at the default bounds under the corrected encoding, one transition per
+  solver process; the cost is now that of the pre-state, 2 to 6 minutes per transition for the
+  order and about half an hour for SEPA. A lost call's timeout event is the one its effect or
+  its requesting transition declares, and a call with neither is only ever awaited (two
+  counterexamples under `--drop`, where the field was unconstrained).
 - The step check at bounds of three, SEPA: each shape it found was a state the bound-two
   invariant admitted that needs three nodes, unreachable, and each became a rule. A node of the
   typed specification carries the state it came from and the states it visited, variables of

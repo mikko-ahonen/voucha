@@ -28,7 +28,7 @@ and the permissions.
 - **Mistakes are compile errors.** Unreachable states, dead ends, unhandled outcomes and
   rules that can never be satisfied are caught before anything runs.
 - **Proven, not just tested.** The inductive invariant is generated from the definition, and
-  all three examples are proven with their business invariants and no hand-written lemma.
+  the examples are proven with their business invariants and no hand-written lemma.
 - **SQL is the interface.** Submit events from your own transaction, carry out effects as a
   participant in one transaction, from any language with a PostgreSQL driver.
 - **Operable.** `voucha why` names what blocks a node. Interventions are events with an
@@ -80,8 +80,9 @@ prove the example.
 ## Status
 
 Experimental. Implemented and tested under crash, contention and fault injection, with the
-examples proven at the default bounds and the SEPA example at bounds of three, and no
-operating history yet. Expect interfaces to
+order and SEPA examples proven at the default bounds, the travel booking's proof being rerun
+after a correction of the proof's encoding (see `docs/testing.md`), and no operating history
+yet. Expect interfaces to
 change. PostgreSQL only; no Maven release yet, depend on it as a git dependency.
 
 ## License
