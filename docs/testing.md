@@ -204,7 +204,9 @@ a measurement falls outside its budget. The ledger of past runs is in `docs/test
 - **The proof abstracts.** Collections in the data are not carried; a step creates some number
   of children up to a bound, with arbitrary records; a handler written in code rather than as a
   plan is checked as what it declares, not as what it does. Plans, which the examples use
-  throughout, are translated exactly.
+  throughout, are translated exactly, with one assumption: a plan that commands children
+  named by a collection's records is taken to command every child, so keep the collection and
+  the children in step.
 - **Events from outside are injected by the simulator and TLC**, an operator's cancel at any
   moment, but not yet by the P checker or the proof.
 - **Lost answers and timeouts** are explored only with `--drop`; without it every call is

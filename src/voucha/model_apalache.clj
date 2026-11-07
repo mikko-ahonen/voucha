@@ -249,6 +249,10 @@
                  ", eff |-> NoId, auto |-> FALSE, source |-> node, sourceType |-> ns[node].type, at |-> 0, payload |-> " (payload->apa (second args) env) "])]")
       :emit-to (let [[target event payload] args
                      tgt (cond (= :self target) "node"
+                               ;; a child named by a record of a collection the plan walks: that child
+                               (and (vector? target) (= :get (first target)) (vector? (second target)) (= :var (first (second target)))
+                                    (get-in env [:record-child (second (second target))]))
+                               (get-in env [:record-child (second (second target))])
                                (= :id (type-of target env)) (expr->apa target env)
                                ;; a child named by a field of its record: the child created just before
                                :else (str "(" acc ".next - 1)"))]
@@ -264,6 +268,19 @@
                 (and (set-type? ct) (= :str (second ct)))
                 (let [env* (assoc-in env [:vars sym] :id)]
                   (str "(LET \\* @type: ($acc, Int) => $acc;\n        Step(acc, " v ") == " (ops->apa specs t (vec body) "acc" env*)
+                       "\n    IN ApaFoldSet(Step, " acc ", ChildrenIn(ns, node)))"))
+                ;; the records of a collection that name the node's children (the body emits to a child
+                ;; named by the record and creates none): one record per child, each arbitrary. The
+                ;; abstraction takes the collection to name exactly the children; the definition must
+                ;; keep them in step
+                (and (set-type? ct) (map? (second ct))
+                     (some (fn [[k & a]] (and (= k :emit-to) (vector? (first a)) (= :get (ffirst a)) (= [:var sym] (second (first a))))) body)
+                     (not-any? #(= :child (first %)) body))
+                (let [et (scalars (second ct))
+                      c (str "c_" v)
+                      env* (-> env (assoc-in [:vars sym] et) (assoc-in [:record-child sym] c))]
+                  (str "(LET \\* @type: ($acc, Int) => $acc;\n        Step(acc, " c ") == LET \\* @type: " (tla-type et) ";\n          " v " == Gen(1) IN "
+                       (ops->apa specs t (vec body) "acc" env*)
                        "\n    IN ApaFoldSet(Step, " acc ", ChildrenIn(ns, node)))"))
                 ;; the records of a collection: some number of them, each arbitrary
                 (and (set-type? ct) (map? (second ct)))
@@ -1369,28 +1386,48 @@ Init ==
   (let [nts (sort-by key (:node-types specs))
         all (sort (set (mapcat (comp :states val) nts)))
         preds (fn [nt st] (sort (set (map :from (filter #(and (= nt (:node-type %)) (= st (:to %))) (:transitions specs))))))
+        ;; the states every path of a type from s to x passes through, s and x excluded
+        must-pass (fn [nt s x]
+                    (let [edges (filter #(= nt (:node-type %)) (:transitions specs))
+                          reach-without (fn [m] (loop [seen #{s} todo [s]]
+                                                  (if (empty? todo) seen
+                                                      (let [nxt (for [e edges :when (and (= (:from e) (first todo)) (not= (:to e) m) (not (seen (:to e))))] (:to e))]
+                                                        (recur (into seen nxt) (into (subvec todo 1) nxt))))))]
+                      (sort (for [m (:states (get-in specs [:node-types nt])) :when (and (not= m s) (not= m x) (not (contains? (reach-without m) x)))] m))))
         per-type (fn [[nt spec]]
                    (let [states (sort (:states spec)) init (:initial-state spec) mine (set states)]
-                     (str "nodes[n].type = " (q nt) " ->\n"
+                     (str "\\* @type: (Int) => Bool;\n"
+                          "History_" (ident nt) "(n) ==\n"
+                          "  LET r == nodes[n].ranks IN\n"
                           "         /\\ r[" (q init) "] = 0\n"
                           (str/join (for [s all :when (not (mine s))] (str "         /\\ r[" (q s) "] = -1\n")))
                           (str/join (for [s states]
                                       (str "         /\\ r[" (q s) "] >= 0 => nodes[n].state \\in " (tla-set (map q (sort (reach-except specs nt [s] []))))
+                                           " /\\ (nodes[n].prev = \"\" \\/ nodes[n].prev \\in " (tla-set (map q (sort (reach-except specs nt [s] [])))) ")"
                                            (when (not= s init)
                                              (str "\n              /\\ (" (if (empty? (preds nt s)) "FALSE"
                                                                                (str/join " \\/ " (for [p (preds nt s)] (str "(r[" (q p) "] >= 0 /\\ r[" (q p) "] < r[" (q s) "])")))) ")"))
                                            "\n")))
                           (str/join (for [[a b] (for [a states b states :when (neg? (compare a b))] [a b])]
-                                      (str "         /\\ (r[" (q a) "] = r[" (q b) "] => r[" (q a) "] = -1)\n"))))))]
-    (str "  \\* the history of each node, as the rank of each state: the order of first entry, -1 for never; one walk\n"
-         "  \\* from the initial state (every visited state after the first has a visited predecessor of lower rank),\n"
-         "  \\* the current state ahead of every visited one, the ranks distinct and below the node's next rank\n"
-         "  /\\ \\A n \\in DOMAIN nodes :\n"
-         "       LET r == nodes[n].ranks nv == nodes[n].nv IN\n"
-         "       /\\ nv >= 1 /\\ r[nodes[n].state] >= 0\n"
-         "       /\\ (nodes[n].prev = \"\" \\/ (nodes[n].prev \\in AllStates /\\ r[nodes[n].prev] >= 0))\n"
-         "       /\\ \\A s \\in AllStates : r[s] >= -1 /\\ r[s] < nv\n"
-         "       /\\ CASE " (str/join "\n         [] " (map per-type nts)) "\n         [] OTHER -> FALSE\n")))
+                                      (str "         /\\ (r[" (q a) "] = r[" (q b) "] => r[" (q a) "] = -1)\n")))
+                          ;; the walk from a visited state to the current one passes what every path passes
+                          (str/join (for [s states, x (reach-except specs nt [s] []) :when (not= s x)
+                                          :let [must (must-pass nt s x)] :when (seq must)]
+                                      (str "         /\\ (r[" (q s) "] >= 0 /\\ nodes[n].state = " (q x) ") => "
+                                           (str/join " /\\ " (for [m must] (str "r[" (q m) "] >= 0"))) "\n"))))))]
+    [(str "\\* The history of a node of each type, as the rank of each state: the order of first entry, -1 for never;\n"
+          "\\* one walk from the initial state (every visited state after the first has a visited predecessor of lower\n"
+          "\\* rank), the current and the previous state ahead of every visited one, the ranks distinct, and the states\n"
+          "\\* every path from a visited state to the current one passes visited.\n"
+          (str/join "\n" (map per-type nts)))
+     (str "  \\* the history of each node (History_<type>): one walk from the initial state, the ranks distinct and\n"
+          "  \\* below the node's next rank\n"
+          "  /\\ \\A n \\in DOMAIN nodes :\n"
+          "       LET r == nodes[n].ranks nv == nodes[n].nv IN\n"
+          "       /\\ nv >= 1 /\\ r[nodes[n].state] >= 0\n"
+          "       /\\ (nodes[n].prev = \"\" \\/ (nodes[n].prev \\in AllStates /\\ r[nodes[n].prev] >= 0))\n"
+          "       /\\ \\A s \\in AllStates : r[s] >= -1 /\\ r[s] < nv\n"
+          "       /\\ CASE " (str/join "\n         [] " (for [[nt _] nts] (str "nodes[n].type = " (q nt) " -> History_" (ident nt) "(n)"))) "\n         [] OTHER -> FALSE\n")]))
 
 (defn- always-emits
   "What a transition queues on every path, as {:self #{event} :routed #{event}
@@ -1408,10 +1445,11 @@ Init ==
                           :emit-to (if (= :self (first args)) (update acc :self conj (second args)) acc)
                           :if (merge-with clojure.set/union acc (merge-with clojure.set/intersection (walk (second args)) (walk (nth args 2))))
                           :let (merge-with clojure.set/union acc (walk (rest args)))
-                          :each (let [[sym coll & body] args]
-                                  (if (and (vector? coll) (= :data (first coll)) (= 1 (count body))
-                                           (= [:emit-to [:var sym]] (vec (take 2 (first body)))))
-                                    (update acc :commands conj (nth (first body) 2))
+                          :each (let [[sym coll & body] args
+                                      [k tg ev] (first body)
+                                      names? (or (= tg [:var sym]) (and (vector? tg) (= :get (first tg)) (= [:var sym] (second tg))))]
+                                  (if (and (vector? coll) (= :data (first coll)) (= 1 (count body)) (= k :emit-to) names?)
+                                    (update acc :commands conj ev)
                                     acc))
                           acc))
                       none ops))]
@@ -1469,6 +1507,7 @@ Init ==
     (if (empty? rules) "" (str "  \\* a state entered only by an effect's outcome: the node owns an effect with that outcome\n" (str/join "\n" rules) "\n"))))
 
 (def ^:private runtime-induction "
+HISTORY_DEFS
 \\* --- the inductive invariant: a well-formed state, the properties, and the application's lemmas ---
 WellFormed ==
   /\\ 0 \\in DOMAIN nodes
@@ -1681,7 +1720,8 @@ IndInit == TypeOK /\\ Skeleton /\\ IndInv
           "Lemmas == " (or lemmas "TRUE") "\n"
           (skeleton-def config)
           (-> runtime-induction
-              (str/replace "HISTORY_RULES\n" (history-rules specs))
+              (str/replace "HISTORY_DEFS\n" (first (history-rules specs)))
+              (str/replace "HISTORY_RULES\n" (second (history-rules specs)))
               (str/replace "LAST_EDGE_RULES\n" (last-edge-rules specs))
               (str/replace "OUTCOME_PROVENANCE_RULES\n" (outcome-provenance-rules specs)))
           "====\n")}))

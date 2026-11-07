@@ -39,7 +39,11 @@ collections are not carried. A plan that creates one child per record of a colle
 instead some number of children, chosen by the checker up to the largest `--children` bound,
 each commanded with an arbitrary record of the scalars its schema declares, and a count or a sum
 over a collection is an arbitrary integer: every input is covered, and the properties hold of
-the abstraction only if they hold of every input. There is no absent value: a field has its
+the abstraction only if they hold of every input. One assumption runs the other way: a plan
+that commands children named by a collection's records (the travel booking's request records,
+each naming its reservation) is taken to command every child of the node, so the definition
+must keep the collection and the children in step; a collection that names a child the node
+does not have is a rejected event in the runtime and invisible to the proof. There is no absent value: a field has its
 type's default, and a field a handler asks about with `:nil?` is declared `[:maybe T]`. The
 definition is specialised per transition, one action each with literal states, guards,
 destination and emits, and no table indexed by a symbolic value, which is what makes a step
@@ -74,7 +78,27 @@ which a first entry takes and increments (a counter rather than the cardinality 
 states, which halved the solver's cost on SEPA). The rules are generated per type and per state
 as literals, so that no table is indexed by a symbolic state; the ranks are drawn in the initial
 predicate by a constructor over the whole state set, not by `Gen`, for the reason in the
-correction of 2026-11-04 below.
+correction of 2026-11-04 below. Two more walk rules: the previous state, like the current
+one, lies ahead of every visited state, and the states every path from a visited state to the
+current one must pass are visited (a dominator computation per pair of states, generated as
+literals).
+
+Added 2026-11-05, the order of events. A global clock counts the commits and the outcomes; each
+queued event is stamped when queued; each node carries the stamp of the event it consumed last
+and the clock of its last transition. The rules: nothing queued for a node is older than what it
+consumed last, since it consumes in order; the queue's order agrees with the stamps; an event a
+node queued is no later than its last transition, and one as late as that was queued by the
+transition it took last; and whatever a node's last transition always queues, for itself, for
+the ancestor it routes to, or for each child, is still queued with that stamp or the target has
+consumed something at least as late. With these the travel booking's first cycle
+counterexamples closed (a reservation cancelled without a completed booking; the search live
+on the other branch's path), and three remain, all one case: a cancel command from the
+previous retry cycle still queued to a reservation that has since consumed the next cycle's
+booking command. In-order consumption makes it unreachable, but the proof of that runs through
+consumed events, whose stamps the state no longer holds. What would close it is counting: how
+often each node took each edge, how many commands each child consumed, and the graph fact that
+every return to booking passes reversal; that is left as the frontier, with ticket #9's
+one-time proof as the other route.
 
 ## Where this stands
 
