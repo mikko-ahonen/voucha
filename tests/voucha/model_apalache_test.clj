@@ -112,7 +112,7 @@
     (is (str/includes? tla "(nodes[c].type = \"Transaction\" /\\ \\E s \\in {\"TX_COMPLETED\", \"TX_PAYING\", \"TX_PAY_RETRY_WAIT\"} : nodes[c].ranks[s] >= 0)\n         => \\E s \\in {\"BATCH_PAY_TRANSACTIONS\"} : nodes[n].ranks[s] >= 0"))
     (is (str/includes? tla "AutoOnlyEdge(t, a, b) == (t = \"Batch\" /\\ a = \"BATCH_PAY_TRANSACTIONS\" /\\ b = \"BATCH_COMPLETED\")"))
     (is (str/includes? tla "ranks: Str -> Int") "the order of first entry is a history variable")
-    (is (str/includes? tla "/\\ r[\"TX_SCREENED\"] >= 0 => nodes[n].state \\in {\"TX_COMPLETED\", \"TX_FAILED\", \"TX_PAYING\", \"TX_PAY_RETRY_WAIT\", \"TX_SCREENED\"} /\\ (nodes[n].prev = \"\" \\/ nodes[n].prev \\in {\"TX_COMPLETED\", \"TX_FAILED\", \"TX_PAYING\", \"TX_PAY_RETRY_WAIT\", \"TX_SCREENED\"})\n              /\\ ((r[\"TX_SCREENING\"] >= 0 /\\ r[\"TX_SCREENING\"] < r[\"TX_SCREENED\"]))")
+    (is (str/includes? tla "/\\ r[\"TX_SCREENED\"] >= 0 => nodes[n].state \\in {\"TX_COMPLETED\", \"TX_FAILED\", \"TX_PAYING\", \"TX_PAY_RETRY_WAIT\", \"TX_SCREENED\"} /\\ (nodes[n].prev = \"\" \\/ nodes[n].state = \"TX_SCREENED\" \\/ nodes[n].prev \\in {\"TX_COMPLETED\", \"TX_FAILED\", \"TX_PAYING\", \"TX_PAY_RETRY_WAIT\", \"TX_SCREENED\"})\n              /\\ ((r[\"TX_SCREENING\"] >= 0 /\\ r[\"TX_SCREENING\"] < r[\"TX_SCREENED\"]))")
         "a history is one walk from the initial state: every state after the first entered from one of lower rank")
     (is (str/includes? tla "nodes = [i \\in DOMAIN g |-> [g[i] EXCEPT !.ranks = [s \\in AllStates |-> Gen(1)]]]")
         "the history is drawn over the whole state set, not bounded by the node bound")))

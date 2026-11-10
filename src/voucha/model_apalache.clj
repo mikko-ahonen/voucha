@@ -1405,7 +1405,8 @@ Init ==
                           (str/join (for [s all :when (not (mine s))] (str "         /\\ r[" (q s) "] = -1\n")))
                           (str/join (for [s states]
                                       (str "         /\\ r[" (q s) "] >= 0 => nodes[n].state \\in " (tla-set (map q (sort (reach-except specs nt [s] []))))
-                                           " /\\ (nodes[n].prev = \"\" \\/ nodes[n].prev \\in " (tla-set (map q (sort (reach-except specs nt [s] [])))) ")"
+                                           ;; and so does the previous state, unless this state is the one just entered
+                                           " /\\ (nodes[n].prev = \"\" \\/ nodes[n].state = " (q s) " \\/ nodes[n].prev \\in " (tla-set (map q (sort (reach-except specs nt [s] [])))) ")"
                                            (when (not= s init)
                                              (str "\n              /\\ (" (if (empty? (preds nt s)) "FALSE"
                                                                                (str/join " \\/ " (for [p (preds nt s)] (str "(r[" (q p) "] >= 0 /\\ r[" (q p) "] < r[" (q s) "])")))) ")"))
