@@ -1541,6 +1541,8 @@ OUTCOME_PROVENANCE_RULES
   /\\ \\A j \\in DOMAIN effects : effects[j].owner \\in DOMAIN nodes /\\ effects[j].spec \\in EffectSpecs
                                /\\ effects[j].status \\in {\"CREATED\", \"DISPATCHED\", \"COMPLETED\", \"FAILED\", \"CANCELLED\", \"LOST\"}
                                /\\ effects[j].timeout \\in TimeoutsOf(effects[j].spec)
+                               \\* a call is lost only through its timeout: without one a lost answer is only ever awaited
+                               /\\ (effects[j].status = \"LOST\" => effects[j].timeout /= \"\")
   \\* what the runtime guarantees: children of the types their parent creates, events the
   \\* target handles, auto requests for auto transitions and one per node, effects of the owner's type
   /\\ \\A n \\in DOMAIN nodes : n /= 0 => MayCreate(nodes[nodes[n].parent].type, nodes[n].type)
