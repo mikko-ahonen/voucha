@@ -131,9 +131,15 @@ the collection commands, the lost-timeout rule), one transition per solver proce
 | Travel booking, with lost outcomes, initial state / implication | 2,2,2 | hold: 3 min 42 s, 6 min 9 s |
 | Travel booking, with lost outcomes, step: 43 transitions pass, 10 disabled, 2 vacuous, 4 fail | 2,2,2 | 27 h 48 min of solving for the passes, 17 min to 2 h 43 min each, median 30 min. The four failures: three are one case, a cancel command from the previous retry cycle still queued to a reservation that has since consumed the next cycle's booking (the drop, the refuse and the reversal), the frontier described above; the fourth, the all-booked transition beside a lost card charge, is closed by the lost-timeout rule added after the run and is being rerun. The ten disabled are transitions whose pre-state needs more than two effects now that a visited state implies its outcome effects (the closings, the confirmations, the cancel outcomes); they are being rerun at an effects bound of five |
 
+| Order with two items pinned (Order, Item, Item), initial state / implication | 3,3,3 | hold: 57 s, 1 min 49 s |
+| Order with two items pinned, step: 19 transitions pass, 11 disabled | 3,3,3 | holds: 4 h 12 min of solving; the pair properties over items are exercised; disabled: the operator cancels, Refuse, dispatch, lost, the three transitions out of the first two states (no item exists there) and the two shipping transitions, whose pre-state needs four effects |
+| SEPA four-node shape (File, Batch, Transaction, Attempt), initial state / implication / first Attempt transition | 4,3,3 | hold: the first transition took 6 h 13 min at 12.4 GB; the shape's 44 transitions would take some eleven days per shape at the memory cap, so the four- and five-node shapes are out of reach under this encoding and were stopped |
+
 The claims these support: the order and SEPA examples are proven at the default bounds under
-the final encoding, every transition the bound can hold; the travel booking is proven on every
-transition but the three stale-command cases, with the ten effect-bound cases pending.
+the final encoding, every transition the bound can hold, and the order with two items at three
+nodes; the travel booking is proven on every transition but the three stale-command cases, with
+the ten effect-bound cases pending; the SEPA pair property over attempts (five nodes) is not
+reached.
 
 Under the capped encoding the same SEPA step took 32 min in one process and the order 8 min,
 which is the measure of how little was being checked. What a transition costs now is the cost

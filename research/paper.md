@@ -200,7 +200,8 @@ Four defects are planted in the test suite. Removing the rule by which a failed 
 | SEPA, step, 17 transitions pass, 5 disabled, 39 vacuous | 2,2,2 | holds: 6 h 18 min of solving, 10 to 38 min per transition, under 5 GB; the vacuous are every Transaction and Attempt transition and the Batch transitions on events only a Transaction emits, which two nodes cannot hold and the queue skips from the transition table |
 | Travel booking, with lost outcomes, initial state / implication | 2,2,2 | hold: 3 min 42 s, 6 min 9 s |
 | Travel booking, with lost outcomes, step | 2,2,2 | 43 transitions pass (27 h 48 min of solving, median 30 min), 10 disabled by the effects bound (rerun at five in progress), 2 vacuous, 4 fail: three the stale command of the previous retry cycle (section 8.3, the frontier), one closed by a rule after the run and in rerun |
-| The order with two items and SEPA's four-node shape with an attempt | 3,3,3; 4,3,3 | in progress |
+| Order with two items pinned, three checks | 3,3,3 | hold: 57 s, 1 min 49 s; 19 transitions pass in 4 h 12 min, 11 disabled by the shape, the bound or outside events; the pair properties over items are exercised |
+| SEPA four-node shape with an attempt, first Attempt transition | 4,3,3 | holds in 6 h 13 min at 12.4 GB; at that cost the shape's 44 transitions are some eleven days, so the four- and five-node shapes, and with them the pair property over attempts, are not reached under this encoding |
 
 What a transition costs now is the cost of the pre-state: SEPA's first solver query, which satisfies the whole invariant over any history, took about 24 min under the first corrected encoding before the step was considered, against seconds under the capped one, which is the measure of how little that encoding was checking; a per-node counter in place of a cardinality in the history rules halved it, and the invariant checked after the step only brought the implication to under 7 min.
 
