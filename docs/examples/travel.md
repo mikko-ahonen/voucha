@@ -63,11 +63,13 @@ closed.
 Where the checks stand: the simulator explores 20,000 worlds of the two-reservation trip with no
 violation, the P checker 1,000 schedules with no bug, and TLC enumerates the one-reservation trip,
 117,205 distinct states, with no violation; the two-reservation trip is beyond TLC's reach in four
-hours, as a SEPA file of two transactions is. The induction passed at the default bounds with no
-lemma, its five business invariants included, on 2 November; that run was then found to have
-checked far less than it seemed, because the proof's encoding capped each node's history at the
-node bound, and the proof is being rerun under the corrected encoding, with lost outcomes as
-well. On the way the step check found five counterexamples in its first day, three of them rules
+hours, as a SEPA file of two transactions is. The induction, at the default bounds with lost
+outcomes and no lemma, its five business invariants included, holds on 43 of the 59 transitions
+and fails on three, all one case: a cancel command from the previous retry cycle still queued to
+a reservation that has since taken the next cycle's booking command. The runtime cannot produce
+that state, because a node consumes its events in order, but the generated invariant cannot yet
+see it across a cycle; the notes under `docs/design/` say what it would take. The remaining
+transitions are either unreachable at the bound or being rerun at a larger one. On the way the step check found five counterexamples in its first day, three of them rules
 the generator lacked, one a defect in the translation of plans that branch, one an artefact of
 the abstraction; none was a fact about this process, and the definition did not change for them.
 

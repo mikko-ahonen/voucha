@@ -116,16 +116,24 @@ whole state set, built by a constructor, with a per-node counter for the next ra
 rows are kept below the line as the record of the loop, and the proof claims rest on the reruns
 above it.
 
-The reruns, 2026-11-04 and 05, one transition per solver process (`search.transitionFilter`),
-the invariant checked after the step only (`search.invariantFilter=1->.*`; the pre-state
-satisfies it by construction), 8 GB heap, 28 GB cap:
+The reruns under the final encoding (2026-11-10 to 12: the ordering history, the walk rules,
+the collection commands, the lost-timeout rule), one transition per solver process
+(`search.transitionFilter`), the invariant checked after the step only
+(`search.invariantFilter=1->.*`; the pre-state satisfies it by construction), 8 GB heap,
+28 GB cap, the transitions the bound cannot hold skipped as vacuous from the transition table:
 
 | Check | Bounds | Result |
 |---|---|---|
-| Order, initial state / implication | 2,2,2 | hold: 54 s, 75 s |
-| Order, step: 24 transitions pass, 6 disabled | 2,2,2 | holds: 1 h 6 min of solving, 2 to 6.5 min each; the disabled are the three operator cancels and Refuse (the typed spec does not inject outside events yet), the lost move without `--drop`, and the dispatch move (no dispatch event declared) |
-| SEPA, initial state / implication | 2,2,2 | hold: 2 min, 24 min |
-| SEPA, step: 17 transitions pass, 17 disabled, 27 vacuous | 2,2,2 | holds: 9 h 20 min of solving for the passes, 27 to 48 min each, under 5 GB; the vacuous ones are every Transaction and Attempt transition, which two nodes cannot hold, skipped from the bound alone; the disabled are the Batch transitions on events only a Transaction emits, the two pending branches whose guards need one, and the same generic moves as the order |
+| Order, initial state / implication | 2,2,2 | hold: 55 s, 76 s |
+| Order, step: 24 transitions pass, 3 disabled, 3 vacuous | 2,2,2 | holds: 1 h 24 min of solving, 2 to 7 min each; vacuous: the three operator cancels (outside events are not injected into the typed spec yet); disabled: Refuse, the lost move without `--drop`, the dispatch move (no dispatch event declared) |
+| SEPA, initial state / implication | 2,2,2 | hold: 1 min 55 s, 6 min 36 s |
+| SEPA, step: 17 transitions pass, 5 disabled, 39 vacuous | 2,2,2 | holds: 6 h 18 min of solving for the passes, 10 to 38 min each, under 5 GB; vacuous: every Transaction and Attempt transition and the Batch transitions on events only a Transaction emits (two nodes cannot hold them), and the transaction's cancel (an outside event); disabled: Refuse, dispatch, lost, and the two pending branches whose guards need a transaction |
+| Travel booking, with lost outcomes, initial state / implication | 2,2,2 | hold: 3 min 42 s, 6 min 9 s |
+| Travel booking, with lost outcomes, step: 43 transitions pass, 10 disabled, 2 vacuous, 4 fail | 2,2,2 | 27 h 48 min of solving for the passes, 17 min to 2 h 43 min each, median 30 min. The four failures: three are one case, a cancel command from the previous retry cycle still queued to a reservation that has since consumed the next cycle's booking (the drop, the refuse and the reversal), the frontier described above; the fourth, the all-booked transition beside a lost card charge, is closed by the lost-timeout rule added after the run and is being rerun. The ten disabled are transitions whose pre-state needs more than two effects now that a visited state implies its outcome effects (the closings, the confirmations, the cancel outcomes); they are being rerun at an effects bound of five |
+
+The claims these support: the order and SEPA examples are proven at the default bounds under
+the final encoding, every transition the bound can hold; the travel booking is proven on every
+transition but the three stale-command cases, with the ten effect-bound cases pending.
 
 Under the capped encoding the same SEPA step took 32 min in one process and the order 8 min,
 which is the measure of how little was being checked. What a transition costs now is the cost

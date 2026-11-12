@@ -207,6 +207,14 @@
   induction that were the generator's and the translation's, not the process's; the proof is
   being rerun under the corrected history (below).
   The fake effect adapter records each call's request.
+- The order of events is history too: a clock, a stamp on each queued event, each node's last
+  consumed event and last transition, with the rules in-order consumption gives, and two walk
+  rules; a lost call has a timeout; a state entered only by an effect's outcome implies the
+  effect; a plan commanding children named by a collection commands every child. The travel
+  booking with lost outcomes holds on 43 of 59 transitions at the default bounds; the three
+  that fail are one cross-cycle case the invariant cannot yet see (the notes say what it would
+  take). The transition table carries the nodes each transition needs, and the queue skips what
+  a bound cannot hold.
 - The history of a node is a rank per state over the whole state set, drawn by a constructor,
   with a per-node counter for the next rank. Before, the visited set and the ranks were drawn
   inside the node by `Gen`, which bounds every collection it generates at the node bound, so

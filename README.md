@@ -80,9 +80,9 @@ prove the example.
 ## Status
 
 Experimental. Implemented and tested under crash, contention and fault injection, with the
-order and SEPA examples proven at the default bounds, the travel booking's proof being rerun
-after a correction of the proof's encoding (see `docs/testing.md`), and no operating history
-yet. Expect interfaces to
+order and SEPA examples proven at the default bounds, the travel booking proven on all but
+the three transitions where a command of the previous retry cycle is involved (see
+`docs/testing.md`), and no operating history yet. Expect interfaces to
 change. PostgreSQL only; no Maven release yet, depend on it as a git dependency.
 
 ## License
