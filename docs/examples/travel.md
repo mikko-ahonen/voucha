@@ -64,7 +64,7 @@ Where the checks stand: the simulator explores 20,000 worlds of the two-reservat
 violation, the P checker 1,000 schedules with no bug, and TLC enumerates the one-reservation trip,
 117,205 distinct states, with no violation; the two-reservation trip is beyond TLC's reach in four
 hours, as a SEPA file of two transactions is. The induction, at the default bounds with lost
-outcomes and no lemma, its five business invariants included, holds on 43 of the 59 transitions
+outcomes and no lemma, its five business invariants included, holds on 44 of the 59 transitions
 and fails on three, all one case: a cancel command from the previous retry cycle still queued to
 a reservation that has since taken the next cycle's booking command. The runtime cannot produce
 that state, because a node consumes its events in order, but the generated invariant cannot yet
