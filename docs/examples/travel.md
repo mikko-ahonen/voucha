@@ -68,8 +68,9 @@ outcomes and no lemma, its five business invariants included, holds on 44 of the
 and fails on three, all one case: a cancel command from the previous retry cycle still queued to
 a reservation that has since taken the next cycle's booking command. The runtime cannot produce
 that state, because a node consumes its events in order, but the generated invariant cannot yet
-see it across a cycle; the notes under `docs/design/` say what it would take. The remaining
-transitions are either unreachable at the bound or being rerun at a larger one. On the way the step check found five counterexamples in its first day, three of them rules
+see it across a cycle; the notes under `docs/design/` say what it would take. Of the rest, seven
+more hold at a larger effects bound, two wait on a rule for a state the runtime cannot produce,
+and the others are unreachable at the bound. On the way the step check found five counterexamples in its first day, three of them rules
 the generator lacked, one a defect in the translation of plans that branch, one an artefact of
 the abstraction; none was a fact about this process, and the definition did not change for them.
 

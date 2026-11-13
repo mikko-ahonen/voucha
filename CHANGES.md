@@ -211,7 +211,8 @@
   consumed event and last transition, with the rules in-order consumption gives, and two walk
   rules; a lost call has a timeout; a state entered only by an effect's outcome implies the
   effect; a plan commanding children named by a collection commands every child. The travel
-  booking with lost outcomes holds on 44 of 59 transitions at the default bounds; the three
+  booking with lost outcomes holds on 44 of 59 transitions at the default bounds and seven
+  more at an effects bound of five; the three
   that fail are one cross-cycle case the invariant cannot yet see (the notes say what it would
   take). The transition table carries the nodes each transition needs, and the queue skips what
   a bound cannot hold.
