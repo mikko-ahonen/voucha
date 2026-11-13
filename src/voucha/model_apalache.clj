@@ -1484,6 +1484,22 @@ Init ==
                      (str/join "\n" lines)))]
     (if (empty? rules) "" (str "  \\* what a node's last transition queued is queued still, with its stamp, or consumed since\n" (str/join "\n" rules) "\n"))))
 
+(defn- call-provenance-rules
+  "A state entered only by transitions that all request an effect of one
+  specification on every path: a node that has visited it owns such an
+  effect, since effects are never discarded."
+  [specs]
+  (let [rules (for [[nt spec] (sort-by key (:node-types specs)), st (sort (:states spec))
+                    :when (not= st (:initial-state spec))
+                    :let [entries (filter #(and (= nt (:node-type %)) (= st (:to %)) (not= st (:from %))) (:transitions specs))
+                          always (when (seq entries)
+                                   (reduce clojure.set/intersection
+                                           (map (fn [t] (set (filter #(always-calls? t %) (:effects t)))) entries)))]
+                    s (sort always)]
+                (str "  /\\ \\A n \\in DOMAIN nodes : (nodes[n].type = " (q nt) " /\\ nodes[n].ranks[" (q st) "] >= 0) =>\n"
+                     "       \\E j \\in DOMAIN effects : effects[j].owner = n /\\ effects[j].spec = " (q s)))]
+    (if (empty? rules) "" (str "  \\* a state entered only by requesting an effect: the node owns one\n" (str/join "\n" rules) "\n"))))
+
 (defn- outcome-provenance-rules
   "A state entered only by an effect's outcome: the node has an effect of that
   specification with that outcome, since effects are never discarded and a
@@ -1534,6 +1550,7 @@ HISTORY_RULES
              EmitsOnEdge(queue[j].sourceType, nodes[queue[j].source].prev, nodes[queue[j].source].state, queue[j].evt))
 LAST_EDGE_RULES
 OUTCOME_PROVENANCE_RULES
+CALL_PROVENANCE_RULES
   \\* a node came from nothing (created, still in its initial state) or from a state with a transition into its own
   /\\ \\A n \\in DOMAIN nodes : (nodes[n].prev = \"\" /\\ nodes[n].state = InitialOf(nodes[n].type))
                                \\/ nodes[n].prev \\in PrevOf(nodes[n].type, nodes[n].state)
@@ -1734,7 +1751,8 @@ IndInit == TypeOK /\\ Skeleton /\\ IndInv
               (str/replace "HISTORY_DEFS\n" (first history))
               (str/replace "HISTORY_RULES\n" (second history))
               (str/replace "LAST_EDGE_RULES\n" (last-edge-rules specs))
-              (str/replace "OUTCOME_PROVENANCE_RULES\n" outcomes))
+              (str/replace "OUTCOME_PROVENANCE_RULES\n" outcomes)
+              (str/replace "CALL_PROVENANCE_RULES\n" (call-provenance-rules specs)))
           "====\n")}))
 
 (defn write! [dir files]
