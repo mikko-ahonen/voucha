@@ -73,4 +73,17 @@ The core module is [RuntimeCore.tla](RuntimeCore.tla) (worked on under `tmp/apa/
   6. An ignored event queued to a state that handles it nowhere: `EventsOf` counts declared ignores, as the generated table does.
   7. Two commands to one fresh child, the second unhandled after the first: one creation command per transition.
   8. A dispatch event reaching its owner in a live-owner state that neither handles nor ignores it: every outcome event is handled or ignored from every live-owner state, which is the compiler's liveness check stated as an axiom.
-- **Size is the obstacle.** At an intermediate size (two types, three states, five events, one specification, four transitions, bounds 2,2,2) the pre-state is found in about five minutes and the per-transition checks do not finish in the remaining thirty-five. With the reachability closures drawn as tables pinned by their equations (`RT`, `RA` in the module under `tmp/apa/core-fix`), the pre-state is found in 30 s at the same size, and the per-transition checks still exceed the cap; they are being measured one transition at a time. At the full alphabet the solver does not find a pre-state in ten minutes. The derived reachability is unrolled four times and appears under every quantifier that reads a graph table; precomputing the closures as drawn tables constrained by their fixpoint equations is the first thing to try.
+- **Size is the obstacle.** At an intermediate size (two types, three states, five events, one specification, four transitions, bounds 2,2,2) the pre-state is found in about five minutes and the per-transition checks do not finish in the remaining thirty-five. With the reachability closures drawn as tables pinned by their equations (`RT`, `RA` in the module under `tmp/apa/core-fix`), the pre-state is found in 30 s at the same size, and the per-transition checks still exceed the cap; measured one transition at a time with the final module: Refuse passes in 763 s, the other six exceed 15 min each. The scaling study from the half-size base with the closure tables, one dimension at a time, 10 min cap:
+
+  | Variant | Step check |
+  |---|---|
+  | base: one type, three states, four events, one specification, three transitions, bounds 1,1,1 | 193 s |
+  | a fifth event | 185 s |
+  | an effects bound of two | 220 s |
+  | a fourth state | 481 s |
+  | a queue bound of two | counterexample in 57 s (below) |
+  | a second type | past 600 s |
+  | a fourth transition | past 600 s |
+  | a node bound of two | past 600 s |
+
+  Events and effects are free, states cost linearly, and a second type, a fourth transition or a second node each break the budget. All three multiply the comprehensions over the symbolic transition set that the derived tables still perform under every quantifier (`Matching`, `AutoAt`, `EventsOf`, `MayCreate`, the seeds of the closures). The closure tables removed only the reachability part of that. The remedy is to tabulate the whole definition: every derived table drawn as a function and pinned by its equation once, so that a quantified conjunct reads an array instead of iterating the transition set. At the full alphabet the solver does not find a pre-state in ten minutes. The derived reachability is unrolled four times and appears under every quantifier that reads a graph table; precomputing the closures as drawn tables constrained by their fixpoint equations is the first thing to try.
