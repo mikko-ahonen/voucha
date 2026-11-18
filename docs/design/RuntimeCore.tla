@@ -321,7 +321,9 @@ IndInv == DefOK /\ WellFormed /\ Accepted
 TypeOK ==
   \* the tables are functions over the whole alphabet: an application outside a function's domain is
   \* unspecified in Apalache, and two encodings of the same term may then differ
-  /\ StatesOf = [t \in TY |-> Gen(1)] /\ Initial = [t \in TY |-> Gen(1)] /\ TerminalOf = [t \in TY |-> Gen(1)]
+  \* a set-valued entry needs Gen sized to its alphabet: Gen(1) is a set of at most one element, and
+  \* with one state per type every transition was a self-loop and no effect could be requested
+  /\ StatesOf = [t \in TY |-> Gen(4)] /\ Initial = [t \in TY |-> Gen(1)] /\ TerminalOf = [t \in TY |-> Gen(4)]
   /\ Trans = Gen(MaxTrans) /\ Specs = Gen(MaxSpecs) /\ RouteTo = [e \in EV |-> Gen(1)] /\ Ign = Gen(3)
   /\ nodes = Gen(NodeBound) /\ queue = Gen(QueueBound) /\ effects = Gen(EffectBound)
   /\ bad \in BOOLEAN /\ nextId \in 1..(NodeBound + 1)
