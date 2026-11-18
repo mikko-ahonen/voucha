@@ -1,0 +1,57 @@
+# The parametric proof of the runtime's guarantees
+
+Design, 18 November 2026, for ticket #9. Decision D20 in [decisions.md](decisions.md).
+
+## Goal
+
+Prove once, per runtime version, that the runtime's step preserves everything the generated invariant says about the runtime, for every definition the compiler accepts. A definition's own induction then assumes that part and checks only its own rules and its business properties.
+
+## Why
+
+Every counterexample to induction read so far, more than thirty, was a process state the runtime cannot produce. Each became a rule of the generator. The rules are instantiated per definition and the solver pays for them in every per-definition check. Two items on the proof queue are blocked by that cost alone: the two open travel transitions, where the implication check at an effects bound of five runs past an hour once the history rules conclude on the cancelling state, and the four-node SEPA shapes at six hours per transition. The cost sits in the runtime's part of the invariant, which is the same for every definition.
+
+## What the generated invariant already looks like
+
+The typed specification the generator emits for the travel booking is 1,919 lines. Its inductive invariant has two kinds of conjunct.
+
+| Part | Where in the specification | Size for the travel booking |
+|---|---|---|
+| Runtime template | `WellFormed`, `Accepted`: one fixed text in the generator, written over table operators | 119 conjuncts |
+| History rules | `History_Trip`, `History_Reservation`: one operator per node type, generated, generic in form | 326 lines |
+| Provenance rules | last-edge, outcome and call provenance: generated per state from the definition's graph | about 20 conjuncts |
+| Definition rules | `GuardClosures`, `FallbackStates`, `CommandedChildren`, `CommandProvenance`, `PokeOrder`, `BranchExclusion`, `BranchPresence`, `PokedWhenEnabled`, `NoDeadNode`, `CreatedChildrenPresent` | about 60 conjuncts |
+| Properties and lemmas | `Properties`, `Lemmas` | the framework properties and the business properties |
+
+The runtime template names no state, event or effect of the definition. It calls 45 **table operators**, such as `InitialOf(t)`, `Dst(t, s, ev)`, `PrevOf(t, s)`, `ReachOf(t, s)`, `LiveOwnerStates(t, spec)` and `EmitsOnEdge(t, a, b, ev)`. The generator emits each as a CASE table over the definition's literals. The step relation `Next` is 59 per-transition operators `Fire_k`, each with its own `Match_k`, `Guards_k` and `Plan_k`, plus `Drop`, `Refuse` and the effect moves. The specification also has a generic step, `Abstract`, which the models use for a code handler: it does everything the definition declares the transition may do.
+
+## The design
+
+**The definition becomes a parameter.** The tables are no longer CASE literals. The primitive tables are constants: the node types, the states of each type with its initial and terminal states, the transitions as records with their type, source, event, destination, guards, the events they emit, the effects they always and may request, the children they create and the commands they send, the effect specifications with their outcome events, and the routing. The graph tables are not constants. `PrevOf`, `ReachOf`, `AfterCreating`, `LiveOwnerStates`, `AwaitingStates`, `AfterConsumed` and `SelfEmitCauses` are defined once, as operators over the primitive tables, by the same closures the generator computes today in Clojure. Reachability over a bounded state set is a bounded iteration, which Apalache can fold.
+
+**The axioms are what the compiler guarantees.** Every transition's source and destination are states of its type. Every emitted event is a declared event. An effect's outcome events are distinct and declared. The initial state has no transition into it from itself. These are the checks `voucha compile` performs, and they are the only assumptions the proof makes about a definition.
+
+**The step becomes generic.** One `Fire` over the tables replaces the 59 `Fire_k`: match a transition record whose source is the node's state and whose event is the queued one, check its guards against the tables, and apply `Abstract` with the transition's always-requested effects, its possible emits, its children and its commands. A concrete plan does a subset of what `Abstract` does, so a conjunct the abstract step preserves, every concrete plan preserves. Conjuncts that depend on what a plan always does, the call-provenance rule among them, read the always-tables, which the abstraction keeps.
+
+**What is proven once.** The runtime template, the history rules stated over `PrevOf`, `ReachOf` and a `MustPass(t, s, x)` operator, and the provenance rules stated over the tables. Three checks as today: the initial process state satisfies the runtime part, every step preserves it, and it implies nothing by itself. The implication check belongs to the per-definition proof.
+
+**What stays per definition.** The definition rules, the properties, the lemmas, and the implication check. The per-definition step check assumes the runtime part as a hypothesis on the pre-state and checks only that the definition's rules and properties are preserved. The expected saving is the solver's work on the runtime part, which is most of the pre-state's cost today: SEPA's first solver query under the corrected encoding took 24 minutes before the step was considered.
+
+## Bounded first, unbounded later
+
+Apalache proves the runtime part for every definition up to a size: so many types, states per type, transitions, effect specifications. The definition is drawn by `Gen` under the axioms, in the same way the process state is drawn today. The proof then covers every definition the compiler accepts within those sizes. A TLAPS proof over an unbounded definition is the later step, and the bounded one tells which conjuncts need it.
+
+If Apalache's constant initialisation does not take `Gen`, the definition is a variable that `Next` leaves unchanged, drawn in the initial predicate. Apalache handles that form today for the process state.
+
+## Phases
+
+1. **Core.** A hand-written module with the primitive tables as parameters, the derived operators, the generic `Fire`, and the runtime template without the history rules. Apalache step check at the smallest sizes: two types, three states each, four transitions, two effect specifications. The result says whether the solver takes a symbolic definition at all.
+2. **History.** The history rules over `PrevOf`, `ReachOf` and `MustPass`. The must-pass rules are the costly ones today and the first candidates for a cheaper statement when the definition is symbolic.
+3. **Provenance.** The outcome and call provenance rules, with the always-tables.
+4. **The generator.** The generator emits the definition as table constants instead of CASE operators, and a per-definition specification that imports the proven core. The three examples' per-definition checks are rerun, and the time saved is measured against the table in verification-notes.md.
+5. **Unbounded.** TLAPS for the conjuncts the bounded proof shows to be independent of the sizes.
+
+## Risks
+
+- The solver may not take a symbolic definition: the tables appear under quantifiers in most conjuncts, and a symbolic table is a function the solver must case-split. Phase 1 answers this before anything else is built.
+- The abstraction may be too coarse for some conjunct, so that the generic step breaks a rule every concrete plan keeps. Then the rule needs a table the abstraction respects, as the call-provenance rule needs the always-table, or it moves to the definition part.
+- The derived operators must agree with the Clojure closures the generator computes. A test generates both for the three examples and compares the tables.

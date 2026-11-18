@@ -243,3 +243,18 @@ and the determinism split that fell out of authorization — I/O at the edge, pu
 frozen input recorded — is general (concept-review §2). Making it a primitive lets the compiler
 check that no transition reads external state it was not handed, and lets replay reproduce
 decisions from recorded facts alone.
+
+## D20. The runtime's guarantees proven once, over a symbolic definition — *designed 2026-11-18, ticket #9*
+
+The generated inductive invariant splits into a runtime part, which names no state, event or effect of a
+definition and is written over table operators, and a definition part. The runtime part is proven once per
+runtime version: the definition's tables become parameters drawn under the compiler's well-formedness
+axioms, the graph tables are derived operators over the primitive ones, and one generic step over the tables
+replaces the per-transition step. A definition's induction then assumes the runtime part and checks its
+own rules and business properties. Bounded in the definition's size under Apalache first, TLAPS later.
+Design in [parametric-proof.md](parametric-proof.md).
+
+Rationale: every counterexample to induction so far was a process state the runtime cannot produce, and
+the solver pays for the rules that exclude them in every per-definition check; the two open travel
+transitions and the four-node SEPA shapes are blocked by that cost alone (verification-notes.md,
+17 November).
