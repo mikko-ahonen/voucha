@@ -221,6 +221,28 @@ each with its own timeout, cap and verdict, resumable. The queue in use is under
 booking at bounds three and with lost outcomes, the order with two items, SEPA's four shapes at
 four nodes and the five-node shape with two attempts.
 
+**17 November, the call-provenance rule.** The rule parked on `wip/call-provenance` (a state entered only by
+transitions that request an effect implies the node owns one) is on main, restricted to the effect
+specifications a business property asks to exist with no status: an effect asked for regardless of its
+outcome, which only this rule can supply, since an effect asked for with a status the outcome-provenance
+rules supply and an upper bound no existence rule serves. The implication check on the travel booking at
+bounds 2,2,5 with lost outcomes, 8 GB heap, one process: 695 s without the rule; 3047 s with it stated for
+the three specifications the properties name (`reservation.book`, `reservation.cancel`, `card.charge`);
+past the 3600 s cap for two of them (cancel and charge); 1477 s for `reservation.cancel` alone, which is
+the restriction kept. The solver's time is not monotone in the number of conjuncts, so each variant was
+gated on its own. The order emits no such rule and its typed specification is byte-identical to the one
+its proofs ran on. SEPA emits one, on `ATTEMPT_REVERSING` and `account.reverse`; an Attempt needs four
+nodes, so at the bounds of two and three the proofs used the conjunct holds of every pre-state and the
+proofs stand. Under it, transitions 38 and 39 still fail (26 and 29 min): the counterexample is a reservation closed
+with a completed booking and no cancel effect, and the must-pass rules, which conclude only on states some
+other rule reads, did not read `RES_CANCELLING`, so "booked and now closed passed cancelling" was never
+stated and the cancel rule never fired. Including the call-provenance text in that set adds four must-pass
+rules on `RES_CANCELLING` (`wip/call-provenance-keys`); the implication check then ran past the 3600 s cap.
+The two transitions stay open. The cost sits in the implication check at an effects bound of five, where
+every rule over pairs of effects is 25 times the base bound's; the routes out are a cheaper statement of
+the must-pass rules, or the parametric proof of ticket #9, which takes the runtime part out of the
+per-definition check altogether.
+
 ## The outside world's events
 
 An event the definition handles but nothing in it produces, an operator's cancel, a caller's
