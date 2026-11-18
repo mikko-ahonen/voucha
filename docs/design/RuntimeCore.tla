@@ -65,7 +65,8 @@ def == <<StatesOf, Initial, TerminalOf, Trans, Specs, RouteTo, Ign>>
 \* --- derived tables: what the generator computes in Clojure, here once over the primitive ones ---
 SpecNames == { sp.name : sp \in Specs }
 TransOf(t) == { tr \in Trans : tr.t = t }
-EventsOf(t) == { tr.on : tr \in TransOf(t) }
+\* the events a type accepts: handled by a transition, or declared ignored in some state
+EventsOf(t) == { tr.on : tr \in TransOf(t) } \cup { i[3] : i \in { x \in Ign : x[1] = t } }
 AutoEvents == { tr.on : tr \in { x \in Trans : x.auto } }
 AutoEventsOf(t) == { tr.on : tr \in { x \in TransOf(t) : x.auto } }
 EffectsOf(t) == UNION { tr.effs : tr \in TransOf(t) }
@@ -119,11 +120,17 @@ DefOK ==
        /\ tr.t \in TY /\ tr.from \in StatesOf[tr.t] /\ tr.to \in StatesOf[tr.t] /\ tr.on \in EV
        /\ tr.from \notin TerminalOf[tr.t]
        /\ tr.emits \subseteq EV /\ tr.cmds \subseteq EV /\ tr.effs \subseteq SpecNames /\ tr.kids \subseteq TY
-       \* a command goes to a child the transition creates, and every such child handles it
+       \* a command goes to a child the transition creates, and every such child handles it from its
+       \* initial state (phase 1 finding: handled from some state is not enough, the fresh child rejects it)
        /\ (tr.cmds /= {} => tr.kids /= {})
-       /\ \A c \in tr.cmds, ct \in tr.kids : c \in EventsOf(ct) /\ c \notin AutoEvents
-       \* an emit is handled by the node itself, or routed to an ancestor type that handles it
-       /\ \A e \in tr.emits : e \notin AutoEvents /\ ((RouteTo[e] = "" /\ e \in EventsOf(tr.t)) \/ (RouteTo[e] /= "" /\ RouteTo[e] \in TY /\ e \in EventsOf(RouteTo[e])))
+       \* one creation command per transition: the first event the fresh child sees, as the generated rule has it
+       /\ Cardinality(tr.cmds) <= 1
+       /\ \A c \in tr.cmds, ct \in tr.kids : Matches(ct, Initial[ct], c) /\ c \notin AutoEvents
+       \* an emit to the node itself is handled or ignored from the transition's target state; a routed emit
+       \* is handled or ignored from every state of the ancestor type (phase 1: no ignorable routes yet)
+       /\ \A e \in tr.emits : e \notin AutoEvents
+            /\ ((RouteTo[e] = "" /\ (Matches(tr.t, tr.to, e) \/ Ignores(tr.t, tr.to, e)))
+                \/ (RouteTo[e] /= "" /\ RouteTo[e] \in TY /\ \A s \in StatesOf[RouteTo[e]] : Matches(RouteTo[e], s, e) \/ Ignores(RouteTo[e], s, e)))
   \* one transition per state and event; one auto transition per state; auto events are nobody's emits or outcomes
   /\ \A a, b \in Trans : (a.t = b.t /\ a.from = b.from /\ a.on = b.on /\ ~a.auto /\ ~b.auto) => a = b
   /\ \A a, b \in Trans : (a.t = b.t /\ a.from = b.from /\ a.auto /\ b.auto) => a = b
@@ -134,7 +141,13 @@ DefOK ==
        /\ sp.completion \notin AutoEvents /\ sp.failure \notin AutoEvents /\ sp.dispatch \notin AutoEvents
        \* outcome events are produced by their effect alone, and every type that requests the effect handles them
        /\ \A tr \in Trans : sp.completion \notin tr.emits \cup tr.cmds /\ sp.failure \notin tr.emits \cup tr.cmds /\ (sp.dispatch = "" \/ sp.dispatch \notin tr.emits \cup tr.cmds)
-       /\ \A tr \in Trans : sp.name \in tr.effs => sp.completion \in EventsOf(tr.t) /\ (sp.failure = "" \/ sp.failure \in EventsOf(tr.t)) /\ (sp.dispatch = "" \/ sp.dispatch \in EventsOf(tr.t))
+       \* every outcome event is handled or ignored from every state the owner may be in while the effect
+       \* is live (the compiler's liveness check, stated as an axiom); handled somewhere is not enough
+       /\ \A tr \in Trans : sp.name \in tr.effs =>
+            \A s \in LiveOwnerStates(tr.t, sp.name) :
+              /\ Matches(tr.t, s, sp.completion) \/ Ignores(tr.t, s, sp.completion)
+              /\ (sp.failure = "" \/ Matches(tr.t, s, sp.failure) \/ Ignores(tr.t, s, sp.failure))
+              /\ (sp.dispatch = "" \/ Matches(tr.t, s, sp.dispatch) \/ Ignores(tr.t, s, sp.dispatch))
   /\ \A a, b \in Specs : a /= b => a.name /= b.name /\ a.completion /= b.completion /\ a.completion /= b.failure /\ a.completion /= b.dispatch
   /\ \A e \in EV : RouteTo[e] \in TY \cup {""}
   \* phase 1 finding: not a runtime guarantee but a property of the definition the generator must check.
@@ -175,8 +188,8 @@ Pokes(ns, q0, ids) ==
 \* created, the live effects are cancelled when the destination is terminal, one effect per declared
 \* specification is created, the emits are routed and the commands sent to the new children, and the
 \* auto requests added
-\* @type: (Int, $tr) => Bool;
-Commit(i, tr) ==
+\* @type: (Int, $tr, Str) => Bool;
+Commit(i, tr, ev1) ==
   LET q == queue[i]
       id == q.target
       n == nodes[id]
@@ -204,7 +217,9 @@ Commit(i, tr) ==
       Cmd(acc, c) == LET \* @type: (Seq($queued), Int) => Seq($queued);
                          To(acc2, k) == Append(acc2, [target |-> k, evt |-> c, eff |-> NoId, auto |-> FALSE, source |-> id, sourceType |-> n.type])
                      IN ApaFoldSet(To, acc, kids)
-      emitted == ApaFoldSet(Cmd, ApaFoldSet(Emit, <<>>, tr.emits), tr.cmds)
+      \* a plan emits at most one of the events its transition declares (a decision), as the generated
+      \* abstraction of a code handler does; every declared command and effect is sent
+      emitted == ApaFoldSet(Cmd, IF ev1 = "" THEN <<>> ELSE Emit(<<>>, ev1), tr.cmds)
   IN /\ nodes' = nodes2
      /\ queue' = Pokes(nodes2, rest \o emitted, {id} \cup kids)
      /\ effects' = effects2
@@ -212,8 +227,8 @@ Commit(i, tr) ==
      /\ UNCHANGED bad
 
 Fire(i) == LET q == queue[i] n == nodes[q.target] IN
-  \/ ~q.auto /\ \E tr \in Matching(n.type, n.state, q.evt) : Commit(i, tr)
-  \/ q.auto /\ \E tr \in AutoAt(n.type, n.state) : tr.on = q.evt /\ Commit(i, tr)
+  \/ ~q.auto /\ \E tr \in Matching(n.type, n.state, q.evt) : \E e \in tr.emits \cup {""} : Commit(i, tr, e)
+  \/ q.auto /\ \E tr \in AutoAt(n.type, n.state) : tr.on = q.evt /\ \E e \in tr.emits \cup {""} : Commit(i, tr, e)
 
 Remove(i) == queue' = SubSeq(queue, 1, i - 1) \o SubSeq(queue, i + 1, Len(queue))
 
@@ -258,7 +273,9 @@ Next ==
 \* --- the runtime part of the invariant, without history ---
 \* @type: ($effect, Str) => Bool;
 EffectEvent(e, evt) ==
-  \/ e.status /= "CREATED" /\ Dispatch(e.spec) /= "" /\ Dispatch(e.spec) = evt
+  \* a queued dispatch event means the effect is dispatched and not yet beyond: an effect moves only once
+  \* its previous outcome event is consumed (the phase 1 simplification in EffectMove)
+  \/ e.status = "DISPATCHED" /\ Dispatch(e.spec) /= "" /\ Dispatch(e.spec) = evt
   \/ e.status = "COMPLETED" /\ Completion(e.spec) = evt
   \/ e.status = "FAILED" /\ Failure(e.spec) /= "" /\ Failure(e.spec) = evt
 Pending(e) == effects[e].status \in Live \/ \E j \in DOMAIN queue : queue[j].eff = e
@@ -310,7 +327,8 @@ Accepted ==
         Sim(acc, q) ==
           IF q.target /= n THEN acc
           ELSE IF q.auto THEN [states |-> acc.states \cup { tr.to : tr \in { x \in TransOf(t) : x.auto /\ x.on = q.evt /\ x.from \in acc.states } },
-                               ok |-> acc.ok /\ \E s \in acc.states : q.evt = AutoEventAt(t, s)]
+                               \* an auto request that finds no enabled transition is dropped without a rejection
+                               ok |-> acc.ok]
           ELSE [states |-> { tr.to : tr \in { x \in TransOf(t) : ~x.auto /\ x.on = q.evt /\ x.from \in acc.states } }
                               \cup { s \in acc.states : ~Matches(t, s, q.evt) \/ Guarded(t, s, q.evt) },
                 ok |-> acc.ok /\ \A s \in acc.states : Matches(t, s, q.evt) \/ Ignores(t, s, q.evt)]
