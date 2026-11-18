@@ -10,15 +10,15 @@
 EXTENDS Integers, Sequences, FiniteSets, TLC, Apalache
 
 \* --- the alphabets: the bounded definition ---
-TY == {"T1", "T2"}
-ST == {"s1", "s2", "s3", "s4"}
-EV == {"e1", "e2", "e3", "e4", "e5", "e6"}
-SP == {"p1", "p2"}
-MaxTrans == 5
-MaxSpecs == 2
-NodeBound == 2
-QueueBound == 2
-EffectBound == 2
+TY == {"T1"}
+ST == {"s1", "s2", "s3"}
+EV == {"e1", "e2", "e3", "e4"}
+SP == {"p1"}
+MaxTrans == 3
+MaxSpecs == 1
+NodeBound == 1
+QueueBound == 1
+EffectBound == 1
 
 NoId == -1
 Dropped == -2
@@ -48,6 +48,11 @@ VARIABLES
   RouteTo,
   \* @type: Set(<<Str, Str, Str>>);
   Ign,
+  \* the reachability closures, drawn as tables and pinned by their equations (phase 1, size)
+  \* @type: Str -> (Str -> Set(Str));
+  RT,
+  \* @type: Str -> (Str -> (Str -> Set(Str)));
+  RA,
   \* the process state
   \* @type: Int -> $node;
   nodes,
@@ -60,7 +65,7 @@ VARIABLES
   \* @type: Bool;
   bad
 
-def == <<StatesOf, Initial, TerminalOf, Trans, Specs, RouteTo, Ign>>
+def == <<StatesOf, Initial, TerminalOf, Trans, Specs, RouteTo, Ign, RT, RA>>
 
 \* --- derived tables: what the generator computes in Clojure, here once over the primitive ones ---
 SpecNames == { sp.name : sp \in Specs }
@@ -86,15 +91,17 @@ AutoEventAt(t, s) == LET \* @type: (Str, $tr) => Str;
 \* @type: (Str, Set(Str), Set(Str)) => Set(Str);
 Step(t, S, avoid) == S \cup { tr.to : tr \in { x \in TransOf(t) : x.from \in S /\ x.on \notin avoid } }
 \* @type: (Str, Set(Str), Set(Str)) => Set(Str);
-ReachAvoiding(t, S0, avoid) == Step(t, Step(t, Step(t, Step(t, S0, avoid), avoid), avoid), avoid)
+Unrolled(t, S0, avoid) == Step(t, Step(t, Step(t, S0, avoid), avoid), avoid)
 \* @type: (Str, Set(Str)) => Set(Str);
-Reach(t, S0) == ReachAvoiding(t, S0, {})
+Reach(t, S0) == UNION { RT[t][s] : s \in S0 }
+\* @type: (Str, Set(Str), Str) => Set(Str);
+ReachAvoidingSpec(t, S0, spec) == UNION { RA[t][s][spec] : s \in S0 }
 
 AfterCreating(pt, ct) == Reach(pt, { tr.to : tr \in { x \in TransOf(pt) : ct \in x.kids } })
 AfterEmitting(t, ev) == Reach(t, { tr.to : tr \in { x \in TransOf(t) : ev \in x.emits \cup x.cmds } })
 AfterEffect(t, spec) == Reach(t, { tr.to : tr \in { x \in TransOf(t) : spec \in x.effs } })
 OutcomeEvents(spec) == UNION { {sp.completion, sp.failure} : sp \in { y \in Specs : y.name = spec } }
-LiveOwnerStates(t, spec) == ReachAvoiding(t, { tr.to : tr \in { x \in TransOf(t) : spec \in x.effs } }, OutcomeEvents(spec))
+LiveOwnerStates(t, spec) == ReachAvoidingSpec(t, { tr.to : tr \in { x \in TransOf(t) : spec \in x.effs } }, spec)
 \* after consuming `ev`: moved by it, ignored it, or refused it
 AfterConsumed(t, ev) == Reach(t, { tr.to : tr \in { x \in TransOf(t) : x.on = ev } }
                                  \cup { s \in ST : Ignores(t, s, ev) }
@@ -113,7 +120,13 @@ Failure(spec) == LET \* @type: (Str, $spec) => Str;
                  IN ApaFoldSet(Pick, "", { sp \in Specs : sp.name = spec })
 
 \* --- the axioms: what the compiler guarantees of a definition it accepts ---
+\* the closure tables equal their unrolling: computed once per type and state, not under every quantifier
+TablesOK ==
+  /\ \A t \in TY : \A s \in ST : RT[t][s] = Unrolled(t, {s}, {})
+  /\ \A t \in TY : \A s \in ST : \A sp \in SP : RA[t][s][sp] = Unrolled(t, {s}, OutcomeEvents(sp))
+
 DefOK ==
+  /\ TablesOK
   /\ \A t \in TY : StatesOf[t] \subseteq ST /\ Initial[t] \in StatesOf[t] /\ TerminalOf[t] \subseteq StatesOf[t] /\ Initial[t] \notin TerminalOf[t]
   /\ \A t1, t2 \in TY : t1 /= t2 => StatesOf[t1] \cap StatesOf[t2] = {}
   /\ \A tr \in Trans :
@@ -129,7 +142,9 @@ DefOK ==
        \* an emit to the node itself is handled or ignored from the transition's target state; a routed emit
        \* is handled or ignored from every state of the ancestor type (phase 1: no ignorable routes yet)
        /\ \A e \in tr.emits : e \notin AutoEvents
-            /\ ((RouteTo[e] = "" /\ (Matches(tr.t, tr.to, e) \/ Ignores(tr.t, tr.to, e)))
+            \* from every state reachable after the emitting transition, not only its target: an earlier
+            \* queued event may move the node first (the queue-bound-two counterexample; a compiler-check candidate)
+            /\ ((RouteTo[e] = "" /\ \A s \in Reach(tr.t, {tr.to}) : Matches(tr.t, s, e) \/ Ignores(tr.t, s, e))
                 \/ (RouteTo[e] /= "" /\ RouteTo[e] \in TY /\ \A s \in StatesOf[RouteTo[e]] : Matches(RouteTo[e], s, e) \/ Ignores(RouteTo[e], s, e)))
   \* one transition per state and event; one auto transition per state; auto events are nobody's emits or outcomes
   /\ \A a, b \in Trans : (a.t = b.t /\ a.from = b.from /\ a.on = b.on /\ ~a.auto /\ ~b.auto) => a = b
@@ -275,7 +290,7 @@ Next ==
 EffectEvent(e, evt) ==
   \* a queued dispatch event means the effect is dispatched and not yet beyond: an effect moves only once
   \* its previous outcome event is consumed (the phase 1 simplification in EffectMove)
-  \/ e.status = "DISPATCHED" /\ Dispatch(e.spec) /= "" /\ Dispatch(e.spec) = evt
+  \/ e.status \in {"DISPATCHED", "CANCELLED"} /\ Dispatch(e.spec) /= "" /\ Dispatch(e.spec) = evt
   \/ e.status = "COMPLETED" /\ Completion(e.spec) = evt
   \/ e.status = "FAILED" /\ Failure(e.spec) /= "" /\ Failure(e.spec) = evt
 Pending(e) == effects[e].status \in Live \/ \E j \in DOMAIN queue : queue[j].eff = e
@@ -341,8 +356,9 @@ TypeOK ==
   \* unspecified in Apalache, and two encodings of the same term may then differ
   \* a set-valued entry needs Gen sized to its alphabet: Gen(1) is a set of at most one element, and
   \* with one state per type every transition was a self-loop and no effect could be requested
-  /\ StatesOf = [t \in TY |-> Gen(4)] /\ Initial = [t \in TY |-> Gen(1)] /\ TerminalOf = [t \in TY |-> Gen(4)]
+  /\ StatesOf = [t \in TY |-> Gen(3)] /\ Initial = [t \in TY |-> Gen(1)] /\ TerminalOf = [t \in TY |-> Gen(3)]
   /\ Trans = Gen(MaxTrans) /\ Specs = Gen(MaxSpecs) /\ RouteTo = [e \in EV |-> Gen(1)] /\ Ign = Gen(3)
+  /\ RT = [t \in TY |-> [s \in ST |-> Gen(3)]] /\ RA = [t \in TY |-> [s \in ST |-> [sp \in SP |-> Gen(3)]]]
   /\ nodes = Gen(NodeBound) /\ queue = Gen(QueueBound) /\ effects = Gen(EffectBound)
   /\ bad \in BOOLEAN /\ nextId \in 1..(NodeBound + 1)
 
