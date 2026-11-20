@@ -402,3 +402,79 @@
       (is (some #(= :unknown-event (:code %)) (compiler/validate (with-ignores {"TX_FAILED" ["NoSuchEvent"]})))))
     (testing "a state may not both ignore and handle an event"
       (is (some #(= :ambiguous-ignore (:code %)) (compiler/validate (with-ignores {"TX_SCREENED" ["TransactionPayCommanded"]})))))))
+
+;; --- queue acceptance (ticket #10): what the generated invariant assumes ---------
+
+(defn- warning-codes [d] (set (map :code (compiler/warnings (#'compiler/derive-plans d)))))
+
+(deftest warns-of-a-self-emit-the-node-may-not-accept-when-it-arrives
+  ;; Parent emits Tick to itself on leaving OPEN; an earlier queued Finish may move it to FAILED first
+  (let [d (-> minimal
+              (update :events conj "Tick")
+              (assoc-in [:transitions 0 :emit] ["Tick"])
+              (update :transitions conj {:node-type "Parent" :from "RUNNING" :on "Tick" :to "RUNNING" :handler 'p/tick}))]
+    (is (empty? (compiler/validate d)) "a race is advice, not an error")
+    (is (contains? (warning-codes d) :self-emit-unhandled))
+    (testing "declaring the event ignored where it may land closes the race"
+      (is (not (contains? (warning-codes (assoc-in d [:node-types "Parent" :ignores] {"DONE" ["Tick"] "FAILED" ["Tick"]}))
+                          :self-emit-unhandled))))
+    (testing "a routed event is the ancestor's business, not this check's"
+      (is (not (contains? (warning-codes minimal) :self-emit-unhandled))))
+    (testing "the alternative emits of one decision are never both queued"
+      ;; FAILED is reachable from RUNNING only through No, so Yes need not be accepted there
+      ;; the decision is a branch of the plan; a code handler declaring both emits cannot say they exclude each other
+      (let [d2 (-> minimal
+                   (update :events into ["Yes" "No"])
+                   (update-in [:transitions 0] dissoc :handler)
+                   (assoc-in [:transitions 0 :plan] [[:if [:= [:payload :ok] true] [[:emit-to :self "Yes"]] [[:emit-to :self "No"]]]])
+                   (update :transitions (fn [ts] (vec (remove #(and (= "Parent" (:node-type %)) (= "Finish" (:on %))) ts))))
+                   (update :transitions into [{:node-type "Parent" :from "RUNNING" :on "Yes" :to "DONE" :handler 'p/yes}
+                                              {:node-type "Parent" :from "RUNNING" :on "No" :to "FAILED" :handler 'p/no}])
+                   (assoc-in [:node-types "Parent" :ignores] {"DONE" ["Yes" "No"]}))]
+        (is (empty? (compiler/validate d2)) (compiler/explain (compiler/validate d2)))
+        (is (not (contains? (warning-codes d2) :self-emit-unhandled)))))))
+
+(deftest detects-a-creation-command-the-child-cannot-take
+  (let [d (-> minimal
+              (update :events conj "Go")
+              (assoc-in [:transitions 0 :creates] ["Child"])
+              (assoc-in [:transitions 0 :commands] ["Go"]))]
+    (is (contains? (codes d) :creation-command-unhandled))
+    (testing "handled from the child's initial state"
+      (is (not (contains? (codes (update d :transitions conj {:node-type "Child" :from "OPEN" :on "Go" :to "DONE" :handler 'c/go}))
+                          :creation-command-unhandled))))
+    (testing "two commands: the second must be taken after the first moved the child"
+      (let [d2 (-> d
+                   (assoc-in [:transitions 0 :commands] ["Go" "Finish"])
+                   (update :transitions conj {:node-type "Child" :from "OPEN" :on "Go" :to "DONE" :handler 'c/go}))]
+        (is (contains? (codes d2) :creation-command-unhandled))))))
+
+(deftest warns-of-an-effect-outcome-the-owner-may-not-accept-when-it-arrives
+  ;; with-effect's Parent may reach DONE (via ChildDone) or FAILED (via Finish) while svc.call is pending,
+  ;; and neither handles nor ignores Acked or Done there: an outcome overtaken by the move is rejected
+  (is (empty? (compiler/validate with-effect)))
+  (is (contains? (warning-codes with-effect) :effect-outcome-unhandled-while-pending))
+  (testing "ignoring the outcomes in the states the node may be in while waiting closes the race"
+    (let [d (assoc-in with-effect [:node-types "Parent" :ignores] {"DONE" ["Acked" "Done"] "FAILED" ["Acked" "Done"]})]
+      (is (not (contains? (warning-codes d) :effect-outcome-unhandled-while-pending)))))
+  (testing "the outcomes come in order: the completion is checked after the acknowledgement moved the node"
+    (let [d (-> with-effect
+                (update :events conj "Settling")
+                (assoc-in [:node-types "Parent" :states] ["OPEN" "RUNNING" "SETTLING" "DONE" "FAILED"])
+                (assoc-in [:node-types "Parent" :ignores] {"DONE" ["Acked" "Done"] "FAILED" ["Acked" "Done"]})
+                (update :transitions (fn [ts] (mapv #(if (= "Acked" (:on %)) (assoc % :to "SETTLING") %) ts)))
+                (update :transitions (fn [ts] (mapv #(if (= "Done" (:on %)) (assoc % :from "SETTLING") %) ts))))]
+      (is (empty? (compiler/validate d)) (compiler/explain (compiler/validate d)))
+      (is (not (contains? (warning-codes d) :effect-outcome-unhandled-while-pending))
+          "Done is handled from SETTLING, where the node is once Acked moved it; RUNNING need not handle it"))))
+
+(deftest warns-of-an-effect-requested-while-an-earlier-one-may-be-pending
+  (let [d (-> with-effect
+              (assoc-in [:node-types "Parent" :ignores] {"DONE" ["Acked" "Done"] "FAILED" ["Acked" "Done"]})
+              ;; a retry from RUNNING, where the first svc.call may still be pending
+              (update :events conj "Retry")
+              (update :transitions conj {:node-type "Parent" :from "RUNNING" :on "Retry" :to "RUNNING" :handler 'p/retry
+                                         :effects ["svc.call"]}))]
+    (is (empty? (compiler/validate d)))
+    (is (contains? (warning-codes d) :effect-rerequested-while-live))
+    (is (not (contains? (warning-codes with-effect) :effect-rerequested-while-live)))))

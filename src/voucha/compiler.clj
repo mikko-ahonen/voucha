@@ -475,6 +475,188 @@
                  errors effects)))
      errors ts)))
 
+;; --- queue acceptance: what the generated invariant assumes (ticket #10) -------
+
+(defn- reach-avoiding
+  "Forward closure of states from the states `from` over one node type's
+  transitions, skipping the transitions on any event in `avoid`; `from` included."
+  [transitions nt from avoid]
+  (let [edges (group-by :from (filter #(and (= nt (:node-type %)) (not (contains? avoid (:on %)))) transitions))]
+    (loop [seen (set from) queue (vec from)]
+      (if-let [s (first queue)]
+        (let [nxt (remove seen (map :to (get edges s)))]
+          (recur (into seen nxt) (into (subvec queue 1) nxt)))
+        seen))))
+
+(defn- accepts?
+  "Whether node type `nt` in `state` has a transition on `ev` or declares it
+  ignored: the event is consumed rather than rejected."
+  [d nt state ev]
+  (boolean (or (some #(and (= nt (:node-type %)) (= state (:from %)) (= ev (:on %))) (:transitions d))
+               (contains? (set (get-in d [:node-types nt :ignores state])) ev))))
+
+(defn- after-consuming
+  "The states a node of type `nt` may be in after consuming `ev` from one of
+  `states`: moved by a transition on it, or unmoved where it is ignored."
+  [d nt states ev]
+  (into (set (for [st states t (:transitions d) :when (and (= nt (:node-type t)) (= st (:from t)) (= ev (:on t)))] (:to t)))
+        (filter #(contains? (set (get-in d [:node-types nt :ignores %])) ev) states)))
+
+(def ^:private effect-ending-keys [:completion-event :failure-event :timeout-event])
+
+(defn- plan-paths
+  "The paths through a plan, each as what it does: {:calls #{effect} :emits #{event}}
+  for the effects requested and the events emitted to the node itself. A code
+  handler is one path doing everything it declares."
+  [{:keys [plan effects emit]}]
+  (if-not plan
+    #{{:calls (set effects) :emits (set emit)}}
+    (letfn [(step [paths [kind & args]]
+              (case kind
+                (:call :store) (set (map #(update % :calls conj (first args)) paths))
+                :emit (set (map #(update % :emits conj (first args)) paths))
+                :emit-to (if (= :self (first args)) (set (map #(update % :emits conj (second args)) paths)) paths)
+                :if (let [[_ then else] args] (into (run paths then) (run paths else)))
+                :when (into paths (run paths (rest args)))
+                :let (run paths (rest args))
+                :each (into paths (run paths (nnext args)))
+                paths))
+            (run [paths ops] (reduce step paths ops))]
+      (run #{{:calls #{} :emits #{}}} plan))))
+
+(defn- outcome-events
+  "Every event an effect can report."
+  [d e]
+  (into #{} (keep #(get-in d [:effects e %])) effect-outcome-keys))
+
+(defn- produced-by
+  "The events a transition's firing queues for the node itself after the events
+  it emits: its auto request, and the outcomes of the effects it requests. Nothing
+  queued before the firing can be one of them."
+  [d t]
+  (into (set (map :on (filter #(and (:auto %) (= (:node-type t) (:node-type %)) (= (:to t) (:from %))) (:transitions d))))
+        (mapcat #(outcome-events d %)) (:effects t)))
+
+(defn- reach-before
+  "The states a node may be in before a queued event is consumed, starting from
+  the states `from` with the events `excluded` not yet in its queue. A path may
+  take a transition on any other event, but what a transition on the path
+  produces (its self-emits, its auto request, its effects' outcomes) is queued
+  behind the awaited event and cannot move the node before it. Paths are
+  explored with what they have produced, so the closure is exact over the graph."
+  [d nt from excluded]
+  (let [ts (filter #(= nt (:node-type %)) (:transitions d))
+        routed (into #{} (map :event) (filter #(= nt (:from-node-type %)) (:routing d)))
+        self-emits (fn [t] (remove routed (:emit t)))]
+    (loop [seen #{} todo (vec (for [s from] [s (set excluded)]))]
+      (if (empty? todo)
+        (set (map first seen))
+        (let [[s ex :as node] (first todo)
+              todo (subvec todo 1)]
+          (if (contains? seen node)
+            (recur seen todo)
+            (let [nxt (for [t ts :when (and (= s (:from t)) (not (contains? ex (:on t))))]
+                        [(:to t) (-> ex (into (self-emits t)) (into (produced-by d t)))])]
+              (recur (conj seen node) (into todo nxt)))))))))
+
+(defn- pending-stages
+  "Where the owner of effect `e`, requested by transition `t`, may be when each
+  outcome arrives. The outcomes come through the node's queue in the order the
+  models assume: the dispatch event first, the acknowledgement next, then the one
+  that ends the wait. A self-emit of `t` on a plan path that does not request `e`
+  is never queued beside it. Returns {event-key states}."
+  [d t e]
+  (let [nt (:node-type t)
+        spec (get-in d [:effects e])
+        ending (into #{} (keep spec) effect-ending-keys)
+        d-ev (:dispatch-event spec) a-ev (:ack-event spec)
+        beside (reduce into #{} (map :emits (filter #(contains? (:calls %) e) (plan-paths t))))
+        exclusive (remove beside (:emit t))
+        base (-> (set exclusive) (into (produced-by d t)) (disj d-ev a-ev) (into ending))
+        s0 (reach-before d nt [(:to t)] (into base (keep identity [d-ev a-ev])))
+        s1 (if d-ev (reach-before d nt (after-consuming d nt s0 d-ev) (into base (keep identity [a-ev]))) s0)
+        s2 (if a-ev (reach-before d nt (after-consuming d nt s1 a-ev) base) s1)]
+    (cond-> {}
+      d-ev (assoc :dispatch-event s0)
+      a-ev (assoc :ack-event s1)
+      true (into (for [k effect-ending-keys :when (get spec k)] [k s2])))))
+
+(defn- live-owner-states
+  "The states a node of type `nt` may be in while an effect `e` it requested is
+  still pending: the union of the stages of every transition requesting it."
+  [d nt e]
+  (reduce into #{}
+          (for [t (:transitions d) :when (and (= nt (:node-type t)) (some #{e} (:effects t)))
+                [_ states] (pending-stages d t e)]
+            states)))
+
+(defn- validate-queue-acceptance
+  "A creation command reaches the fresh child in its initial state with nothing
+  in between, so a child type that does not take it there rejects it every
+  time. Each further command must be taken after the ones before it moved the
+  child. The per-definition proof assumes this (docs/design/parametric-proof.md,
+  findings) and the kernel does not enforce it."
+  [d errors]
+  (reduce
+   (fn [errors {:keys [node-type from on creates commands]}]
+     (let [where (format "transition %s.%s -on %s->" node-type from on)]
+       (reduce
+        (fn [errors ct]
+          (loop [cmds (seq commands) states #{(get-in d [:node-types ct :initial-state])} errors errors]
+            (if-not cmds
+              errors
+              (let [c (first cmds)]
+                (if-let [s (first (sort (remove #(accepts? d ct % c) states)))]
+                  (err errors :creation-command-unhandled
+                       (format "%s creates a %s and commands it with %s, which is neither handled nor ignored in %s.%s, where the fresh child receives it; the command would be rejected."
+                               where ct c ct s)
+                       [(format "add a transition on %s from %s.%s" c ct s)])
+                  (recur (next cmds) (after-consuming d ct states c) errors))))))
+        errors (when (seq commands) creates))))
+   errors (:transitions d)))
+
+(defn- acceptance-warnings
+  "Races the definition leaves open, which the model checkers find as a rejected
+  event and the per-definition proof assumes away (ticket #10). Advice, because an
+  author may accept the race; but a transition that opens one fails its step
+  check, and the generator states the rule only where the check passes.
+
+  An effect's outcome arrives while its owner may have moved on to a state that
+  neither handles nor ignores it. A self-emitted event arrives after an earlier
+  queued event moved the node to such a state. Only events already in the queue
+  can move the node first: not the transition's own effects' outcomes, not its
+  auto request, not the emits of a plan path that did not emit this one, and not
+  what the moves on the way produce."
+  [d]
+  (let [ts (:transitions d)
+        routed? (fn [nt e] (some #(and (= e (:event %)) (= nt (:from-node-type %))) (:routing d)))
+        missing (fn [nt states ev] (sort (remove #(accepts? d nt % ev) states)))]
+    (into []
+          (for [{:keys [node-type from on to effects emit] :as t} ts
+                :let [where (format "transition %s.%s -on %s->" node-type from on)
+                      paths (plan-paths t)]
+                w (concat
+                   (for [e effects
+                         [k states] (pending-stages d t e)
+                         :let [ev (get-in d [:effects e k])
+                               s (first (missing node-type states ev))]
+                         :when s]
+                     {:code :effect-outcome-unhandled-while-pending
+                      :message (format "%s creates effect %s, whose %s %s is neither handled nor ignored in %s.%s, a state the node may be in when the outcome arrives; it would be rejected there."
+                                       where e (name k) ev node-type s)})
+                   (for [e emit
+                         ;; an event nothing consumes is the unconsumed-event warning's, not a race
+                         :when (and (not (routed? node-type e)) (some #(= e (:on %)) ts))
+                         :let [beside (reduce into #{} (map :emits (filter #(contains? (:emits %) e) paths)))
+                               exclusive (remove beside (:emit t))
+                               excluded (-> #{e} (into exclusive) (into (produced-by d t)))
+                               s (first (missing node-type (reach-before d node-type [to] excluded) e))]
+                         :when s]
+                     {:code :self-emit-unhandled
+                      :message (format "%s emits %s to the node itself, which is neither handled nor ignored in %s.%s, a state the node may reach before the event arrives if an earlier queued event moves it first; it would be rejected there."
+                                       where e node-type s)}))]
+            w))))
+
 ;; --- effects -----------------------------------------------------------------
 
 (defn- validate-effects
@@ -717,6 +899,7 @@
        (validate-transition-determinism d)
        (validate-reachability d)
        (validate-liveness d)
+       (validate-queue-acceptance d)
        (validate-routing d)
        (validate-chain-views d)
        (validate-invariants d)))
@@ -728,18 +911,31 @@
   An emitted event that no transition consumes and no routing rule mentions can
   reach nothing. Almost always the name is misspelled -- but a fire-and-forget
   audit event that only a downstream reader consumes is a real pattern, so this
-  does not fail the compile."
+  does not fail the compile.
+
+  An effect requested from a state the node may be in while an earlier instance
+  of the same effect is still pending is a second intent for one request. The
+  idempotency key decides whether the two are one, which is sometimes meant (a
+  retry cycle that mints a new key), so this is advice; but the generated proof's
+  rule that only the last requested effect is pending does not hold for it, and
+  such a transition fails its step check (ticket #10)."
   [d]
   (let [consumed (into #{} (map :on) (:transitions d))
         routed (into #{} (map :event) (:routing d))]
-    (into []
-          (comp (mapcat (fn [t] (map (fn [e] [t e]) (:emit t))))
-                (remove (fn [[_ e]] (or (contains? consumed e) (contains? routed e))))
-                (map (fn [[t e]]
-                       {:code :unconsumed-event
-                        :message (format "transition %s.%s -on %s-> emits %s, which no transition consumes and no routing rule mentions."
-                                         (:node-type t) (:from t) (:on t) e)})))
-          (:transitions d))))
+    (-> []
+        (into (comp (mapcat (fn [t] (map (fn [e] [t e]) (:emit t))))
+                    (remove (fn [[_ e]] (or (contains? consumed e) (contains? routed e))))
+                    (map (fn [[t e]]
+                           {:code :unconsumed-event
+                            :message (format "transition %s.%s -on %s-> emits %s, which no transition consumes and no routing rule mentions."
+                                             (:node-type t) (:from t) (:on t) e)})))
+              (:transitions d))
+        (into (acceptance-warnings d))
+        (into (for [t (:transitions d), e (:effects t)
+                    :when (contains? (live-owner-states d (:node-type t) e) (:from t))]
+                {:code :effect-rerequested-while-live
+                 :message (format "transition %s.%s -on %s-> requests effect %s from a state the node may be in while an earlier %s it requested is still pending; the idempotency key decides whether the two are one intent, and the proof's rule that only the last requested effect is pending does not hold for it."
+                                  (:node-type t) (:from t) (:on t) e e)})))))
 
 (defn- expand
   [d]

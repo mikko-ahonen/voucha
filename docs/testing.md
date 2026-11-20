@@ -51,7 +51,11 @@ choose stages; `--out <dir>` keeps the generated models.
 **compile.** What the definition itself gets wrong: a state nothing reaches, a state no end can
 be reached from, an outcome event no transition takes, a plan that asks for an effect its node
 type may not create, a child type the parent may not contain, an event a state both handles
-and ignores. These are errors with the fix named; `voucha compile` prints the same.
+and ignores, a command a fresh child cannot take. These are errors with the fix named; `voucha
+compile` prints the same. It also warns of the races the definition leaves open: an outcome or a
+self-emitted event that may arrive after an earlier queued event moved the node to a state that
+neither handles nor ignores it, and an effect requested while an earlier one may be pending.
+The simulator and TLC find these as a rejected event; the compiler names them first.
 
 **simulate.** Every order in which the scenario can unfold, with the real handlers: events
 processed in any order, every external call completing or failing, an operator's or caller's

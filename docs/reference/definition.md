@@ -304,9 +304,22 @@ most cases the fixes to choose from.
 | `:unreachable-state` | no transition leads to the state |
 | `:dead-end-state` | no terminal state can be reached from the state |
 | `:unrouted-effect-outcome` | an effect outcome no reachable transition consumes |
+| `:creation-command-unhandled` | a command sent to a child the transition creates, which the child's initial state neither handles nor ignores; with several commands, one the child cannot take after the ones before it |
 | `:invalid-chain-step` | a chain view step is unnamed or names an unknown state |
 | `:unknown-policy` | a transition names a policy not declared in `:policies` |
 | `:invalid-composite-state`, `:duplicate-state` | a composite without states or an initial among them, or a state name declared twice |
 
-Warnings, which compile but are printed by `voucha compile`, cover things such as a declared
-event nothing consumes.
+Warnings compile but are printed by `voucha compile`. Beside a declared event nothing consumes,
+they name the races a definition leaves open, which the simulator and TLC find as a rejected
+event and the proof assumes away:
+
+| Warning | Meaning |
+|---|---|
+| `:effect-outcome-unhandled-while-pending` | an effect's outcome may arrive after an earlier queued event moved the owner to a state that neither handles nor ignores it |
+| `:self-emit-unhandled` | an event the node emits to itself may arrive after an earlier queued event moved it to such a state |
+| `:effect-rerequested-while-live` | a transition requests an effect from a state the node may be in while an earlier instance is still pending; the idempotency key decides whether the two are one intent |
+
+The first two reason over the node's queue: only events already queued can move the node
+before the awaited one, so the transition's own effects' outcomes, its auto request, the emits
+of a plan branch that did not emit this one, and whatever the moves on the way produce are not
+counted. Declaring the event ignored in the state closes the race.
