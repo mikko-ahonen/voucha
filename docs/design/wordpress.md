@@ -8,13 +8,13 @@ The goal has two levels. The far one is a migration path for an existing WordPre
 
 The layer runs an existing site, core and plugins unchanged, and enforces what the site today gets by convention. It keeps the shared transaction of the plugin hierarchy correct, confines each plugin's database access to what it was granted, records outbound calls as effects with a declared policy for unknown outcomes, and migrates the site's database from MySQL to PostgreSQL with a measured verdict. Each of these is a security or correctness gain on its own.
 
-The same layer is the migration path. Once a site runs under it, every plugin is a described component: the tables and rows it touches, the statements it issues, the transactions it joins, the effects it requests. A new core can take over core's own part, posts, users, options and the hooks, behind the same broker and the same database, while the plugins keep running on PHP against it. Plugins are then replaced one at a time, each against its description, with the differential verdict of section 8 as the test. Section 13 says what the new core is and what it is not yet.
+The same layer is the migration path. Once a site runs under it, every plugin is a described component: the tables and rows it touches, the statements it issues, the transactions it joins, the effects it requests. A new core can take over core's own part, posts, users, options and the hooks, behind the same broker and the same database, while the plugins keep running on PHP against it. Plugins are then replaced one at a time, each against its description, with the differential verdict of section 9 as the test. Section 14 says what the new core is and what it is not yet.
 
 The **site** is the unit. One install, its plugin set, its data. The project does not port WordPress. It migrates sites.
 
 The site this design is for has transactions, a shop or a membership. A site that is only content has a cheaper exit, spidering it to static HTML, which ends its maintenance for good. The design does not compete with that exit.
 
-WordPress is the first reference application outside the repository's examples. The voucha runtime runs as it is. The Elixir platform of the 0.1 proposal is the far goal and is the subject of section 13.
+WordPress is the first reference application outside the repository's examples. The voucha runtime runs as it is. The Elixir platform of the 0.1 proposal is the far goal and is the subject of section 14.
 
 ## 2. What the investigation found
 
@@ -26,11 +26,27 @@ The design rests on five facts about WordPress as it stands in November 2026. Th
 4. **A translation layer under WordPress is the only sanctioned route to another database.** Core decided so in 2007 and has not changed. Text-rewriting layers never finished, because they translate an open set. The 2025 SQLite driver finished, with a complete MySQL parser and a corpus of 70,000 queries, and its pipeline is built for further backends.
 5. **Half the sites run PHP that loses support in January 2027, and that freezes their plugins.** On 28 November 2026, 53 percent of the sites reporting to WordPress.org ran a PHP version unsupported from 1 January, and 31 percent one already unsupported. WordPress refuses to update a plugin whose new version needs a newer PHP, so such a site keeps its last plugin versions and their vulnerabilities. Exploits come through plugins, not PHP. These sites sit on shared hosts, and the host operates them: it patches PHP after its end of life, isolates each site at the operating system level, blocks dangerous PHP functions, and hardens the install as if the web user were already compromised. What the host lacks is confinement inside the database.
 
-## 3. The customer
+## 3. Why this is possible now
 
-The host is the customer, and the site owner is never involved. A neglected site's owner will not run a migration engine, approve grants or read a residue list. Its host already does the operating-system part of isolation and already patches PHP it is not supposed to have. The product for the host is the broker in enforcing mode with default grants, switched on per site with no action by the owner. The migration engine, the bridge and the operator's approvals are for managed platforms and for shops that pay for their process, and they come after the broker in the stages of section 10.
+Ports of WordPress to PostgreSQL have been tried since 2007 and none finished. Nine things are different, and the feasibility experiments of 30 November 2026 (`wordpress-feasibility-results.md`) measured most of them.
 
-## 4. Principles
+1. **The whole dialect is parsed.** Statements are read into a syntax tree by a complete MySQL parser and regenerated, where the earlier ports rewrote text with patterns and could never finish.
+2. **Automation is cheap.** A model writes and runs the capture, the classifier, the replay and the rules in a day, so the work that defeated volunteer maintainers is a script.
+3. **The approach is iterative because of that.** Every disagreement the replay finds becomes a rule in the emulation layer with a test attached, the loop the invariant generator runs, and the corpus grows with each site.
+4. **It is a migration, not an alternative backend.** The target is a site's data and semantics moved once, with the runtime layer as the safety net, not a second backend kept in step with core forever.
+5. **A verdict per statement shape.** The replay against the site's own data gives every shape a yes, a no, or a named reason. The earlier ports found out in production.
+6. **The set is small and closes.** A site's statements are a few hundred shapes, and the set stopped growing after seventy requests on the bed.
+7. **Attribution.** The shim says which plugin issued which statement, so the residue is actionable per plugin: freeze it, rewrite its SQL strings, or replace it.
+8. **The target stands still.** Old PHP freezes a site's plugin set, so the migrated set stops moving and the migration is one-shot.
+9. **One site at a time.** The deliverable is a project run with a tool, with a work list and a done state, and not a ready-made replacement that promises compatibility for any site. A tool can refuse a site; a product cannot.
+
+Two things outside the project changed too. PostgreSQL now answers the behaviours that defeated the first ports natively: ON CONFLICT for ON DUPLICATE KEY, nondeterministic ICU collations for case-insensitive comparison, transactional DDL, SET LOCAL ROLE, jsonb, and logical replication for the cut-over. And WordPress itself maintains a complete MySQL parser with a corpus of 70,000 queries and is merging it into core, so the parser is no longer the port's burden and the dialect has a reference to test against.
+
+## 4. The customer
+
+The host is the customer, and the site owner is never involved. A neglected site's owner will not run a migration engine, approve grants or read a residue list. Its host already does the operating-system part of isolation and already patches PHP it is not supposed to have. The product for the host is the broker in enforcing mode with default grants, switched on per site with no action by the owner. The migration engine, the bridge and the operator's approvals are for managed platforms and for shops that pay for their process, and they come after the broker in the stages of section 11.
+
+## 5. Principles
 
 - **Enforce, do not trust.** The broker decides what a statement may do. A plugin's discipline is not an input.
 - **The site is the unit of migration and the statement shape is the unit of work.** Every shape gets a verdict. Coverage is measured, never promised.
@@ -38,7 +54,7 @@ The host is the customer, and the site owner is never involved. A neglected site
 - **Keep voucha as it is.** The kernel gains one feature, the participant that runs statements inside an event's transaction under its own identity. Nothing else in the runtime changes for WordPress.
 - **Deliver the database confinement first.** Process-level isolation of PHP is a feasibility experiment, not a 1.0 deliverable.
 
-## 5. Architecture
+## 6. Architecture
 
 Five components. Three are new.
 
@@ -48,13 +64,13 @@ Five components. Three are new.
 
 The shim also owns two cache rules. On a rollback it flushes the in-request object cache. It holds writes to the persistent object cache until the span commits, which also stops a concurrent request from reading, out of the shared cache, a value the open span has not committed and may roll back.
 
-**The database broker.** The enforcement point is the shim. It sees every statement before it leaves PHP, so the grants, the transaction protocol of section 6, the capture and the cache rules are implemented there, in the drop-in, at a cost within noise of the page time (E2). A proxy in front of the database was the first design and is now optional: ShardingSphere-Proxy doubled the median page time on a bed with no persistent object cache, and cost 25 percent with one, against a one-request-at-a-time server (E1), so the proxy is kept for the capture on a site that cannot take a drop-in, for the migration engine's replay, and as the later form of the broker once a purpose-built one is measured under the line. The translation to PostgreSQL after a site's migration runs where the parser runs; the shim can call it in PHP, where the WordPress MySQL parser already lives, or hand statements to a JVM process beside the voucha runtime that embeds the kernel as a library. The backend is MariaDB before a site's migration and PostgreSQL after it, which is what makes the migration incremental.
+**The database broker.** The enforcement point is the shim. It sees every statement before it leaves PHP, so the grants, the transaction protocol of section 7, the capture and the cache rules are implemented there, in the drop-in, at a cost within noise of the page time (E2). A proxy in front of the database was the first design and is now optional: ShardingSphere-Proxy doubled the median page time on a bed with no persistent object cache, and cost 25 percent with one, against a one-request-at-a-time server (E1), so the proxy is kept for the capture on a site that cannot take a drop-in, for the migration engine's replay, and as the later form of the broker once a purpose-built one is measured under the line. The translation to PostgreSQL after a site's migration runs where the parser runs; the shim can call it in PHP, where the WordPress MySQL parser already lives, or hand statements to a JVM process beside the voucha runtime that embeds the kernel as a library. The backend is MariaDB before a site's migration and PostgreSQL after it, which is what makes the migration incremental.
 
 **The voucha runtime.** The process layer for what crosses the request. Outbound effects with policies, durable scheduled work, and long-lived processes such as an order. Its tables live in the site's PostgreSQL database under the voucha role, which no participant holds.
 
-**The migration engine.** A per-site pipeline that turns the site's statements into shapes, gives each shape a verdict, and cuts the site over when the residue is empty or accepted. Section 8.
+**The migration engine.** A per-site pipeline that turns the site's statements into shapes, gives each shape a verdict, and cuts the site over when the residue is empty or accepted. Section 9.
 
-## 6. The transaction protocol
+## 7. The transaction protocol
 
 Terms. A **span** is the interval between a START TRANSACTION the broker accepts and the matching COMMIT or ROLLBACK. The **owner** of a span is the participant that opened it at depth zero. A **nested start** is a START TRANSACTION issued while a span is open. Outside a span the connection is in autocommit, as WordPress expects. The **request span** is the one the shim opens itself at a request's first write and ends at shutdown, committing when WordPress answered with a status below 400 and rolling back otherwise. Because the checkout opens no span of its own, the request span is what gives an order atomicity at all, and the prototype runs the full traffic under it (E4). Whether it is the default on a commerce site is a matter of lock hold time, to be measured on a real site. Two things the prototype learned about its ends: the span's end must run after WordPress's own shutdown hook, on which WooCommerce saves the session, and the response status is read from the status_header filter, not from PHP at shutdown.
 
@@ -78,13 +94,13 @@ Four properties follow, and they are what the model checks.
 
 The first proof experiment models the protocol in TLA+ with participants that may issue any statement, including raw commits and DDL, and checks P1 to P3. The model is small, the protocol was written by someone else, and each counterexample is a sequence the broker must refuse.
 
-## 7. Grants
+## 8. Grants
 
-A **grant** is the set of tables a participant may read and the set it may write. Defaults: core may read and write every WordPress table; a plugin may read and write the tables that carry its own prefix; the voucha tables belong to no participant. Everything else a plugin needs is observed during capture (section 8) and proposed as a list the site operator approves.
+A **grant** is the set of tables a participant may read and the set it may write. Defaults: core may read and write every WordPress table; a plugin may read and write the tables that carry its own prefix; the voucha tables belong to no participant. Everything else a plugin needs is observed during capture (section 9) and proposed as a list the site operator approves.
 
 A table is too coarse a unit for most plugins. Their data lives in the shared core tables, as post types in the posts table, as keys in the post metadata, user metadata and options tables. A plugin that stores invoices as a post type keeps private records in a table every plugin reads. A grant on the shared tables therefore carries a **row scope**: the participant's post types, its option name prefixes and its meta key prefixes. The broker enforces the scope from the statement itself, from the values of an insert or update and the WHERE clause of an update or delete, which a database role cannot do. Learning mode observes the scopes the same way it observes the tables.
 
-The scope confines writes and deletes, and not reads. The ordinary queries on the posts table do not constrain the post type, and rendering a page reads everything, so the broker cannot hide one plugin's rows from another without breaking the site. The invoice exposure above is a read by core, and the row scope does not close it. Read isolation on the shared tables is a matter for the new core of section 13.
+The scope confines writes and deletes, and not reads. The ordinary queries on the posts table do not constrain the post type, and rendering a page reads everything, so the broker cannot hide one plugin's rows from another without breaking the site. The invoice exposure above is a read by core, and the row scope does not close it. Read isolation on the shared tables is a matter for the new core of section 14.
 
 Two rows get a rule of their own. Only core, and plugins granted it by name, may write rows of the users table, the `wp_capabilities` and `wp_user_level` keys of user metadata, and the active-plugins option. The rule is on those keys and not on the user metadata table, because WooCommerce, Yoast SEO and the membership plugin all write their own keys there in ordinary use, each under its own prefix (E5), and the prefix scope covers them. A SQL injection in a vulnerable plugin then cannot create an administrator or activate a plugin, which are the two steps of most published takeovers. The rule has a known hole. Membership, profile and registration plugins hold the users grant by name, because their work is writing users, and a privilege escalation inside one of them is not stopped by the broker. The broker stops the writes a plugin was never granted. That covers injection in a plugin's own queries and takeovers through the majority of plugins, which have no business with users.
 
@@ -92,7 +108,7 @@ The broker runs in one of two modes per site. In **learning mode** a statement o
 
 Grants for large plugins converge on most of the WordPress tables. The value is not in what such a plugin may read. It is in what no plugin may write without a name on the list.
 
-## 8. Migration per site
+## 9. Migration per site
 
 The input is the site's own statements, which make a closed set. The pipeline has five steps.
 
@@ -106,15 +122,15 @@ An optional sixth step rewrites the SQL strings in the plugin source from the sa
 
 The parser is not written here. The WordPress SQLite driver's parser is pure PHP and carries the corpus. For the JVM broker, Apache ShardingSphere's grammars parse MySQL and PostgreSQL and are maintained. The project writes a PostgreSQL generator and the emulations of step 2, and inherits the tests.
 
-## 9. Effects and processes
+## 10. Effects and processes
 
 The bridge is a WordPress plugin with one function. A plugin calls it with an effect specification, the arguments, and an idempotency key. The call records an **intent** in the voucha tables inside the current span, through the broker, under the voucha role. The site's data and the intent commit together or not at all. After the commit the voucha runtime dispatches the effect and applies the policy its specification declares, retry-safe replay, a status query, or an operator's decision, when the outcome does not arrive. The outcome returns to WordPress as an event on a hook, delivered over HTTP to the site.
 
-On a site still on MariaDB the intent travels over HTTP and is not atomic with the site's data. The effects feature therefore follows the migration, and the order of stages in section 10 says so.
+On a site still on MariaDB the intent travels over HTTP and is not atomic with the site's data. The effects feature therefore follows the migration, and the order of stages in section 11 says so.
 
 The first definition is the WooCommerce order. Created, paid, stock reduced, shipped, with the gateway's webhook arriving late and the refund as compensation. It is a process written by someone else, in the shape the paper's seventh research question asks for. The second is scheduled work, which replaces the page-load trigger of WP-Cron with a timeout the runtime keeps.
 
-## 10. Development strategy
+## 11. Development strategy
 
 Each stage ends with a number or a verdict.
 
@@ -128,9 +144,9 @@ Each stage ends with a number or a verdict.
 
 **Stage 4, enforcement.** Enforcing mode by default, the user-table rule, the code rewrite for frozen plugin sets.
 
-**Later.** The PHP process isolation experiment and the platform vision, both in section 12.
+**Later.** The PHP process isolation experiment and the platform vision, both in section 13.
 
-## 11. Acceptance criteria
+## 12. Acceptance criteria
 
 - P1 to P3 pass on the model, and P1 to P4 pass on the broker under scripts that play a hostile participant.
 - On the reference site, every statement over seven days hits a verdicted shape, and the residue is listed with a reason per shape.
@@ -139,23 +155,23 @@ Each stage ends with a number or a verdict.
 - A gateway call that times out leaves one intent, one outcome record, and one charge.
 - A host switches a site to enforcing mode with default grants and the site serves its pages with no action by the owner.
 
-## 12. Open questions and what stays outside
+## 13. Open questions and what stays outside
 
 - Which plugins break when writes to the persistent object cache are held until the commit.
 - Whether a request-scoped transaction is viable on a commerce site, measured by lock hold time.
 - Statement shapes with table names built at runtime, and how far normalisation carries them.
-- Isolating plugins across PHP processes. Plugins share one namespace, pass objects by reference and hold references into the global query and post, so every hook call across a process boundary carries shared objects. The experiment is a page view with two plugins in two processes, measured. Until it is run, the isolation delivered is the database confinement of section 7 and the existing means around PHP, a pool per site, a file-system root per site and an egress allowlist.
+- Isolating plugins across PHP processes. Plugins share one namespace, pass objects by reference and hold references into the global query and post, so every hook call across a process boundary carries shared objects. The experiment is a page view with two plugins in two processes, measured. Until it is run, the isolation delivered is the database confinement of section 8 and the existing means around PHP, a pool per site, a file-system root per site and an egress allowlist.
 - Whether a patched and an unpatched PHP of the same version need telling apart. They report the same version number inside WordPress. The broker protects the database regardless of the PHP version, and that is the argument to a host.
 
 Outside this document: a general platform for legacy applications, and the rewriting of plugins beyond their SQL strings. The principle of the 0.1 proposal stands and is now a property. Shared transactional state without shared privileges is P1 and P2 together, enforced by the broker and checked on the model.
 
-## 13. The new core
+## 14. The new core
 
 The replacement for WordPress is a CMS core on a sustainable and secure runtime, and Elixir is the intended platform for it. It is the far goal, past 2.0, and nothing in sections 1 to 12 depends on it. What those sections do is make it reachable.
 
-- **The data is already where the new core needs it.** After the migration of section 8 the site is on PostgreSQL, under a schema the broker knows statement by statement.
-- **The boundary is already drawn.** The attribution shim and the grants of section 7 say which participant owns which tables, rows, option prefixes and post types. The capture of section 8 says which statements each plugin issues. The bridge of section 9 says which effects it requests. A plugin's description is the specification of its replacement.
+- **The data is already where the new core needs it.** After the migration of section 9 the site is on PostgreSQL, under a schema the broker knows statement by statement.
+- **The boundary is already drawn.** The attribution shim and the grants of section 8 say which participant owns which tables, rows, option prefixes and post types. The capture of section 8 says which statements each plugin issues. The bridge of section 10 says which effects it requests. A plugin's description is the specification of its replacement.
 - **The transaction protocol is already enforced.** The new core joins the same spans through the same broker, under its own role, and the properties P1 to P4 hold across the old and the new code alike.
-- **The cut-over is per site and per component.** The new core serves what it has taken over, the broker routes the rest to PHP, and a site moves at its host's pace. The differential verdict of section 8, replayed against the new core, is the test for each component it takes over.
+- **The cut-over is per site and per component.** The new core serves what it has taken over, the broker routes the rest to PHP, and a site moves at its host's pace. The differential verdict of section 9, replayed against the new core, is the test for each component it takes over.
 
 The broker delivers the data and the plugin boundaries to the new core. It does not deliver the thing owners chose WordPress for, the block editor and the theme ecosystem, and nothing in this document touches either. What the new core is, what it keeps of WordPress's content model, hooks, themes and editor, and how a plugin is rewritten against its description, are the subjects of the next document. This one ends where the site runs on PostgreSQL under the broker with its plugins described.
