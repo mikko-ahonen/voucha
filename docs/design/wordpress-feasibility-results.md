@@ -349,3 +349,26 @@ All nine translations agree row for row on the loaded site.
 **What this shows.** The parser scales: a surface half again as large and far more varied than E3's, including admin and REST paths, still parses whole. The verified emulation rules carry the agreement to about 87 percent on their own, as text rewrites. The remaining residue is the AST driver's defined job, and it is small and named: five `DISTINCT` with an `ORDER BY` expression outside the select list, two `GROUP BY` not grouped by a key, one `CASE` returning mixed types, and a handful of untranslated MySQL functions such as `FORMAT` reported as "function does not exist". None is a parser failure; each is a tree rewrite the regex layer cannot do safely but the AST translator can. The seven differing rows were the action-scheduler queue, whose state changes between the two reads, not a translation fault.
 
 **The driver's remaining work, quantified.** Parse, done. The one-to-one and the verified emulation rules, done and measured. What is left for the AST translator is the structural and type-aware rewrites, about a dozen shape kinds on this surface, plus the MySQL function set. The scalar of the task is a function table and a handful of tree rewrites, not an open-ended chase, which is the result #3 was meant to establish.
+
+## #2 Harder bed: 27 plugins and non-ASCII data at scale (30 November 2026)
+
+*Independent workstream #2. `wp/e2b/install.sh` adds twenty of the most-installed free plugins including the security and cache plugins, `wp/e2b/data.sh` generates non-ASCII posts and products, `wp/e2b/measure.sh` re-measures shapes and grants, and `wp/e2b/collation.py` tests Finnish and emoji ordering and case-folding against PostgreSQL. The bed now runs 27 plugins with about 3,400 posts, 418 of them with Finnish and emoji titles.*
+
+Five findings, four of them things the seven-plugin bed could not have shown.
+
+| Finding | Seven plugins | Twenty-seven plugins |
+|---|---|---|
+| statements per request | 199 | 584 |
+| distinct shapes | 218 | 373 |
+| parse rate | 100% | 100% of real statements (below) |
+| plugins writing the capability keys, users table or active-plugins option | none | none |
+
+**1. Statement volume amplifies threefold.** Each request fires every active plugin's hooks, so the database load scales with the plugin count, not the work: 584 statements per request against 199. The broker processes every one, and the persistent cache has three times as much to absorb. Plugin bloat is a database-load problem the broker sits in front of.
+
+**2. The parser holds, and the apparent failures are artifacts.** Of 373 shapes, four first looked like parse failures. Three were my shape normaliser turning Wordfence's hex IP literals `X'00...ff'` into a malformed `X'?'`; the real statements parse. The fourth was a multi-line `CREATE TABLE` the capture split across lines. The WordPress parser handles the real statements, including the hex binary literals the security plugins use, so the parse rate stays total.
+
+**3. The control-write rule holds at 27 plugins.** The grant surface grows, Jetpack and Wordfence join the user-metadata writers, but every write is to the plugin's own keys. No plugin writes the `wp_capabilities` or `wp_user_level` keys, the users table, or the active-plugins option. The E9 guarantee scales: more plugins widen the ordinary grants and leave the control writes confined to core.
+
+**4. The drop-in slot is contested, and this is the real deployment conflict.** WordPress has one `wp-content/db.php` slot, and the broker occupies it. W3 Total Cache ships a `wp-content/db.php` template it installs when database caching is turned on, so the broker and a database-cache plugin cannot both own the slot. The same holds one level over: W3 Total Cache and LiteSpeed ship an `object-cache.php` that competes with the broker's cache drop-in, and W3 Total Cache and WP Super Cache ship an `advanced-cache.php`. The broker must either subsume the database-cache plugin's function or the operator must not run one. This is the sharpest harder-bed finding and belongs in the design's open questions.
+
+**5. Collation and case-folding agree, once the connection charset is right.** Ordering Finnish titles with ä, ö and å, and a case-insensitive match on a Finnish word, agree between MariaDB and PostgreSQL, the latter with `ILIKE` and the database's UTF-8 locale. A four-byte emoji, the flag 🇫🇮, agrees only when the MariaDB connection is `utf8mb4`, which is what WordPress sets. The test's default `utf8mb3` connection silently dropped every four-byte match and returned zero where PostgreSQL returned 54. The driver must pin `utf8mb4` on MariaDB and `UTF8` on PostgreSQL end to end, and a connection that does not is a silent-corruption bug, not an error.

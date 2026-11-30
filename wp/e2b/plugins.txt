@@ -1,0 +1,23 @@
+# Additional free plugins for the harder bed, beyond the original seven. Chosen from the most-installed,
+# including security plugins that ship their own db.php/object-cache.php/auto_prepend drop-ins, which is a
+# real conflict to test against ours.
+jetpack
+wordfence
+all-in-one-wp-migration
+wp-mail-smtp
+redirection
+wp-super-cache
+w3-total-cache
+really-simple-ssl
+updraftplus
+wpforms-lite
+google-site-kit
+wp-fastest-cache
+litespeed-cache
+autoptimize
+duplicate-post
+classic-editor
+tablepress
+mailpoet
+wp-optimize
+loco-translate
