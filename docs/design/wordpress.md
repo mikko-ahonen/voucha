@@ -58,12 +58,19 @@ goes stale is plugin code on a site nobody is paid to look after between emergen
 nothing until spending is forced, which means the product has to arrive at the moment of the emergency and
 be finishable in one engagement.
 
-The consultant's constraints decide the product's shape, and they are tight. One engagement, not a
-retainer. No root on the old hosting, no control over the PHP pool, frequently no shell. Files go over
-SFTP and settings go in through wp-admin. So the broker has to configure itself from a file beside it and
-from constants in `wp-config.php`, never from the environment, and it has to install by putting files in
-place. Sixteen environment variables drive the prototype today. That is work to do before it is a product,
-not a detail.
+**The two environments, which are not the same environment.** The engagement has a before and an after, and
+only the before is somebody else's. Beforehand the tool reads the site where it stands, and the site stands
+on whatever the owner bought years ago: no root, no control over the PHP pool, often no shell. The audit is
+read-only and needs nothing but file access, and the capture needs a drop-in copied into place. That is the
+whole of what has to work in a stranger's environment.
+
+Afterwards the site runs on the stack the migration specifies, because it runs on voucha: the kernel beside
+it, PostgreSQL under it, the PHP runtime one layer down. Whoever runs that stack chooses the PHP too. So
+every mechanism that needs the stack is available after the cut-over and none of them is available before
+it, which is a division of the work rather than a limit on it.
+
+One engagement rather than a retainer is a constraint on both halves, and it is the real one. The
+consultant is paid once, so the tool has to answer before it asks for commitment and finish inside a day.
 
 **On MySQL the broker is a diagnostic, not a guarantee, and the difference is measured.** MariaDB 11.4 has
 no row-level security: `CREATE POLICY` is a syntax error. Its `SET ROLE` works inside a transaction but is
@@ -328,8 +335,8 @@ Each stage ends with a number or a verdict.
 - A plugin with a planted SQL injection cannot write the users table or activate a plugin through the broker.
 - Page view overhead on the reference site is measured and published. The target is under twenty percent at the median.
 - A gateway call that times out leaves one intent, one outcome record, and one charge.
-- A consultant installs the broker on a client's hosting by copying files, runs learning mode, migrates the site, switches to enforcing from WP-CLI or from a constant in `wp-config.php`, and the site serves its pages with no action by the owner. The whole sequence fits one engagement.
-- The broker needs nothing from the environment: a site with no shell and no pool configuration can run it.
+- A consultant reads a client's site where it stands, runs the capture there, migrates it onto the stack the migration specifies, and switches to enforcing. The site serves its pages with no action by the owner, and the whole sequence fits one engagement.
+- The two things that run before the move, the audit and the capture, need nothing from the environment, because that environment is the one being left behind.
 
 ## 13. Open questions and what stays outside
 

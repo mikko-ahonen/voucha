@@ -1072,17 +1072,21 @@ intercepting it means making the symbol table itself interceptable. That is a ha
 touches from everywhere, and putting a handler in front of lookups costs something on every global access.
 Freeing `$GLOBALS` alone would catch one access in seven.
 
-The objection that settles it is distribution rather than difficulty. The consultant installs files over
-SFTP on hosting they do not control, so a patched binary never arrives. And a product whose pitch is that
-the customer's PHP is out of support cannot ship a PHP that we maintain, rebuilt for every upstream
-security release, leaving a site the next consultant finds unsupportable.
+Where it belongs is after the cut-over, which is most of the product's life. The site lands on the stack
+the migration specifies, with the kernel beside it and PostgreSQL under it, so whoever runs that stack
+chooses the PHP as well. The only place a stranger's environment binds us is the audit and the capture,
+which run before the move and need no engine of their own.
 
-Where it does belong is the layer that owns the stack. Section 14 already says the platform embeds and
-supervises a PHP runtime, and a platform that embeds the runtime chooses it. A patched engine is also
-strictly stronger than a rewrite on the one thing a rewrite cannot reach, because enforcement in the VM
-sees a call assembled at runtime and `eval` alike, where the rewrite has a tail of 5,360 constructs and 27
-`eval`s. So the idea is scheduled rather than refused, and the rewrite is what gets the same doors open
-now, without owning a fork.
+That makes the stronger mechanism the right one, and it is an extension rather than a fork. A C extension
+loads into an unmodified PHP, so there is no divergence from upstream to carry and no security release to
+chase, only a rebuild per minor version. It can hook the compiler's AST, which is the on-disk rewrite done
+inside the engine with nothing rewritten on disk, and it can install VM-level checks, which see a call
+assembled at runtime and `eval` alike. That is the tail the rewrite cannot reach: 5,360 dynamic constructs
+and 27 `eval`s. A fork buys one thing an extension cannot, the compiler's `$GLOBALS` restriction itself,
+and the keyword count says that is worth one access in seven.
+
+So the order is: rewrite the files to prove the mechanism, then move the same rules into an extension once
+the target stack is ours, and fork only if the `$GLOBALS` restriction turns out to matter.
 
 **Targeting a PHP before 8.1, where `$GLOBALS` was still replaceable.** No, and for the product's own
 reason. The engagement exists because a PHP version loses support on 1 January 2027. A mechanism that

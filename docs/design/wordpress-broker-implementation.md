@@ -148,10 +148,12 @@ The customer is the small shop that maintains other people's sites, not the host
 the broker on MySQL with no migration. The seven stages were ordered for a host with root. Two consequences
 for the work already built.
 
-The broker reads sixteen environment variables. A shop on shared hosting can set none of them. Every one
-needs an equivalent in a configuration file beside the drop-in or a constant in `wp-config.php`, with the
-environment kept only as an override for the bed and for a host that wants it. This is small work and it
-gates everything else, because without it the thing cannot be installed by the customer at all.
+The broker reads sixteen environment variables, and that is fine after the cut-over, because the stack the
+site lands on is the one the migration specifies. It is not fine for the two things that run before it: the
+audit, which is read-only and already needs nothing, and the capture, which needs a drop-in in a stranger's
+installation where the pool's environment is not ours to set. So the configuration needs a second source,
+a file beside the drop-in or a constant in `wp-config.php`, for the learning phase alone. The environment
+stays the way the target is configured.
 
 S1 to S3 and S5 are the migration, which is the second product. They stay built and stay gated, and they
 stop being the critical path. The critical path is S4 and S7 on MySQL: the policy, the refusals, the grant
