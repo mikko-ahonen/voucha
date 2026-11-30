@@ -1,0 +1,128 @@
+# The WordPress broker on PostgreSQL: implementation plan
+
+*30 November 2026. Assumes PostgreSQL as the site's database, which is the form in which the broker has its
+full mechanism: a row-level backstop and a role per participant, neither of which MariaDB can express
+(section 8.3 of `wordpress.md`). The stages, the measurements they rest on, and the gate each must pass are
+below. Everything measured is in `wordpress-feasibility-results.md`; nothing here repeats a number without
+its conditions.*
+
+## What is being built, and where each piece runs
+
+Seven components. The request path is PHP without exception; the JVM appears only in a worker beside the
+fleet.
+
+1. **The drop-in** (`wp-content/db.php`, PHP). Attribution, the policy check, the transaction protocol, the
+   request span, the statement capture and the cache rules. Measured cost: 12 µs per query for the stack
+   walk, page time within noise (E2).
+2. **The driver** (PHP). MySQL to PostgreSQL from the parse tree, a sibling of WordPress's MySQL-on-SQLite.
+   The largest component and the one on the critical path.
+3. **The schema translator** (PHP or script). The site's MySQL schema to PostgreSQL, plus enough
+   `information_schema` emulation for WordPress's own schema updater, which parses `SHOW COLUMNS` output.
+4. **The policy toolchain** (PHP and scripts). Capture, propose, operator approval, enforce; the policy is a
+   file, auditable without running the site.
+5. **The database-side backstop** (SQL). A role per participant, `SET LOCAL ROLE` per statement inside the
+   one shared transaction, and row-level security policies for the control rows.
+6. **The kernel bridge** (one WordPress plugin plus SQL). Intents recorded in the site's transaction through
+   the kernel's SQL interface; the voucha runtime dispatches after the commit. No kernel change needed (E8).
+7. **Operation** (WP-CLI and host integration). Learning and enforcing modes, the refusal log, the residue
+   report, and the host's switch.
+
+## Stages, each with its gate
+
+A stage is not done until its gate passes. The gates reuse the harnesses that exist.
+
+### S1. The driver's core: parse tree to PostgreSQL
+
+Fork the translation structure of MySQL-on-SQLite, keep its lexer and parser unchanged, and replace the
+emission. The nine emulation rules are already verified against data (driver increment 1) and become tree
+rewrites rather than text rewrites. The residue named by #3 is the work: `DISTINCT` with an `ORDER BY`
+expression outside the select list, `GROUP BY` not grouped by a key, `CASE` with mixed types, and the MySQL
+function set beginning with `FORMAT`.
+
+*Gate.* Every shape of the captured corpora translates and agrees row for row: 317 shapes from the wide
+capture and 373 from the 27-plugin bed, against a PostgreSQL copy with row parity. The parser already takes
+all of them, so a failure here is a generator failure, not a parse failure.
+
+### S2. The schema translator and the information schema
+
+Type mapping, identifier case folding, the zero-date rewrite, and the four-byte-safe path for serialised PHP
+objects that carry NUL bytes, which PostgreSQL's text type refuses. Then enough of MySQL's
+`information_schema`, `SHOW COLUMNS` and `SHOW CREATE TABLE` that WordPress's schema updater and the plugins
+that install their own tables work unchanged.
+
+*Gate.* A site loads with row parity on every table; WordPress's own schema upgrade runs clean; the plugins
+of the 27-plugin bed install their tables, which is where the bed found a `CREATE TABLE` the capture had
+mangled and the real statement must be re-checked.
+
+### S3. The drop-in on PostgreSQL
+
+Point the existing drop-in at the driver. The transaction protocol's eight rules and the request span already
+hold a checkout whole against a plugin that commits, opens, alters or throws inside it (E4). On PostgreSQL
+the DDL rule relaxes, because PostgreSQL's DDL is transactional, so a plugin creating a table inside a span
+no longer has to be refused.
+
+*Gate.* The traffic oracle passes with nothing wrongly refused, the hostile-plugin cases behave as in E4, and
+`utf8mb4` on the application side maps to `UTF8` end to end, the connection charset being the silent
+corruption the harder bed found.
+
+### S4. The policy and the database backstop together
+
+The policy file keeps the table grants, the row scopes and the control grants. On PostgreSQL the same policy
+compiles down: a role per participant for the table grants, and a row-level security policy for each control
+row, the capability keys and the control option names. The drop-in issues `SET LOCAL ROLE` for each
+participant's statements inside the shared transaction and resets at the statement's end.
+
+*Gate.* The mediation property holds with the database enforcing it, not only the broker: with the drop-in
+bypassed, a connection using the site's credentials still cannot write a control row. That is the test
+MariaDB cannot pass at all, and it is the reason this stage waits for PostgreSQL. The model of E9 is extended
+with the database as a second enforcer and rechecked.
+
+### S5. The migration engine
+
+Per site: capture, normalise to shapes, classify, replay against a copy, a verdict per shape, a residue list,
+and a cut-over. The loop exists; what S5 adds is the operator's workflow and the resume, so a site can be
+migrated in stages and rolled back to MariaDB until the cut-over.
+
+*Gate.* A site migrates end to end with an empty residue, or a residue the operator accepts, and the coverage
+figure is reported as the share of a day's statements hitting a verdicted shape.
+
+### S6. The bridge and the processes
+
+Intents recorded in the span, the voucha runtime dispatching after the commit, outcomes returned as events.
+Then the first definitions: the order, and scheduled work replacing the page-load cron.
+
+*Gate.* A payment call that times out under test leaves one intent, one outcome record and one charge, and
+the site's write and the intent are atomic across a kill at either side of the commit (E8's result, now in
+the request path).
+
+### S7. Operation and the host
+
+Learning mode by default, the grant proposal, the switch to enforcing, the refusal log, and the WP-CLI
+surface. The host turns it on per site with no action by the owner.
+
+*Gate.* A host switches a site to enforcing with proposed grants and the site serves with nothing refused;
+the acceptance criteria of `wordpress.md` section 12 pass.
+
+## The known obstacles, and what each costs
+
+- **The single `wp-content/db.php` slot.** A database-cache plugin, W3 Total Cache being the clear case,
+  wants the same slot. The broker must subsume its function or the operator must not run one. This is a
+  deployment question with a product answer, not an engineering unknown, and it is in the design's open
+  questions.
+- **The tree rewrites.** `DISTINCT` and `GROUP BY` under PostgreSQL's stricter rules need the parse tree and
+  the column types. This is the bulk of S1 and the reason S1 is first.
+- **Statement volume.** The 27-plugin bed issues 584 statements per request against 199 on seven. The driver
+  runs on every one, so a per-shape translation cache is not an optimisation but a requirement, and the
+  measurement to watch is page time at the median and the 95th percentile.
+- **Concurrency and the request span.** Lock hold time under the span has not been measured; the bed serves
+  one request at a time. S3's gate must be re-run behind PHP-FPM with real concurrency before enforcing mode
+  is a default.
+- **The information schema.** WordPress parses the output of MySQL statements, so an output format is an
+  interface. S2 is where a shortfall shows up, and the SQLite driver's experience says this is substantial.
+
+## What this plan does not include
+
+The PHP process isolation of plugins from each other, which is an open feasibility question with its own
+gate. The new CMS core and the Elixir runtime, which are the later layers of section 14 and depend on
+nothing here. And the CVE-based validation of the mechanism's assumptions, which waits on a properly
+isolated and reviewed laboratory and is governed by the research proposal, not by this plan.
