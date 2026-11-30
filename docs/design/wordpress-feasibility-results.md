@@ -313,3 +313,23 @@ The second row is the one that matters most, because it says the stack rule of E
 
 **What the claim is now.** Five control writes are protected by the mechanism: a user created or changed, a role or capability changed, a plugin or theme activated, the site's addresses changed, and registration or the default role changed. The sixth, scheduled code, is not. The protection holds for any statement from any participant, including statements core issues on a plugin's behalf, and it holds because the policy is a file and the check is complete, not because a list of attacks was tried. What it does not cover is in 8.3: a session that is already an administrator's, code execution as the site's user, and reads.
 
+
+## Driver, increment 1: the emulation translations are verified (30 November 2026)
+
+*Independent workstream #1. `wp/driver/emulations.py` runs each MySQL behaviour E6 flagged against MariaDB and its proposed PostgreSQL translation against the embedded PostgreSQL copy of the same site, after reloading PostgreSQL for row parity, and compares the results. The AST-based PHP driver, a sibling of WordPress's MySQL-on-SQLite, is the larger follow-on; this increment proves the rules it must encode.*
+
+All nine translations agree row for row on the loaded site.
+
+| MySQL behaviour | PostgreSQL translation | Verified |
+|---|---|---|
+| `SUM(meta_value)` over a text column | `SUM(NULLIF(meta_value,'')::numeric)` | yes |
+| `ORDER BY meta_value+0` | `ORDER BY NULLIF(meta_value,'')::numeric` | yes |
+| `YEAR(d)`, `MONTH(d)` | `EXTRACT(YEAR FROM d)::int`, `EXTRACT(MONTH FROM d)::int` | yes |
+| `SELECT DISTINCT a ... ORDER BY b` (b outside the list) | `SELECT a FROM (SELECT DISTINCT a, b ...) s ORDER BY s.b` | yes |
+| `GROUP BY` non-aggregated select list, grouped by the primary key | unchanged (PostgreSQL allows it under functional dependency on the key) | yes |
+| string column `= 1` | string column `= '1'` | yes |
+| zero date in a comparison | unchanged (the loader rewrites `0000-00-00` to `0001-01-01`) | yes |
+| `LIKE` (default case-insensitive collation) | `ILIKE` | yes |
+| backticks and `LIMIT a,b` | double-quoted lower-case identifiers and `LIMIT b OFFSET a` | yes |
+
+**What this settles.** The eight behaviours E6 named as the residue, plus the case-insensitive `LIKE` the bed's ASCII data had hidden, each have a PostgreSQL form that returns the same rows. Two needed only that PostgreSQL's own semantics suffice once the form is right: the primary-key `GROUP BY` works unchanged because PostgreSQL recognises the functional dependency, and the zero-date comparison works once the loader has rewritten the value. The `GROUP BY` cases not grouped by a key, and `DISTINCT` with an `ORDER BY` expression rather than a column, remain for the AST driver, which can add the needed columns or rewrite the clause from the parse tree rather than by text. The parse rate was already total on the bed's shapes (E6), so the driver's open work is the generator from the parse tree to PostgreSQL, not the rules, which this increment fixes.
