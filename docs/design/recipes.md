@@ -238,3 +238,29 @@ quote as a review multiplier, not as the basis.
 in sixteen of them, for one plugin of twenty-seven, and has to do it again for every version and every
 site. The scan takes seconds and the result is reusable. That is the whole argument, and it does not depend
 on the recipe being clever.
+
+## 12. Three axes, one of which is real
+
+A recipe's identity is PHP version, WordPress version and plugin version, which looks like a combinatorial
+problem and mostly is not. The three axes behave differently, and the bed's own findings show how.
+
+**PHP is a threshold, not a dimension.** Every finding carries the version at which it starts to matter:
+across the fifteen constructs found on the bed the thresholds in play are 7.0, 8.0, 8.1, 8.2 and 8.4. Five
+numbers, each attached to a construct, and a target version either passes a threshold or does not. There is
+no matrix to fill.
+
+**WordPress applies to a minority.** Of those fifteen constructs, twelve are fixed with PHP alone, so the
+WordPress version is irrelevant to them. Three go through a WordPress API, and all three are the same case:
+code reaching for the `mysql` extension that went in PHP 7.0, whose fix is `wpdb`. A recipe can say whether
+it names a WordPress API, so the axis applies only where it is declared.
+
+**Plugin version is the real axis, and it is a set rather than a space.** It is never enumerated. The
+recipe's metadata records the versions it has been verified against, which grows one release at a time
+because somebody paid for that release to be checked. Everything outside that set is unknown, and unknown
+is the yellow light.
+
+So the product never claims coverage it has not earned. Green means this exact combination was verified.
+Yellow means a recipe exists and this combination was not, with the price of verifying it. The consultant
+decides whether that is worth buying, which is the correct person to be deciding and also the signal that
+tells us which combination to verify next. The space is sampled by paying customers rather than enumerated
+in advance, which is the only affordable way to sample it.
