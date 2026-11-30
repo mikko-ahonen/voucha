@@ -966,7 +966,13 @@
                      (str "  /\\ \\A n \\in DOMAIN nodes : (nodes[n].type = " (q nt) " /\\ nodes[n].state = " (q st) " /\\ nodes[n].prev = " (q from) ") =>\n"
                           "       \\/ \\E j \\in DOMAIN queue : queue[j].target = n\n"
                           "       \\/ " (str/join "\n          /\\ " (for [[ct cstates] guards]
-                                                                   (str "(\\E c \\in ChildrenIn(nodes, n) : nodes[c].type = " (q ct) " /\\ nodes[c].state \\notin " (tla-set (map q cstates)) ")")))))]
+                                                                   ;; the guard counts a child when it *passes* a counted state, so the child that
+                                                                   ;; was not counted is the one that has never visited one: the ranks, not the
+                                                                   ;; current state. A counted child that has moved on satisfied the old form and
+                                                                   ;; let the invariant admit a parent waiting for a child that had reported
+                                                                   ;; (the four-node shape, transition 19; verification-notes.md).
+                                                                   (str "(\\E c \\in ChildrenIn(nodes, n) : nodes[c].type = " (q ct)
+                                                                        " /\\ \\A s \\in " (tla-set (map q cstates)) " : nodes[c].ranks[s] < 0)")))))]
          (if (empty? rules) "  TRUE\n" (str (str/join "\n" rules) "\n")))
        "\\* Once a transition that commands the children of a type has fired (its target visited), each child of\n"
        "\\* that type has the command queued or has consumed it, unless more such children may be created later.\n"
