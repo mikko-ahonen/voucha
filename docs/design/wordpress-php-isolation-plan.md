@@ -164,6 +164,54 @@ pool per site, a file-system root per site, an egress allowlist, and a hardening
 snuffleupagus to deny a participant the functions it has no business calling. None of those is ours to
 write. This plan was written to be able to fail, and this is what that looks like.
 
+## The alternatives, compared on what they close and what they cost (30 November 2026)
+
+The four interference classes of I5 are the decision axis, because a mechanism is worth its cost only by
+what it stops. Two test plugins demonstrated all four with no database statement between them:
+
+1. reading another participant's configuration out of memory
+2. altering its values by registering on a filter it published
+3. taking a global function name it calls
+4. reading a credential it holds
+
+| mechanism | closes | measured cost | unknown | available |
+|---|---|---|---|---|
+| in-process mediation at the hook table (I7) | 2 | 161 governed hooks, 230 µs a request | nothing material | built |
+| load-time symbol check | 3 | 76 contested names on the bed, zero runtime cost | whether refusal or renaming is right | not built |
+| denying introspection, by rewrite or extension | 4 | nothing yet | the dynamic tail | not built |
+| on-disk rewrite of plugin source | 3, 4, and 1 where the read is named | nothing yet | 5,360 dynamic constructs it cannot follow | before the cut-over |
+| a PHP extension, VM checks and an AST hook | 1, 3, 4, and adds a timeout and a memory bound | nothing yet | all of it | after the cut-over |
+| one process per plugin, all plugins | all four | 22,443 crossings a page view, 112 ms at 5 µs | nothing worth knowing | dead |
+| quarantine of one plugin in its own process | all four, for that plugin | inbound under 100 crossings a page for 9 of 29 participants; outbound 27 to 41 functions of 53 to 88 | calls per request, and memory if WordPress must be loaded | not built |
+| one wasm instance per plugin | all four | nothing; php-wasm is published and maintained | instantiation time and resident memory per instance | after the cut-over |
+| the BEAM supervising PHP workers | none by itself, and adds supervision, timeouts and memory bounds | nothing | whether Wasmex plus php-wasm is cheap | after the cut-over |
+| replacing `$GLOBALS` with a host-backed object | would close 1 | compile-time fatal since PHP 8.1, and the keyword outnumbers the array 7 to 1 | nothing | impossible |
+| hardware memory protection keys | would close 1 and 4 | about 20 cycles to switch a view | nothing | not applicable to an interpreter |
+| a patched php-src | 1, and whatever the extension does | one access in seven is through `$GLOBALS` | nothing | behind a measurement |
+| a hardening extension such as snuffleupagus | 4, coarsely | none; it ships | nothing | today, and not ours to write |
+
+Four things in that table are worth saying out loud.
+
+**The cheap mechanism we built closes exactly one class**, and the one it closes is the one a boundary
+would have closed anyway. It is still worth having, because it costs 230 microseconds and needs nothing
+from the stack.
+
+**Quarantine is now a sized problem rather than an argument.** The inbound traffic is bounded by the census
+and the outbound surface by I8: about thirty functions for a small plugin, with the pure helpers copied in
+and the state accessors reusing the door the broker already owns. What has never been measured is calls per
+request, as against call sites in the source, and that is the number I3 should produce.
+
+**`eval` separates the mechanisms more sharply than cost does.** A rewrite cannot see the string; a
+boundary and a VM check see it as they see everything. The measurement says the leak is 27 sites in five
+vendored libraries plus one formula evaluator, three of which can be configured away, so it is a small leak
+that nonetheless only one family of mechanisms has to care about.
+
+**And one objection survives every mechanism on the list.** Of the cross-participant hook calls, 1.1
+percent carry objects, and WordPress passes the post, the query and the cart by reference. A filter that
+mutates one in place and expects the caller to see it breaks across any boundary that copies, silently.
+Cheapness does not help, and neither does ownership of the stack. That is the thing to measure before
+building any of the boundary options, and it is what I3's byte-for-byte output comparison was for.
+
 ## What each outcome means for the architecture
 
 - **I1 or I2 kills the per-hook boundary.** Then the architecture's inward extension is I6's out-of-band
