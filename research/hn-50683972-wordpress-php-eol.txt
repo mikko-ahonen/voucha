@@ -1,0 +1,635 @@
+# Elephant in the Server Room: >50% of WordPress Sites Run PHP That's EOL by Jan
+url: https://adamgreenough.net/blog/wordpress-php-versions/
+by xadz at 2026-11-29 01:14, points 256
+
+
+
+[50685057] paulryanrogers (2026-11-29 04:42):
+  Looks like Rocky 8 can still get you PHP 7.4 updates. And paid RHEL 7 can deliver PHP 5.4 until 2029.
+  
+  IMO it's not worth staying on versions so ancient, especially for WP and its community which is largely on PHP 8.
+
+  [50685138] dotancohen (2026-11-29 04:59):
+    A guy who commissioned a WP website and didn't secure a retainer, is likely to pay between 20 to 100 USD to have somebody update it. Triple that for a PHP version update.
+    
+    For many WP site owners, that is not worth doing and the site will become another malware host. Unless you have sone benevolent, trustworthy dev to recommend to them.
+    
+    Note that just two days ago, I was scolded for suggesting that an AI agent could even perform local desktop configuration, much less a server:
+    
+    https://news.ycombinator.com/item?id=50660267
+
+    [50685163] Gigachad (2026-11-29 05:06):
+      The model of contracting a dev to set up a website and then leaving it alone is long dead. If you can’t maintain your site you need to use a hosted platform that manages this all for you. Otherwise it will be hacked.
+
+      [50685239] Dylan16807 (2026-11-29 05:22):
+        > The model of contracting a dev to set up a website and then leaving it alone is long dead.
+        
+        A particularly dynamic site, yes.
+        
+        A static site [generator] has always worked and continues to work.
+
+        [50685290] smelendez (2026-11-29 05:32):
+          There’s still a web server and operating system that may need to be patched even if you’re serving nothing but static html, unless you’re using a hosted platform as the parent says.
+
+          [50685749] Dylan16807 (2026-11-29 07:18):
+            They listed a "platform that manages this all" as an alternative to a web dev.  You're calling pure html hosting a "platform" but that sounds like a very different meaning of "platform" to me.
+
+      [50685296] ajasmin (2026-11-29 05:33):
+        Some may have set up the site themselves before moving on with their life.
+
+      [50685724] dotancohen (2026-11-29 07:13):
+        > The model of contracting a dev to set up a website and then leaving it alone is long dead.
+        
+        Dead as it may be, many small businesses still do it anew, and many old websites are still hosted over a decade since the OS has last received a security update.
+
+        [50685817] Gigachad (2026-11-29 07:35):
+          In my experience clicking the website link on google maps, most small businesses websites are either on a managed platform like shopify, the link is totally dead, or it shows some malware page.
+          
+          If there is a server on the internet that hasn't been updated in a decades, it's currently running a bitcoin miner and serving malware.
+
+      [50687094] HlessClaudesman (2026-11-29 11:52):
+        For my own security I assume any site still using wordpress is already hacked and serving malware.
+        
+        Wordpress self hosted model is a relic from another age, where plugins and dependencies weren't constantly being pounded with attacks.
+        
+        Small businesses should encouraged to migrate to a managed solution like, Substack, Squarespace, Shopify or Patreon.
+
+  [50685140] dapperdrake (2026-11-29 05:00):
+    Wow.  PHP 5.4.  Might as well be safe again by 2029.
+
+    [50685295] carlheinzc (2026-11-29 05:33):
+      You are not wrong. We have a server still running php 4 which missed the AI patch boat
+
+      [50685307] dapperdrake (2026-11-29 05:36):
+        Maybe there is a market for selling a PHP 4 compatible interpreter again.
+
+      [50685965] LytraX (2026-11-29 08:10):
+        I bet there is already someone pathed old PHP 4 code and built binaries, but you can even do it using AI agents if there is budget to spend.
+
+      [50690437] ErroneousBosh (2026-11-29 18:07):
+        PHP4 was about the last version of it I used.
+        
+        I suspect it's probably pretty safe these days, there is no-one old enough to remember how to exploit it left.
+
+  [50689108] xadz (2026-11-29 15:53):
+    For sure, those patched versions can help buy some time, thogh even a perfectly patched 7.4 doesn't help with plugins.
+    
+    WooCommerce 11.6 needs PHP 8.1 from February, and Contact Form 7 already needs 8.3. WordPress won't update a plugin if the PHP is too old, so those sites just stay on the old plugin version. More plugins will do the same, and then the plugin is the part that stops getting security fixes.
+    
+    The lagging PHP support that hosts enable is becoming increasingly risky (and annoying for developers who want to make the most of new features!). Most WordPress exploits come through plugins, not PHP.
+
+[50685155] NooneAtAll5 (2026-11-29 05:03):
+  I don't think websites that haven't upgraded for so long have been keeping with updates anyway
+
+[50685186] ajasmin (2026-11-29 05:10):
+  Are these sites even keeping up with patches, though? Being on a supported version can help deploy a fix when forced into a corner, but if you don't have an established, regularly exercised update process, you're still in for a world of pain, as I'm sure plenty of PHP admins have found out recently.
+
+  [50685685] onion2k (2026-11-29 07:06):
+    Are these sites even keeping up with patches, though?
+    
+    Probably not, but as a good Internet citizen you should take a site that will become a malware host offline if you're not keeping it secure.
+
+  [50686530] yurishimo (2026-11-29 10:15):
+    A lot of “vanilla” WordPress websites will not have many (if any) problems updating. The core software supports auto updates with either 1 click or even that can be allowed to be triggered automatically.
+    
+    What is more likely to cause problems of course is plugins or themes. We all know software is somewhat of a “hack on it until it works” but how much hacking is what separates “custom” software from off the shelf.
+    
+    Also, many shared hosting providers charge an extra fee if your site is on an old PHP Version so by upgrading you might even save a few bucks a month.
+
+[50685327] dofm (2026-11-29 05:41):
+  A lot of people on old servers with old PHP are only ever going to risk the smallest upgrade they can, to avoid deprecation issues.
+  
+  There's a deprecation in PHP 8.0 to do with the order of parameters with default values that will bite a lot of code.
+  
+  In PHP 8.2, they deprecated creation of dynamic properties on classes without #[AllowDynamicProperties] pragmas or __get/__set accessors. That one also messes with a fair bit of code, though it's an easy enough thing for an LLM to just add that attribute to every class.
+  
+  There's also the "left behind" tax: the older your server becomes through sheer complexity of upgrading, the more likely you are to have to compile PHP from source, which is not the nicest when you are likely to have to replace a distribution version that had a bunch of packages installed.
+  
+  I was in this position for one machine for PHPShell; I had to build the patched 7.4. I happen to know that the deprecations in 8.2 will bite me, but the old project is going to get a more considerable overhaul sooner than that, so that it is in more LLM-friendly patterns.
+  
+  Random side note: if you are revitalising an old PHP app and intend to migrate it away from PHP to another language, one sane intermediate step you might consider is reworking it to use the Slim framework ( https://www.slimframework.com ) which uses a compact form of route closure definition that is so similar to e.g. Express, Gin, the core Golang http.Handle APIs etc. that it will be a much easier task to scrutinise when you get there. LLMs seem positively giddy about the prospect. Type hints would help, too.
+
+  [50685374] jasongi (2026-11-29 05:55):
+    >  lot of old PHP are only ever going to risk the smallest upgrade they can, to avoid deprecation issues in extremely old codebases.
+    
+    This is becoming a rapidly dangerous mindset. The cost and risk of forking and fixing an abandoned piece of code is trending to zero and the risk of being pwned when leaving an EOL library publically exposed to the internet is trending to 100%.
+    
+    Even the cost and risk of completely removing an unmaintained library is also trending to zero.
+    
+    LLMs have a lot more patience for enumerating test-cases, automating tests and creating staging environments and magnitudes more than sysadmins have ever had.
+    
+    The case for "don't touch it don't break it" is getting increasingly indefensible.
+
+    [50685554] LoganDark (2026-11-29 06:39):
+      Not saying this is necessarily the case here, but you vastly underestimate just how enormously untested and fragile these legacy systems can be. Even an LLM can need a very skilled operator to succeed in such an environment.
+      
+      These kinds of systems often not only rely on every possible bug, they can rely on every possible side channel as well. And they often don't have any sort of testing or staging environment where screwups are recoverable.
+
+      [50685689] dofm (2026-11-29 07:07):
+        The problem is more the stuff that isn't fragile, has run well for a decade, and not been updated, perhaps because other things hold that back.
+        
+        I have one of these apps. Good code, modular structure (but very bespoke, and much of it quite an old design pattern), has a dev environment (but that environment is also old), makes use of a few now quite old dependencies. Works really well, and as a freelancer I simply don't get the billable time to fix what "ain't broke", so it gets improvements as it gets new feature requests.
+        
+        The problem is that it ain't broke, in fact. Nevertheless I fully know the IIABDFI days are gone.
+        
+        I am recovering from severe burnout and untangling its dependencies, restructuring it into more modern architecture that will be more amenable to LLM management, but as with any serious legacy code there's a lot to deal with from several directions at once.
+        
+        Even figuring out how to describe its architecture concisely to an LLM is a multi-phase project! It will be easier to semi-manually modernise some things so that there is less explaining to do.
+        
+        As it happens, getting it to literally just run on more recent PHP will be a much easier problem.
+
+        [50685745] LoganDark (2026-11-29 07:18):
+          Lucky you!
+
+        [50685844] jasongi (2026-11-29 07:40):
+          > Even figuring out how to describe its architecture concisely to an LLM is a multi-phase project! It will be easier to semi-manually modernise some things so that there is less explaining to do.
+          
+          You don't need to do this anymore. Ask the LLM* to describe its architecture to you.
+          
+          *edit - a good, frontier LLM - like Astra/Sol/Opus
+
+          [50689008] dofm (2026-11-29 15:43):
+            No, you really do. There are often many things about old established codebases that are simply unavailable to the LLM from inspecting the code. Things about the intent of design choices, transient interactions with other systems, the human processes have evolved around the behaviour, things about unused code pathways.
+            
+            It’s true even in this project of mine.
+            
+            I am finding more ways to use LLMs to resolve these issues but I need to be maintaining this project for the longer term and I understand its purpose; I will not bet its future on an LLM’s understanding of its architecture when I am capable of eliminating them.
+
+      [50685835] jasongi (2026-11-29 07:38):
+        I don't underestimate it, but if you still have this problem - it is more of a people/process problem than a technical one.
+        
+        No staging or testing environment? Get the LLM to create one... Can't create one because of external dependencies/APIs? Get the LLM to reverse engineer you a very convincing mock of that dependency/API - each time there is an observed difference between the real and staging environment, just throw the LLM at fixing it.
+        
+        The main barriers to achieving any of this is not technical. I'm sure there's places out there where none of the above is possible because those responsible for the systems don't have access to them.
+        
+        The skilled operator used to be the one dude who knew how the system worked - who didn't have the time to do anything but fight fires. Now days, the skill is understanding how to get the LLM cranking in a good loop and letting it cook. You don't need 20 years of working on a system to know how it works anymore. The most important architectural decision you need to have is to have version-controlled code, infra and monitoring so that the LLM can reason about the system. I suspect many of these legacy systems do not even have source control, but the good thing is that once again, a like-for-like migration such as capturing all the details of a current system and representing it as code is another good example of a self-verifying task that LLMs are also great at.
+
+    [50685565] dofm (2026-11-29 06:42):
+      I don't disagree with any of this. But it is the case.
+      
+      And you have to remember that a lot of this code is just not in reproducible environments. So there's a fair chunk of setup effort involved in even getting an LLM to be able to safely work on it.
+      
+      Like I say, the "left behind" tax is a serious problem with this stuff.
+
+      [50685621] Joel_Mckay (2026-11-29 06:53):
+        Most PHP/Python/Nodejs framework sites are auto-generated throw-away projects, that might run for 2 to 3 years at most.
+        
+        Most people expect community-code PHP sites to fall apart eventually, as the people that deployed the host are usually already at another company years later.
+        
+        Usually the fix is to spider a site into static html content, and nuke the dynamic rotting framework part from orbit. =3
+
+        [50685722] dofm (2026-11-29 07:13):
+          > Most PHP/Python/Nodejs framework sites are auto-generated throw-away projects, that might run for 2 to 3 years at most.
+          
+          Nothing that has survived into this problem space is throw-away, or it would have been thrown away.
+          
+          There's a lot of solid, boring, just-works PHP that nobody has touched because it works, that now won't run on enforced newer environments because of deprecations. And as the pace of PHP improvement sped up around 8.x, so did the pressure to leave that working code on older PHP versions.
+
+          [50687114] hparadiz (2026-11-29 11:55):
+            It's easier than ever to upgrade old code.
+
+            [50687435] nickserv (2026-11-29 12:48):
+              The cost is not zero, especially if the code hasn't been touched in a while.
+
+            [50688924] dofm (2026-11-29 15:36):
+              It may be. But with old code it’s also likely that the people who wrote it either aren’t around or won’t be paid to fix it.
+
+        [50687139] mejutoco (2026-11-29 11:59):
+          Or migrate the database and recreate the old app in another language
+
+          [50691810] dofm (2026-11-29 20:32):
+            Yeah — it's very clear to me that PHP itself is now an unacceptable developer burden in terms of maintenance and security for internet-facing applications.
+            
+            But then I believe this of all interpreted languages now.
+
+            [50693070] Joel_Mckay (2026-11-29 22:34):
+              Except for OTP compatible languages like Elixir/Erlang, as they remain functional even when partially broken or fair-scheduling in deadlock.
+              
+              The idea of building flawless code in complex patterns is naive, as at scale the improbable becomes a certitude.  The Erlang interpreters have live internal state debugging as part of the API, and is compatible with constraint programming paradigms (list comprehension feature is somewhat functionally similar.)
+              
+              Some other projects that I've found surprisingly reliable over the years. =3
+              
+              https://www.rabbitmq.com/
+              
+              https://www.phoenixframework.org/
+
+  [50685546] crown2 (2026-11-29 06:37):
+    > though it's an easy enough thing for an LLM to just add that attribute to every class.
+    
+    why would you want to use a fascist automated plagiarism machine to do that when Rector can do it? this is madness
+
+    [50685746] dofm (2026-11-29 07:18):
+      It's not madness if you're also using the LLM to do other stuff at the same time, is it? It's just another line.
+      
+      In my own project, yeah, PHPStan, Rector, anything that will help.
+
+    [50687131] hparadiz (2026-11-29 11:58):
+      I would tell my LLM to just use Rector.
+
+  [50686031] Kwpolska (2026-11-29 08:25):
+    > the old project is going to get a more considerable overhaul sooner than that, so that it is in more LLM-friendly patterns.
+    
+    What are those LLM-friendly patterns? Wouldn't upgrading the existing codebase with a LLM be easier than compiling PHP from source?
+
+    [50689126] dofm (2026-11-29 15:55):
+      Not going to get deeply into a discussion of the architecture of a client’s product on the internet, as I am sure you understand.
+      
+      But it’s obvious that modern web frameworks now increasingly have a code pattern with simpler flow of control, fewer inversions. Compare the architecture of an Express or Gin app with the architecture of a database-CMS-backed app like Wordpress. Routes in closures, fewer class inheritances, flow of control is not altered by configurations held in databases, etc. The common pattern in web app frameworks tends not to be particularly MVC, either.
+      
+      (This customer’s app is not WP but it does come from the CMS era; it’s not Laravel either)
+      
+      FWIW, configuring PHP for compiling from source probably is something the LLM can plan out from phpinfo(). I didn’t think of this last time, but then the installation I was replacing had some capabilities I know (but the code would not show) were unused/different.
+      
+      Having gone through it once I have the configure parameters saved, but I suspect even a modest LLM can reproduce them from the configuration. Nevertheless it’s not difficult, it’s just annoying.
+
+  [50686397] Y-bar (2026-11-29 09:46):
+    LLM:s can certainly help, but there are also mature tools like PHP CS Fixer and Rector which has rulesets for fixing these depreciations.
+
+[50685829] chantepierre (2026-11-29 07:37):
+  What WordPress has sold for years, that a website totally does not need someone remotely technical, was just a lie and is starting to really crumble down.
+  
+  Two Wordpress websites I built for neighbors in 2014 have always self-updated to the last version and nothing ever broke. I just bump the PHP version on their shared hosting panel. Of course strictly no third-party plugins nor themes, only slim themes I wrote at the time. The one thing Wordpress has for it is backwards compatibility, but it’s also what is slowly killing it.
+  
+  Recently I also helped a few small nonprofits I know IRL to either migrate their WP site to a statically generated site, pointing an agent at it created a perfect replica in about an hour, or just migrate everything to the last version to be able to upgrade their old PHP. Again, pointing Claude at it with a general « setup a mirror on PHP 8.5, report any breakage, upgrade anything needed and work through scripts to avoid needing excess reads » upgraded and fixed their spaghetti and tower of plugins in about 2 hours. Not going into too much technical details since everyone here knows what needs to be done but of course I made it setup a dev environment (that no one will ever use) and tests along the way.
+  
+  So it is possible. But the first step is explaining to the owners that the « buy once and let live » model was never possible to begin with and that Wordpress culture has (implicitly, nobody writes that anywhere) sold them a mirage.
+  
+  Edit : to be fair to Wordpress and don’t give them an intent, it’s more of a « small business owner » culture problem than a Wordpress culture problem, but Wordpress embraced it by never breaking anything. In the small business owner culture, paying for new features was already questionable so paying for invisible maintenance is very far-fetched.
+  
+  I’m so glad to not have anything to do with the web agency space professionally anymore.
+
+  [50686365] ahmedfromtunis (2026-11-29 09:39):
+    > What WordPress has sold for years, that a website totally does not need someone remotely technical, was just a lie.
+    
+    Not the only reason. When I was maintaining the website of a company I worked for, I avoided updating WordPress or any of the installed plugins as much as possible.
+    
+    It's been years since, but WordPress in particular was very, very finicky and the smallest of changes can bring an entire installation down with no easy way to fix it.
+    
+    I hated everything about WordPress, from the framework itself to the plugins, to the culture in the community.
+    
+    I've since moved to django, and it's like going from a failed state to living in a Nordic nation.
+
+    [50687012] aiiotnoodle (2026-11-29 11:36):
+      > I hated everything about WordPress, from the framework itself to the plugins, to the culture in the community.
+      
+      It really used to get on my nerves the rent seeking attitude of a plugin that barely does what it promises unless I paid, and now I'm hostage.
+
+      [50687940] znpy (2026-11-29 13:57):
+        > It really used to get on my nerves the rent seeking attitude of a plugin that barely does what it promises unless I paid, and now I'm hostage.
+        
+        rent seeking vs requesting free labor.
+        
+        i don't know what's worst.
+
+    [50687463] loloquwowndueo (2026-11-29 12:54):
+      Django is not directly comparable to Wordpress. Or to frame the question better, which Django-based CMS are you using?
+
+      [50687689] Ensorceled (2026-11-29 13:25):
+        You do know that quite a few people use Wordpress as a development platform?
+
+        [50688641] loloquwowndueo (2026-11-29 15:09):
+          I do, they’re still not directly comparable and my question stands. “I developed the entire site using Django templates” is a fair answer, I do know how Django originated (been using it since the 1.x days) but still doesn’t make Django’s admin for example directly comparable to Wordpress admin or author  interface.
+
+        [50692128] preg_match (2026-11-29 21:05):
+          Yes but typically Wordpress is used as a CMS. Particularly, a dynamic CMS, so that marketing people can push content updates without a redeploy or build.
+          
+          Other CMSes are much nicer, I like Astro. But they require build steps. For very good reasons, but, of course that doesn’t fly when non-dev people need to dynamically update the site.
+
+      [50692741] glaucon (2026-11-29 22:02):
+        > which Django-based CMS are you using
+        
+        Probably Wagtail? - https://wagtail.org/
+        
+        I've never done it myself but there are some interesting WP-to-Wagtail migration guides, e.g. https://www.webbyfox.co.uk/blog/wordpress-to-wagtail-migrati... .
+        
+        Wagtail has nothing like the range of plugins which WP has but there are some out there https://github.com/wagtail/awesome-wagtail .
+        
+        The missing piece, as far as i know, is the sort of managed hosting that wordpress.com offers but that might just my ignorance.
+
+    [50692708] ModernTimes (2026-11-29 21:59):
+      That is such a funny metaphor, which I am going to start using.
+
+  [50687134] Theodores (2026-11-29 11:59):
+    Regarding the 'tower of plugins', there be dragons!
+    
+    Imagine a simple home page carousel. You need something that has mostly CSS and about three lines of script, however, you have some 'mega carousel' plugin that uses dozens of scripts and thousands of lines of CSS. You need just one carousel but you have this plugin that does 150 types of carousel, with IE6 shims, for the lols.
+    
+    The plugin will have the lamest code, with no guard clauses, just a mountain of 'if then else' spaghetti.
+    
+    Add in a dozen other plugins of this calibre and multiply this by millions of blogs, and you have an unknown number of vulnerable websites. Sadly the plugins won, first time round, rather than bespoke development by skilled developers.
+
+    [50688131] chantepierre (2026-11-29 14:19):
+      Well, agents are quite good to replace those monstrosity carousels by something that will provide the tiny slice of features actually used, fetching every carousel from the 10 years of posts in DB and asserting that rendering through the new tiny plugin produces the exact same output. But it's a matter of will. Every site one by one can be upgraded and salvaged this way if someone agrees to pay at some point. One could say that the tower of plugins were a "great" way for non-technical folks to go to a desired result that can then be rebuilt in a lean way while preserving look & feel..
+
+  [50688016] codazoda (2026-11-29 14:06):
+    I like statically generated sites but they offer just enough resistance to stop me from writing. For example, mobile support is rare.
+    
+    My solution is a web based editor that lets me edit my blog in 30-seconds.
+    
+    The site is statically generated by GitHub pages but the mechanics of that are all hidden. I publish a file and my blog updates a couple minutes later.
+    
+    You can try it here:
+    
+    https://edit.joeldare.com
+
+  [50689601] snowwrestler (2026-11-29 16:43):
+    > What WordPress has sold for years, that a website totally does not need someone remotely technical, was just a lie and is starting to really crumble down.
+    
+    I agree, and I think even for technical folks, the value-to-burden ratio for Wordpress has gone into the negative. On top of the technical issues, it is now a broken fractured community with an unstable person in a position of leverage.
+    
+    This type of website is available today for small orgs, though, via hosted web platforms like Squarespace, Shopify, etc. Even as someone who competently ran self-hosted Wordpress sites for years, it’s just so much easier to pay a few hundred dollars a year and focus on design, content, marketing, etc: the stuff that actually matters for small orgs.
+
+  [50692914] pmlnr (2026-11-29 22:18):
+    https://www.rarst.net/wordpress/technical-responsibility/
+
+[50685873] dvt (2026-11-29 07:49):
+  This is a classic 80-20 rule. Of those 50% of websites, I'd wager 80% are likely stale, unused, out-of-date, and irrelevant. And solely still around because some line item somewhere has said "Hosting ....... $24.99" every month for the past 15 years.
+  
+  I'm not saying it's not a problem, but probably not as big as article might make it seem to be.
+
+[50685925] LytraX (2026-11-29 08:04):
+  I have about 50 old clients with Wordpress websites on a server.
+  Some of them I created more than a decade ago. Wordpress may do auto updates, but compatibility with plugins and old themes is not there.
+  
+  I am always trying to patch small things to make a site work with a newer PHP version; if it needs more time or even a big refactor/replace of plugins/theme, then I contact the clients and offer them an upgrade path with a price to pay unless they are paying for continues support.
+  
+  There can be a lot of incidents on a live web server with dozens of websites; quite a few times such incidents come from old WordPress plugins with naive implementations; I always have a proper setup, isolating each website, every client with no cross-access and execution rights and I even block some dangerous PHP functions using `disable_functions` config directive.
+  
+  PHP is one part of a big chain of actions and configurations that must be done right; but there are more things to do in order to keep a server less exposed to bad actors.
+
+  [50686708] 2000UltraDeluxe (2026-11-29 10:50):
+    I agree about most of what you're saying, but why weren't those sites being actively maintained to begin with? WordPress is not maintenance-free, and things like upgrades will require an active effort some times. One of the greatest dangers in the WordPress ecosystem is the habit of selling sites as a one-off that can just be installed and run forever without interaction.
+
+    [50687123] hparadiz (2026-11-29 11:56):
+      If it's a small business website there is zero budget for that.
+
+    [50692339] LytraX (2026-11-29 21:25):
+      I agree with you; I  just choose to take the jobs for a one-off site price and most people do not like to commit to continues support with recurring fees, they just pay for hosting each year. I don't get such jobs anymore; I did it in the past as an income model, but I can't do work on an old site without chargning, if client's are not willing to pay, then I ask them to take the website to another hosting and I give them a period to do it.
+
+[50685934] traceroute66 (2026-11-29 08:05):
+  I suspect you could `s/WordPress/Joomla/g` and achieve a similarly worded blog post.
+
+[50686006] jason1cho (2026-11-29 08:19):
+  The tone isn't right. You should say "PHP refuses to support >50% WordPress sites". That PHP's problem, not users'.
+
+  [50686025] Den_VR (2026-11-29 08:24):
+    It’s incumbent upon the users to take responsibility for their systems.
+
+  [50686096] Kwpolska (2026-11-29 08:42):
+    This take is mostly absurd, although I do agree PHP's and Python's insistence on making breaking changes in every yearly release is a bad practice.
+
+    [50686942] InsidiousWombat (2026-11-29 11:26):
+      It's completely unserious for programming language.
+      
+      Even Perl got it better, you just specify version of language in the file and interpreter runs it as if it was code written for that version. And it didn't need to break all user's code to add UTF8 support like python
+
+    [50692380] preg_match (2026-11-29 21:30):
+      PHP mostly doesn’t make breaking changing, usually there’s multiple major versions before a breaking change. Typically, you get a deprecation notice, then warning, and then it breaks. Like… 5 years later.
+      
+      Yes obviously some functions that worked in PHP 5.4 don’t work in PHP 8. It’s been over a decade. And the deprecations are usually for very good reasons. Security concerns, unexpected behavior, etc.
+
+[50686054] romania1 (2026-11-29 08:32):
+  I Have over 300 sites in management and most of them will continue to remain in outdated environment because I know clients cannot afford this upgrade.
+
+  [50686080] system2 (2026-11-29 08:38):
+    You will have to do it for free with AI or something because sooner or later they will leave you. Even if you bring it up, they will leave you on the spot. Don't rock the boat; whatever they are paying is enough to update those sites for free at this point. Or I will replicate the same sites for free on $2 hosting.
+
+    [50687841] wanderingpixel (2026-11-29 13:45):
+      Good luck finding $2 hosting :)
+
+      [50691384] system2 (2026-11-29 19:43):
+        https://www.siteground.com/
+        
+        Not my fav but cheap enough.
+
+      [50692351] preg_match (2026-11-29 21:27):
+        You can find free hosting if you’re doing a static site.
+        
+        The question we should all be asking is: is Wordpress necessary for what we’re doing? A lot of the times, it’s not. If the client really needs to dynamically update content, just create an admin page and a build pipeline and redeploy the site on GitHub pages, cloudflare, whatever. This type of thing is trivial with AI.
+        
+        Then, it’s basically impossible to break the site and it stays secure basically forever. It’s also faster and cheaper.
+
+[50686556] TheTrueAres (2026-11-29 10:20):
+  Every year we get posts about this. Every year, we need to point out that bug fixes get back ported by others. It seems like many in the open source community forget how open source works. The official release is EOL but very few use the official release instead get their binaries from a third party provider.
+
+  [50686574] onion2k (2026-11-29 10:23):
+    Every year, we need to point out that bug fixes get back ported by others.
+    
+    People who are running very old versions of PHP probably aren't deploying the patches.
+
+    [50686582] chinathrow (2026-11-29 10:24):
+      Thats up for discussions. Lots of shared hosters offer backported 7.4 these days and there is nothing wrong with that.
+
+    [50686605] jeroenhd (2026-11-29 10:28):
+      Most people who are running old versions of PHP run them in a shared host that does the patching for them.
+
+    [50687413] TheTrueAres (2026-11-29 12:44):
+      Most of them are doing package manager updates. For PHP you install php8.2 as a package and php8.3 as a package. So it's just upgrading and getting the latest version for that package. So yea, they most likely are upto date on their packages from their package manager.
+
+  [50686622] hnlmorg (2026-11-29 10:32):
+    Blogs like this make more sense when you realise the point isn’t to raise awareness that PHP versions are dropping from official support. It’s to raise awareness of the business or freelance individual who works on PHP services.
+    
+    At least this blog has a lot of data in it, and is well presented. So I do congratulate the author for doing a thorough job. Which is more than can be said for 99% of the other sales pitches that are written as blogs.
+
+[50686577] jeroenhd (2026-11-29 10:23):
+  The real elephant in the room is that hosting platforms and normal server operating systems support and maintain versions of PHP for years after the PHP project stops doing so.
+  
+  It doesn't really matter what the PHP project does or doesn't support. RHEL/Ubuntu will get you updates for five to ten years even if PHP drops support after a week, as can the repositories that are derived from them.
+  
+  If you're running PHP 7.4 on Rocky 8.4, you have nothing to worry about for a couple years, despite what alarmist blogs may be shouting.
+  
+  PHP's fast pace is good for the language, which has improved immensely over the years, but that doesn't reflect what PHP users have ever been running. For the exact same reason, KDE/Gnome users running this year's or even last year's version are only a small segment of the total user base, despite there not even being any notable LTS support.
+
+  [50686724] xadz (2026-11-29 10:54):
+    There are of course lots of well maintained alternatives to official releases. Security aside, in my opinion the commitment to back-compatibility from WordPress is a big negative to the developers who work on themes, plugins and core who can't use newer, faster, cleaner PHP features while supporting the majority of its userbase. Only in 2023 did they drop PHP 5.6, 5 years after its EOL.
+    
+    The maintainers seem to have an informal policy of 5% of users running a PHP version is what they should be supporting. It's a chicken & egg though as the quote in the post says, many people don't have the incentive to bother upgrading if it works anyway.
+    
+    It was a better thing in the past, but after the year WP & PHP has had with increasing vulnerabilities discovered, the if it ain't broke don't fix it mindset seems outdated.
+
+    [50686932] InsidiousWombat (2026-11-29 11:25):
+      The maintainers are clowns. For example one of first things many installs need to do is to set it up to support X-Forwarded-For header. There are no options for it in WP. There were multiple tickets asking for it. It's about 5 lines of code ("if this header from the loadbalancer/rp IP, set host ip to this header").
+      
+      Every time they refused with "oh buh it's not RFC, no matter near every piece of software does it". For DECADE
+      
+      When it got standardised into RFC (which was DECADE ago) guess whether they implemented it? Of course not. They started whining "oh but it's from the internet header, someone configuring it wrong might let people spoof IP". Sensible defaults that user could then set up for their env ? who needs that.
+      
+      Wordpress project is a history of developer incompetency for last 23 years
+
+      [50687031] wouldbecouldbe (2026-11-29 11:39):
+        Such pristine example of classic developer being unkind know it all
+
+      [50687196] gsich (2026-11-29 12:09):
+        This is a sane approach. Your webserver can and should handle X-Forwarded-For, not some PHP application. Use apache2 with mod_remoteip and you will get the client IP in REMOTE_ADDR. If you don't do that any client can send XFF.
+
+        [50688172] InsidiousWombat (2026-11-29 14:25):
+          That's so typical old PHP developer mind of "let's have half of the app written in mod_rewrite and web server config files".
+
+          [50689127] man8alexd (2026-11-29 15:55):
+            Typical PHP developer has no information which load balancer to trust. It is not his job.
+
+          [50689155] gsich (2026-11-29 15:59):
+            It's not. mod_remoteip != mod_rewrite, stop shifting the topic. Besides that, if you have Apache (or nginx, doesn't really matter) you want mod_remoteip otherwise logs are not showing the correct IP.
+
+            [50689985] stackskipton (2026-11-29 17:19):
+              Ops here, this is difference between PHP and most other languages. All other major languages I can think of are selfhosting and extremely likely to have Ingress Proxy between them and global internet. Thus, their web server is extremely simple and they would handled X-Forwarded-For in their code.
+              
+              PHP for various reasons still ships will full blown webserver and PHP developers sometimes do screw around with their local Apache. To larger team doing DevOps, this is a path to absolute madness.
+
+          [50689290] troyvit (2026-11-29 16:14):
+            And that is so typical new PHP developer to try to jam infra tasks into the web application level and then wonder why their buggy site slows to a crawl.
+
+      [50689717] dawnerd (2026-11-29 16:54):
+        But they instead have time to fast track a feature no one needs and will cause issues when it’s turned on by default as pointed out by many Wordpress veterans. Talking about the new /random url that will randomly redirect to some content.
+        
+        There’s a lot of really poorly designed plugins that improperly use custom post types as storage and assume complex slugs are safe. Ran into one client that had a plugin that generated invoice urls. If they don’t disable this new redirect they will be exposing customer information.
+        
+        It also seemed to also apply to uploaded media last I checked. That’s one I really hope they filter out by default.
+
+      [50692946] xorcist (2026-11-29 22:21):
+        Of all the weird things with Wordpress .. why would you want to pick that one?
+        
+        Making things convenient for your particular use case but a potential security issue for many others is not a good tradeoff, and the developers' position is reasonable here.
+        
+        It is not strange that you have to tell your web server about your load balancer (as well as your certificate name, where to send logs, your application path etc.). For the vast majority of users, there's nothing more to it.
+        
+        It would be a lot more weird if applications ignored this information and parsed headers with their own logic.
+
+  [50686879] InsidiousWombat (2026-11-29 11:19):
+    >  RHEL/Ubuntu will get you updates for five to ten years
+    
+    Mate.
+    
+    MATE.
+    
+    Both RHEL AND Ubuntu just recently couldn't get kernel CVE fixed for 3 weeks while both Debian and the hackery ones like Arch did that just fine
+
+    [50687001] hdgvhicv (2026-11-29 11:34):
+      That was really weird and doesn’t reflect normal release timetables.
+
+      [50687204] justincormack (2026-11-29 12:11):
+        We arent in normal times for vulnerabilities.
+
+        [50687252] Filligree (2026-11-29 12:17):
+          What makes you think this isn’t the new normal?
+
+      [50687217] loloquwowndueo (2026-11-29 12:12):
+        Still doesn’t mean it didn’t happen or won’t happen again.
+
+      [50688695] edelbitter (2026-11-29 15:14):
+        Based on what are you judging the normal release timetables?
+        
+        I have not done proper math, but the delay between kernel tip and backports making their way into default Ubuntu binary repositories has always been like that for me. Sometimes a week early, sometimes a week later, but generally not trending down. And certainly not instilling confidence that the procedures will be ready to deal with a seriously-zomg-RCE bug without deviating from most everything that currently (generally..) prevents shipping broken binaries. (Relatedly, Ubuntu still has that two week update inhibition on Firefox - even though Firefox just reduced release cadence, lol)
+
+    [50689212] jeroenhd (2026-11-29 16:06):
+      And yet they released the PHP backports at the exact date every other distribution has.
+      
+      Ubuntu took its sweet time testing their kernels, for sure. Doing a release schedule akin to Windows is surely something their paying customers should be annoyed by. However, it's hardly the end of Ubuntu like internet forums seem to think it is.
+      
+      Hundreds of millions of servers ran vulnerable kernels for weeks and yet there has been no news of worms spreading like wildfire across the internet. Every CVE now claims to be the end of the world and it's honestly tiring to see people fall for grand claims every single time.
+
+  [50687054] EGreg (2026-11-29 11:43):
+    "You have nothing to worry about for a couple years"
+    
+    have you heard of php2shell for instance? The problem is they don't offer patches to < PHP 8.
+    
+    I think the only way that's true is if you install a proxy like https://github.com/Qbix/proxy - and even that doesn't protect you from the latest vulnerabilities discovered in e.g. PHP's backtrace for fatal errors.
+
+    [50687101] hparadiz (2026-11-29 11:52):
+      Shared host wordpress installs are hardened as if the www-data user is already compromised so even if it's hacked it can't do anything.
+
+      [50687741] sscaryterry (2026-11-29 13:32):
+        Really? :)
+
+        [50688409] vntok (2026-11-29 14:48):
+          Yes that's the absolute first thing a mutual host does.
+
+    [50688386] xav0989 (2026-11-29 14:46):
+      Pretty sure they had patches for 7.4 and some other versions for php2shell.
+
+      [50690153] sdoering (2026-11-29 17:37):
+        The php team had an official 7.4 patch, yes. That was the only 7 or older version, that got an official patch by the php team, though. But it saved my beacon that day. Because it gave me the time to first patch php and then migrate an old application onto something more reasonable (needed to rewrite it, but reduced the complexity and the number of dependencies, so a net positive in my books).
+
+    [50691256] Elidrake24 (2026-11-29 19:32):
+      I had a fully patched version of _5.6_ within a few hours of disclosure.  This thread is specifically about non-official support, it's weird to just...  ignore that.  Were you meaning to reply to a different thread on the same post?
+      
+      Oh, the post is a simple ego ad for a vibe coded mitigation that may or may not accomplish the stated goal, and may or may not introduce a fun new layer with fun new potential issues.
+
+      [50692707] EGreg (2026-11-29 21:59):
+        Well, by that same logic, your ego 5.6 patch may or may not actually work, but thanks for telling us about it?
+        
+        I’d say making a proxy to help people and giving it away under MIT license is making the situation better for them than being totally exposed. But I’m happy for you tho that you’ve been able to patch your 5.6, your skills are impressive. Or sorry that happened.
+
+    [50693185] smsm42 (2026-11-29 22:47):
+      You can get the patched EOL versions right here, for example: https://github.com/remicollet/php-src-security
+      
+      All the way down to 5.6.
+
+  [50687319] josephg (2026-11-29 12:29):
+    I’m unconvinced that this is enough in general.
+    
+    I used to maintain several npm packages. As a general rule, I followed the nodejs release schedule. When nodejs versions stopped being officially supported, I stopped supporting them in my packages too. It’s nice to be able to use modern JS features. And nodejs has long, well documented support timelines, including LTS versions.
+    
+    But it didn’t stop people filing bugs on my packages due to incompatibilities with ancient nodejs versions. One person replied back that they were using the latest version of node that was in their OS package repository. Fully 10 years old or something at that point - and already past its official EOL date. They didn’t have a reasonable path to update. And I’m not interested in supporting ancient software forever, for fun. I told them to use an old version - but it’s got known bugs.
+    
+    Unless Debian or whatever is going to mirror all of npm, I’m not sure what they expect people to do. For well maintained projects like php and node, you’re generally gonna have fewer problems using modern versions.
+    
+    https://nodejs.org/en/about/previous-releases
+
+    [50688065] cogman10 (2026-11-29 14:11):
+      Yeah, it's an issue with debian in particular.  Mainly because they have such a long release cycle and they like to lock in to major versions of software packages rather than updating them.  Currently node 20 is the latest version and the next version of Debian is due out some time next year.
+      
+      Seems like by having such long release cycles they are creating maintenance headaches for themselves.
+
+    [50689301] jeroenhd (2026-11-29 16:15):
+      I don't know how NPM deals with these things, but Composer (PHP's NPM equivalent) will loudly proclaim versions are vulnerable even if there are no upgrade paths.
+      
+      Other people's old runtimes aren't your problem as an OSS maintainer, of course. However, WordPress supports PHP 7.4 for all recent versions. Other projects and plugins might not be so generous, but whether or not this is a problem will depend on a case-by-case basis.
+      
+      Debian doesn't vendor all NPM packages, but they do vendor hundreds of them: https://pkgs.org/search/?q=node-
+
+  [50687537] madduci (2026-11-29 13:01):
+    The real.elephant in the room.is that many hosting providers offer shard hosting only for PHP code coupled with CPanel, but no other alternative, at a fair price. Heroku has been really a drop in the ocean, letting also Docker workloads
+
+[50686594] OJFord (2026-11-29 10:26):
+  How many of those are actually on the latest/recent patch release anyway? Doesn't really matter if it's EoL in Jan (in that it's not news, I mean) if they're not updating while it is supported anyway.
+
+[50686615] simonjgreen (2026-11-29 10:30):
+  My perspective: the hyper clouds and their relentless marketing campaign to persuade people they should never consider being a sysadmin, has eroded very important skills around “lower level” systems ownership. Finding a good Linux sysadmin or network admin is tough these days.
+
+[50687034] EGreg (2026-11-29 11:40):
+  Not just "EOL" but literally are unpached for php2shell and other vulnerabilities.
+  
+  That's why I made https://github.com/Qbix/proxy -- although the reactions of some people on HN have consistently been that they'd rather see these machines get pwned and turned into botnets, than install a non-official fix.
+
+[50687110] motionlessveloc (2026-11-29 11:54):
+  I have a bunch of ancient Wordpress blogs, and I never need to maintain them, because I pay hosting services to do it for me. On wordpress.com, basic hosting is free and domain mapping costs a grand total of $16/year.
+
+[50687329] patchtopic (2026-11-29 12:31):
+  we really need some kind of LTS long term PHP release, with a lifecycle in decades, it's ludicrous people make sites with a language with such a stupid "self destruct" mode designed in to it.
+
+[50687509] greatgib (2026-11-29 12:58):
+  It's really sad when you think about it. Internet is transient nowadays.
+  
+  A few decades ago you would do simple html pages, and they would live forever and can still be alive today for some old blogs.
+  
+  Now it is planned obsolescence, even for simple website or pages it will run thinks like WordPress or anything similar and the website is basically dead if not carefully upgraded every few years. 
+  Nothing will survive in 20/30 years of the current internet except maybe in a broken version in the internet archive
+
+[50688334] CivBase (2026-11-29 14:39):
+  PHP releases are supported for 4 years with no LTS releases. IMO that seems short for something so fundamental to a web server that so rarely requires new features.
+  
+  According to the chart, 22% of users are on 8.2 (about to lose support). That version would have been the latest one available less than 3 years ago.
+
+[50690829] j45 (2026-11-29 18:48):
+  This is a great opportunity.
+
+[50692139] ramijames (2026-11-29 21:06):
+  I wince when a client says that they built something in Wordpress. Not because Wordpress itself is bad, or PHP is inherently bad. The security implications of PHP + Wordpress + Plugins is just a nightmare to keep up to date. It's just not worth it.
+
+[50692927] pmlnr (2026-11-29 22:19):
+  Heh.
+  
+  A decade ago the same happened with PHP 5.2
+  
+  See https://www.rarst.net/wordpress/technical-responsibility/
