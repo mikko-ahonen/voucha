@@ -1193,3 +1193,45 @@ to cross; classifying by defining file is coarse. Call sites in the source are n
 the per-request volume is still unmeasured. The correctness risk of I2 is untouched: 1.1 percent of
 crossings carry objects, and a filter that mutates one in place and expects the caller to see it will fail
 silently whatever the cost turns out to be. And this is one bed.
+
+### What `eval` actually is on a real site
+
+`eval` is the construct that defeats a source rewrite, so its frequency decides how leaky that approach
+is. `wp/i8/evaluse.php` finds every site with the tokeniser and separates a plugin's own code from the
+libraries it vendors.
+
+| | |
+|---|---|
+| sites matched in all | 269 |
+| of those, `assert()` with an expression | 242 |
+| genuine `eval` | 27 |
+| `eval` in a plugin's own code | 1 |
+| plugins with any `eval` at all | 7 of 30 |
+
+The 242 `assert()` calls are not `eval` and should not have been counted as a risk: every one takes an
+expression, which modern PHP compiles as an ordinary call and can remove entirely with
+`zend.assertions=-1`. Only `assert('a string')` is `eval` wearing a hat, and that form has been deprecated
+since PHP 7.2. None of the 242 uses it.
+
+The 27 real ones sit in five vendored libraries and one plugin:
+
+| where | what it does | avoidable |
+|---|---|---|
+| Twig, in Elementor and MailPoet | `eval('?>' . $content)`, compiling a template | yes, Twig's file cache compiles to disk instead |
+| phpseclib, in Site Kit and UpdraftPlus | generating specialised big-integer arithmetic | yes, it has slower non-generating engines |
+| Doctrine, in MailPoet | generating proxy classes | yes, Doctrine can write proxies to files |
+| Carbon, in MailPoet | an anonymous class for a trait | no |
+| HTMLPurifier, in WPForms | reading its own configuration | no |
+| TablePress's EvalMath | evaluating a table formula | no, and it does not need to be |
+
+**The one case in a plugin's own code is the easy one.** TablePress evaluates arithmetic for spreadsheet
+formulas, `eval( '$stack->push( ' . $function_name . '( $op1 ) );' )`. What it evaluates is a maths
+expression built from its own parser, never a WordPress call, so a rewrite that mediates WordPress access
+loses nothing by not seeing inside it.
+
+**And `eval` defeats a rewrite, not a boundary.** This is the part that matters for the argument. Rewriting
+the source cannot see the string that `eval` is handed. A quarantined runtime, or checks installed in the
+VM by an extension, see it exactly as they see everything else, because the compiler compiles the string
+and the VM runs the result inside the same sandbox with the same imports and the same policy. So the
+leakiest part of the cheapest mechanism is free in the stronger one, and the measurement says the leak is
+27 sites in five libraries, three of which can be configured not to do it.
