@@ -239,6 +239,28 @@ in sixteen of them, for one plugin of twenty-seven, and has to do it again for e
 site. The scan takes seconds and the result is reusable. That is the whole argument, and it does not depend
 on the recipe being clever.
 
+## 11a. A rewrite must fail closed, which demotes it
+
+A transformation that is also an enforcement mechanism has a property worth naming before anyone relies on
+it: when the rewrite cannot mediate a construct, the code still runs, and it runs unprotected while the
+report says it is protected. That is fail-open, and it is the worst behaviour a security mechanism can
+have. The broker fails closed everywhere else, by design and by the model of section 8, and a rewrite must
+not be the exception.
+
+Failing closed at the granularity of a file is not available. A strict rule, that a file holding a
+construct the rewrite cannot follow is not emitted, would reject every plugin on the bed: 5,360 dynamic
+constructs across 28 participants and not one of them clean.
+
+Failing closed at the granularity of a call site is available, and it is what a rewrite should do. The
+construct it cannot mediate is replaced by a call that throws, so the path that reaches it fails loudly and
+every other path is protected. Nothing unmediated ever executes, and the failure arrives as an error in a
+log rather than as a silent hole.
+
+That changes what a rewrite is for. It is a way to open doors the language keeps shut, chiefly the `global`
+accessor, and it is deployable before the cut-over when nothing else is. It is not where enforcement
+belongs. Enforcement belongs where there is no gap to fall through, which is the VM or the boundary, and
+both of those see `eval` and dynamic dispatch as ordinary code.
+
 ## 12. Three axes, one of which is real
 
 A recipe's identity is PHP version, WordPress version and plugin version, which looks like a combinatorial
