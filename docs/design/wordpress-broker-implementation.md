@@ -103,6 +103,45 @@ surface. The host turns it on per site with no action by the owner.
 *Gate.* A host switches a site to enforcing with proposed grants and the site serves with nothing refused;
 the acceptance criteria of `wordpress.md` section 12 pass.
 
+## What the stages found (30 November 2026)
+
+All seven stages are built. The evidence is in `wordpress-feasibility-results.md`; this is the status.
+
+| Stage | State | What its gate showed |
+|---|---|---|
+| S1 driver core | built | 88 to 93 percent of the 232 SELECT shapes return identical rows across the day's runs, 10 of them fail; the figure moves as rules take statements out of the error column |
+| S2 schema and data | gate passed | 151 of 151 tables load with 24,292 rows on each side; `SHOW`, `DESCRIBE` and `information_schema.TABLES` answered from the catalogue |
+| S3 drop-in on PostgreSQL | gate passed | the oracle passes as it does on MariaDB, 39 requests and one order; 50 spans opened and 50 committed; nothing untranslated; the span costs 1.2 percent at the median |
+| S4 policy and database backstop | gate passed | ten roles, row-level security on the three control tables; a control write refused loudly or silently and in no case taking effect |
+| S5 migration engine | gate passed | the site migrates end to end: 96.8 percent of statements hit a verdicted shape, 151 tables with equal rows, the cut-over refused until the residue was accepted, and the rollback serves |
+| S6 bridge and processes | gate passed | the site's write and the intent commit together or not at all across a kill on either side; a payment whose answer is lost leaves one charge, resolved by the declared policy |
+| S7 operation | gate passed | the host switches the site to enforcing with proposed grants and the oracle passes with nothing refused |
+
+The broker is one class behind both drivers, so the rules are the same rules on either database; the single
+rule that genuinely differs is a method a driver overrides.
+
+A third tool came out of it, and it is the one worth keeping: `wp/s3/diffrequest.py` replays every
+statement of a traced request against MariaDB and reports the ones whose row count differs. An error count
+cannot see a statement that succeeds with the wrong answer, and the first thing this found was three tables
+that were empty on PostgreSQL because MariaDB's dump writes a binary column's bytes as themselves and
+`COPY` wants hex.
+
+Three findings changed the plan rather than filling it in.
+
+A statement that fails inside the request span aborts a PostgreSQL transaction, where MySQL leaves it
+usable, so each statement inside the span runs behind a re-used savepoint. That in turn settles a question
+the protocol left open: a failed statement need not end the span where the driver can undo it, and
+WordPress needs that rather than merely benefiting from it, because a plugin issues a statement it expects
+to fail on nearly every request.
+
+The escaping has to be MySQL's, not PostgreSQL's, because the statement is read by MySQL's lexer before it
+is translated. PostgreSQL's escaper leaves a backslash alone, the lexer then eats it, and every value
+holding a backslash is silently corrupted: serialised objects lose the markers around their private
+property names, and JSON loses its escapes.
+
+A plugin that uses `wpdb`'s connection handle instead of `wpdb` cannot be served at all; one of the bed's
+27 does, on every admin page load.
+
 ## The known obstacles, and what each costs
 
 - **The single `wp-content/db.php` slot.** A database-cache plugin, W3 Total Cache being the clear case,

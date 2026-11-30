@@ -327,3 +327,26 @@ checks before any transition runs.
 Any command whose own command line mentioned the solver satisfied the match, so a queue could wait
 forever while the host sat idle; the same trap makes a `pkill` pattern kill the shell that runs it.
 `tmp/apa-run.sh` now writes `tmp/apa/solver.pid` for the duration of a run and the queues wait on that.
+
+## The broker's driver: a regex over SQL corrupted a row (30 November 2026)
+
+The MySQL-to-PostgreSQL driver is built on WordPress's own MySQL lexer, so that detection is sound: an
+identifier is an identifier because the lexer said so. Several rules could not be expressed at the token
+level and were written as patterns over the emitted statement instead: an empty IN list, the empty string
+written into a number, arithmetic on a text column, a CASE whose branches disagree in type, a sort or
+grouping term, an alias's case.
+
+One of those rules rewrote the contents of a string literal. WordPress keeps its active plugins in one
+option, as a serialised array of file names. One of them is `w3-total-cache/w3-total-cache.php`. The rule
+for arithmetic on a text column read `3-total` inside that value as a number minus a column and rewrote it,
+and the option was written back changed. Two plugins then disappeared from the site, WooCommerce among
+them, and the next gate run showed a storefront a third smaller and a REST index an eighth of its size.
+
+The gate caught it because the page sizes were in the report. Nothing in the statement-level numbers moved:
+untranslated stayed at zero and PostgreSQL's error count stayed at zero, because the corrupted statement is
+valid SQL. A test that only counts errors would have passed.
+
+The fix is to put the literals aside before any pattern runs: each literal is replaced by a literal of
+digits, the rules run on the shape that remains, and the values go back afterwards. The empty string is left
+in place, because one rule is about exactly that. The lesson is the one the design already states for the
+lexer and then quietly broke in the post-passes: a value is not SQL, and only the lexer knows where one ends.

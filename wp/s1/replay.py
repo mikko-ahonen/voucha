@@ -57,11 +57,27 @@ for (sh, c), pg_sql in zip(cands, translated):
              else 'other: ' + msg.split('ERROR:')[-1].strip()[:44])
         v['pg error'] += 1; reasons[k] += 1; examples.setdefault(k, sh[:80]); continue
     a, b = norm(rm.stdout), norm(rp.stdout)
-    if sorted(map(str, a)) == sorted(map(str, b)): v['same'] += 1
-    else: v['different rows'] += 1; reasons['different rows'] += 1; examples.setdefault('different rows', sh[:80])
+    if sorted(map(str, a)) == sorted(map(str, b)):
+        v['same'] += 1
+        continue
+    # A shape can differ because the translation is wrong, or because the answer moved. The MariaDB copy
+    # keeps serving traffic while the PostgreSQL copy is a snapshot, so a query about scheduled actions or
+    # recent orders differs by time. Ask MariaDB the same question again: if its own answer has changed,
+    # the comparison is not about the translation.
+    again = subprocess.run(MC + [c['example']], capture_output=True, text=True)
+    if not again.returncode and norm(again.stdout) != a:
+        v['answer moved'] += 1
+        reasons["the site's own answer changed between the two runs"] += 1
+        examples.setdefault("the site's own answer changed between the two runs", sh[:80])
+        continue
+    v['different rows'] += 1
+    reasons['different rows'] += 1
+    examples.setdefault('different rows', sh[:80])
 tot = sum(v.values())
 print(f"S1 gate: {tot} SELECT shapes through the lexer-driven translator")
 for k, n in v.most_common(): print(f"  {k:<18}{n:>5}  {100*n/tot:>5.1f}%")
-print(f"  agreement: {100*v['same']/tot:.1f}%")
+comparable = tot - v['answer moved']
+print(f"  agreement: {100*v['same']/tot:.1f}% of all shapes, "
+      f"{100*v['same']/comparable:.1f}% of the {comparable} whose answer held still")
 print("residue by reason:")
 for k, n in reasons.most_common(): print(f"  {n:>4}  {k}" + (f"   e.g. {examples[k][:60]}" if k in examples else ''))

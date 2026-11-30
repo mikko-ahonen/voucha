@@ -1,6 +1,11 @@
 # WordPress broker: feasibility results
 
-*Started 30 November 2026 on branch `wp/feasibility`. One section per experiment of `tmp/wordpress-feasibility-plan.md`, written when the experiment ends. The scripts and tests are under `wp/`.*
+*Started 30 November 2026 on branch `wp/feasibility`, continued on `wip/fallback-history`. One section per
+experiment, written when the experiment ends; the sections are in the order they were run, so the later
+ones correct the earlier ones rather than replacing them. The scripts and tests are under `wp/`, one
+directory per experiment or stage, and `wp/run-stages.sh` runs the stage gates in order. The plans are
+`wordpress-broker-implementation.md` for the broker's seven stages and `wordpress-php-isolation-plan.md`
+for the six isolation experiments; the design is `wordpress.md`.*
 
 ## The test bed, and how it differs from the plan
 
@@ -446,3 +451,455 @@ The rules it implements: backticked identifiers to lower-case quoted, `LIKE` to 
 **Two gaps closed, and the gate caught both regressions I introduced closing them.** MySQL's column defaults were being dropped, so `user_url NOT NULL DEFAULT ''` became `NOT NULL` with no default and an insert that omits the column succeeded on MySQL and failed on PostgreSQL; that was the S4 test's failure, now fixed. Carrying the defaults then broke 78 tables, because a zero-date default is invalid in PostgreSQL and had to be rewritten the way the stored data is. Eight further tables failed because a `binary` column's MySQL default is an escaped-NUL string that is not a `bytea` literal, so those defaults are dropped, which is safe since every insert supplies the column. The loader now names the tables that fail to create, so a regression of this kind cannot hide again.
 
 **NUL bytes no longer cost rows.** PHP serialises protected and private property names with a NUL, which PostgreSQL's text type refuses, and the loader used to drop those rows and break parity. They are now escaped to a reversible sentinel, which the driver must reverse on read or PHP's `unserialize` will not see the names it wrote. That pairing is a requirement on the driver, recorded here because the loader alone cannot keep it.
+
+
+**S2's gate, reached on 30 November 2026.** All 151 tables load, with 24,292 rows on each side: exact
+parity, table by table. Getting there took two faults in the copy, both silent rather than loud, and they
+are described under the differential tool below. The migration engine now counts the rows per table and
+refuses a cut-over on a mismatch, because a table that fails to copy is read by the site as empty.
+## I5: what isolation buys that the broker does not (30 November 2026)
+
+Two test plugins, in the running bed as mu-plugins: `wp/i5/bed-alpha.php` holds its own state the way a real
+plugin does, and `wp/i5/bed-beta.php` reaches it. Alpha keeps a configuration array, a credential for its own
+service, a filter it publishes so its own integrations can adjust its number, and a transport function
+declared behind `function_exists`, which is WordPress's own idiom. The runner (`wp/i5/run.sh`) plays two
+rounds, because for one of the four classes the winner is load order.
+
+| Interference class | What beta achieved | The broker sees it | A per-hook boundary (I3) | One runtime per plugin (I4) |
+|---|---|---|---|---|
+| Reading another participant's configuration | read alpha's mode and endpoint | no | no | yes |
+| Altering another participant's values on its own filter | alpha asked for 110, used 1 | no | yes | yes |
+| Shadowing a function another participant calls | alpha's call went through beta, with alpha's credential | no | no | yes |
+| Reading a credential another participant holds | read the private static through reflection | no | no | yes |
+
+All four worked. Both rounds issued **zero database statements** from either test plugin, against 228
+statements in the request, which is the finding stated plainly: the broker refuses writes, and none of this
+is a write. The function shadowing is the one that depends on load order. Loaded second, beta found the name
+taken and alpha's own transport ran. Loaded first, beta owned the name, and alpha handed it the endpoint and
+the credential without noticing. Nothing in WordPress decides that order on purpose.
+
+What this means for the architecture. The catalogue is not thin, so isolation does close a real gap, and the
+gap is about reading and about identity rather than about writing. But three of the four classes need the
+runtime boundary of I4, whose own cost was never measured, and the per-hook boundary of I3 that would stop
+the second class is already dead on volume (I1: 22,443 cross-participant calls a request). So the honest
+reading is that the broker and memory isolation address different threats, and the inward extension that
+remains available is I6's out-of-band boundary, not the hook.
+
+A point about the threat this describes. Each class is one plugin reading or altering another plugin's own
+state inside one PHP process, which is ordinary PHP and needs no technique worth naming. It is in the design
+already, in section 8.3: code running as the site's user is outside the claim. I5 makes the boundary of that
+sentence concrete rather than widening it.
+
+## S3: WordPress served from PostgreSQL through the driver (30 November 2026)
+
+The drop-in points at the driver (`wp/s3/db-pg.php`, a `wpdb` subclass) and the site runs on the embedded
+PostgreSQL copy. The gate is the traffic oracle's own verdict, nothing untranslated, and a four-byte
+character surviving the round trip (`wp/s3/run.sh`).
+
+Where it started and where it ended, by the count of statements PostgreSQL refused and the pages that
+served. The first five rows are the translator alone; the last two add the broker, which holds the whole
+request in one transaction and so makes every refused statement cost more.
+
+| After | PostgreSQL errors | Pages |
+|---|---|---|
+| S1 and S2 as committed | 175 | all four 500 |
+| ON CONFLICT, session SET, implicit defaults | 15 | all four 500 |
+| DDL types, hex literals, CASE types, UNIX_TIMESTAMP | 4 | storefront and shop 200 |
+| the escaper surviving NUL and non-UTF-8 bytes | 3 | three of four 200 |
+| the column case restored, bytea decoded on read | 0 | all four 200 |
+| the broker's protocol turned on, with the span | 80 | all four 200 |
+| the savepoint per statement, the top-level FROM | 30 | all four 200 |
+| the repair's FROM scan, rolled back after a failed repair | 12 | all four 200 |
+| the escaping done for MySQL's lexer, a contained failure keeping the span | 38, all contained | all four 200, and the checkout completes |
+
+The driver's emulation behaviours, each found by a page that failed rather than by reading the manual:
+
+1. **The version string is an interface.** MailPoet hands `db_server_info()` to Doctrine, which requires
+   `major.minor.patch` and dies otherwise. The driver reports a MySQL version; the real server is named in
+   the broker's own status.
+2. **The case of a result column is part of the answer.** MySQL matches an identifier without regard to case
+   and returns the name the table declares; PostgreSQL folds an unquoted identifier to lower case. A plugin
+   reads `$row->comment_ID` by name, so a lower-cased key is not cosmetic: the property is missing and the
+   plugin reads null. WordPress's comment threading then called a method on it and the page was a fatal
+   error. The driver restores the case from a map of the 63 columns whose MySQL name is not lower case,
+   using the table the result itself reports, so two tables may hold the same name in different cases.
+3. **An output alias keeps the case the statement wrote**, and every reference to it follows, because the
+   caller reads the alias back by name. A table alias does not: columns are qualified by it inside the
+   statement, and quoting it would break them.
+4. **A blob column returns bytes, not text.** PostgreSQL hands back the `\x..` representation of a bytea.
+   Wordfence keeps a counter in such a column and adds one to what it read, which in PHP 8 is a fatal error
+   rather than a wrong answer. The driver decodes every bytea field on read.
+5. **A value that is not valid UTF-8 is written as bytes**, in the `\x..` form the loader's binary columns
+   take, because PostgreSQL's escaper refuses the value outright and the alternative is a dead request.
+6. **The empty string written into a number becomes zero**, which is MySQL's coercion outside strict mode,
+   and which a blank form field relies on.
+7. **An empty IN list** is refused by both databases, so it is a symptom of an earlier difference rather
+   than a dialect gap. `IN (NULL)` matches nothing, which is what the caller's empty set meant.
+8. **SHOW and DESCRIBE are answered from the catalogue**, with MySQL's column names, because dbDelta reads
+   the columns and the indexes of a table before altering it and a plugin asks whether its own table exists
+   before creating it. Without them a plugin creates a table that is already there.
+9. **A plugin's own DDL** carries MySQL types, `AUTO_INCREMENT`, inline keys and table options. Types are
+   mapped, the identity column becomes `GENERATED BY DEFAULT AS IDENTITY`, `UNIQUE KEY` becomes a
+   constraint, and plain indexes are dropped with a note, because PostgreSQL wants them separately.
+   `ALTER TABLE ... ADD INDEX` becomes `CREATE INDEX`.
+10. **AES_ENCRYPT needs pgcrypto**, and carries a migration consequence worth stating: MySQL folds a key of
+    any length into 128 bits in its own way, so a value MySQL encrypted cannot be decrypted here. A site
+    with an encrypted column must re-encrypt it at migration. The differential verdict shows such a shape
+    as different, which is the right answer rather than a silent one.
+11. **`CONVERT_TZ` and `@@time_zone`** are what a plugin uses to read a stored UTC value in the server's
+    zone. The variable becomes `current_setting('TimeZone')` and the conversion becomes nested `timezone()`
+    calls; other system variables become null rather than a failed statement.
+12. **A JOIN with no ON** is a cross join in MySQL's reading, with the condition in the WHERE clause.
+13. **MySQL's loose GROUP BY** is repaired only after PostgreSQL has refused the statement. PostgreSQL
+    accepts an ungrouped column when it depends on a grouped key, and aggregating it unconditionally
+    changed three shapes that were already identical. With the refusal in hand, the driver aggregates the
+    ungrouped columns and retries once.
+14. **MySQL's date arithmetic** writes an interval without quotes, which PostgreSQL will not parse:
+    `DATE_SUB(NOW(), INTERVAL 7 DAY)` becomes `now() - interval '7 day'`.
+15. **`information_schema.TABLES`** is answered from the catalogue, with MySQL's column names and MySQL's
+    meaning: `TABLE_SCHEMA` reports the database, because that is what MySQL puts there and what a plugin
+    compares against. The substitution happens after the emitter, because what it inserts is PostgreSQL and
+    the lexer reads MySQL, where a double-quoted name is a string and `::` is two colons.
+16. **`FOUND_ROWS()` is driver state.** MySQL answers it from the server's memory of the preceding query;
+    the driver takes the count when the query with `SQL_CALC_FOUND_ROWS` runs and hands it back.
+
+**The gate now separates a wrong translation from a moved answer.** A shape whose rows differ can differ
+for two reasons, and only one of them is the driver's fault. The MariaDB copy keeps serving traffic while
+the PostgreSQL copy is a snapshot, so a query about scheduled actions or recent orders differs by time. The
+replay therefore asks MariaDB the same question a second time, after the PostgreSQL run: if the site's own
+answer has changed, the shape is counted as moved rather than as different.
+
+That test caught nothing, which is itself the finding. None of the sixteen differing shapes changed within
+the seconds between the two MariaDB queries, so the drift is not second-by-second; it is the hours between
+when the PostgreSQL copy was loaded and when the comparison ran, during which the oracle kept placing
+orders and the action scheduler kept working. The cure is not a cleverer comparison. It is to reload the
+copy immediately before the verdict, which is what a real cut-over does by quiescing the site, and what
+`migrate.py verdict --fresh` now does for S5. The S1 gate's figure is reported without that reload, so it
+is a floor rather than the driver's true agreement.
+
+**On the agreement figure, and why it falls as the driver improves.** The translator's agreement on the 232
+SELECT shapes moved between 88 and 93 percent across the day's runs, and not in one direction. Each new
+rule takes statements out of the error column, and some of them land in "different rows" rather than in
+"identical". Two causes, both worth separating from a translation fault. MySQL without its time-zone tables
+returns null from `CONVERT_TZ` where the driver returns a time. And the replay compares a live MariaDB
+against a PostgreSQL copy taken earlier, so a query about scheduled actions or recent orders differs by
+time rather than by dialect. The verdict should show both rather than hide them; what it must not show is a
+statement that fails.
+
+**The gate, as it now stands.** The traffic oracle passes on PostgreSQL exactly as it does on MariaDB: 39
+requests, no failures, one order in status processing with an emptied cart. Fifty request spans opened and
+fifty committed, none rolled back and no statement refused. A four-byte character survives the round trip.
+Nothing was untranslated.
+
+Thirty-eight statements still fail and every one of them is contained by its savepoint, so the request
+carries on and the span commits. Twenty-five are Elementor creating a table it already has, once per REST
+request, which is the plugin's own idempotent pattern meeting a database that reports it as an error. Six
+are the DISTINCT and ORDER BY shape the wrapper does not cover, and the rest need a column's type.
+
+Five of them were the broker's own fault and are fixed. The per-statement savepoint and the protocol's
+savepoints share one stack, and PostgreSQL discards every savepoint established after the one released, so
+releasing the per-statement savepoint destroyed a participant's savepoint underneath it and the protocol's
+rollback then found nothing. The protocol's own statements are no longer wrapped, and the per-statement
+savepoint is released only when it was taken at the same nesting level.
+
+The span's cost, on the same page with the protocol off and on:
+
+| | median page time |
+|---|---|
+| span off | 1.280 s |
+| span and the protocol on | 1.295 s |
+
+That is 1.2 percent, against the design's twenty percent target, and it is measured on a page issuing
+roughly six hundred statements with a savepoint round trip added to each one inside the span. The bed runs
+one request at a time on a local socket, so the figure is a floor; the point it settles is that the
+savepoint is not the problem.
+
+**The cart, and the two bugs behind it.** For most of the day the checkout failed on PostgreSQL with an
+empty cart, while every statement of the request succeeded and none answered differently from MariaDB. The
+cart probe (`wp/s3/cart-probe.php`) showed the cart loader finding no `cart` key in the session at all, and
+the session row in the database held one. Two faults, one on each side of the write.
+
+The first is the escaping. `_real_escape` escaped for PostgreSQL, and the statement it produces is read by
+MySQL's lexer before it is translated. The lexer unescapes the literal, so a lone backslash in a value is
+eaten and never reaches PostgreSQL. PHP serialises a private property with NUL markers around its name, the
+driver replaces each NUL with a stand-in that contains backslashes, and the lexer ate them: the stored text
+declared a string length that no longer matched, `unserialize` returned false, and the session was empty.
+The same fault silently corrupts every value holding a backslash, JSON among them. The escaping is now
+MySQL's, because MySQL's lexer is what reads it: the stand-in goes in first, then every backslash is
+doubled, then the quotes.
+
+The second is the protocol, and it is the more interesting one. Elementor runs `CREATE TABLE wp_e_events`
+on every REST request; the table exists, so the statement fails. On MySQL rule 5 refuses DDL inside the
+span and the span survives. On PostgreSQL the rule is relaxed, so the statement ran, failed, and the
+broker's rule 7 marked the span failed, which rolled back the whole request including the cart. The fix is
+a decision the design now records: where the driver runs each statement behind a savepoint of its own, a
+failed statement is already undone and the rest of the request is sound, so the span may still commit.
+WordPress needs that. A plugin issues a statement it expects to fail on nearly every request, and ending
+the request over it would lose the visitor's cart.
+
+One plugin of the 27 cannot run on the driver at all. All-in-One WP
+Migration reaches into `$wpdb->dbh` and calls `mysqli_real_query` on it directly, on every admin page load,
+and no translation can serve that: the handle is a PostgreSQL connection. The plugin was deactivated for the
+gate, which is the honest outcome and a residue item for the per-site migration rather than a bug in the
+driver. The same plugin fails the same way on the SQLite driver.
+
+## S5: the migration engine, as an operator drives it (30 November 2026)
+
+`wp/s5/migrate.py` is the per-site workflow, in resumable steps, with the state in one JSON file so a
+migration can stop and pick up where it left off, and so the record of what the operator approved travels
+with the site:
+
+```
+migrate.py status / capture / classify / verdict [--sample N] / residue [--accept '<reason>']
+          / coverage / cutover [--confirm] / rollback
+```
+
+The steps are the loop the earlier experiments established, with four things added that the loop did not
+have. The first is the operator's decision, recorded: `cutover` refuses while a residue kind is unaccepted, and
+`residue --accept <kind> --because '<reason>'` is how a kind becomes acceptable, with the reason kept beside
+it.
+
+The second is the rollback. The cut-over loads the data, installs the driver and then checks that the site
+serves its three pages; if it does not, the cut-over undoes itself and the site is back on MariaDB. A
+migration that cannot be rolled back is not a migration a host would run on a customer's site.
+
+The third is the row count. A table that fails to copy is silent: the site reads it as empty rather than as
+an error, which is how three tables went unnoticed for most of a day. `migrate.py parity` counts the rows
+per table on both sides, and the cut-over refuses on a mismatch.
+
+**The gate, run end to end on the bed.** Capture, classify, verdict, residue, coverage, parity, cut-over,
+rollback, in that order, by `wp/s5/run.sh`:
+
+| Step | Result |
+|---|---|
+| classify | 250 shapes, 247 parse, 3 do not; 62 unchanged, 121 to check, 43 needing an emulation, 21 a direct rewrite |
+| verdict | 91.7 percent of the 193 comparable shapes return identical rows; four residue kinds |
+| residue | three kinds accepted with a reason recorded, one left open |
+| coverage | 33,122 of 34,232 statements hit a shape with a verdict: 96.8 percent |
+| parity | 151 tables, every one with the same number of rows on both sides |
+| cut-over | refused while the fourth residue kind was unaccepted, then carried out on the operator's confirmation |
+| rollback | back to MariaDB, serving |
+
+The refusal is the part worth keeping. A migration tool that cuts over while something is unexplained is a
+tool that loses a customer's data once and is never used again.
+
+The fourth is `verdict --fresh`, which reloads the copy before the comparison. A verdict is a comparison,
+so both sides must hold the same data; the MariaDB copy keeps serving while the PostgreSQL copy ages, and a
+shape over a table the traffic writes then differs by the clock rather than by the dialect. A real
+cut-over quiesces the site, and this is the same thing.
+
+## S6: the bridge in the request path (30 November 2026)
+
+`wp/s6/bed-bridge.php` is the plugin surface: `bed_intent( $spec, $args, $key )` records an outbound call
+as one statement inside whatever transaction the request already holds, in the kernel's own inbox. The
+site's write and the intent share a fate, so nothing is dispatched for a request that rolled back and
+nothing is lost for one that committed. `wp/s6/pay.py` is a payment service that makes the charge and then
+loses the answer, which is the hard case rather than the easy one, and a dispatcher that reads the intent
+after the commit and resolves an unknown outcome by the declared policy instead of guessing.
+
+E8 proved the kernel joins the broker's transaction at the SQL level, with kill points on either side of
+the commit. What S6 adds is the request path: the kill happens inside a live HTTP request, and the span is
+the transaction the drop-in opened for that request.
+
+The other half of the stage is the scheduled work. WordPress has no scheduler: it looks for due events on a
+visitor's request and spawns a loopback request to run them. A visitor therefore pays for the site's
+maintenance, and a site with no visitors never runs it. With `BED_CRON_EXTERNAL` set, the bridge defines
+`DISABLE_WP_CRON` and the page load spawns nothing; `wp/s6/cron.sh` is the runtime's side, one pass over the
+due events on a timer, recording what was due and what ran.
+
+What S6 does not include is a definition for the order. Recording an intent needs no definition, and the
+scheduled work needs none either, but turning a WooCommerce order into a hierarchical state machine means
+deciding the order's states and its transitions, which is design work rather than wiring. It belongs with
+section 10 of the design and is not started.
+
+The payment case, which is the half of S6's gate that decides whether the protocol is worth anything:
+
+```
+the request recorded the intent: http 200, site rows 1, intents 1
+  no answer (TimeoutError); the state is unknown, resolving by policy
+  the query answered on attempt 1: charged, 1 charge(s)
+dispatched 3 of 3 intents
+charges by key: 1 each
+calls by key:   2 each
+```
+
+The service makes the charge and then loses the answer, which is the case the protocol is for: not a failure
+and not a success, but an unknown. The dispatcher does not retry blindly. It records the state as unknown,
+queries the service with the same idempotency key, and gets back what the service knows. Two calls, one
+charge, for every key.
+
+The three atomicity cases, each with the span open and the kill inside a live request:
+
+| Case | Site rows | Intents |
+|---|---|---|
+| no kill | 1 | 1 |
+| killed between the site write and the intent | 0 | 0 |
+| killed after the intent, before the commit | 0 | 0 |
+
+The site's write and the intent commit together or not at all, which is E8's result now reached through
+HTTP rather than through a Clojure test.
+
+The kill cases needed a correction worth recording. They first used `exit()` inside the request, and all
+three cases committed: `exit()` runs PHP's shutdown functions, and one of those is the span's own commit, so
+the request ended tidily and the test proved nothing. A crashed worker does not run shutdown functions. The
+kill is now `posix_kill( getmypid(), SIGKILL )`, which leaves the transaction open and the connection
+dropped, and PostgreSQL rolls it back.
+
+## S7: the host's workflow (30 November 2026)
+
+`wp/s7/bed-ops.php` is the WP-CLI surface, which is the only thing the host touches: `wp bed status` for
+the broker's state, `wp bed propose` to turn a capture into a policy for review, `wp bed refusals` for what
+was refused, and `wp bed mode_help` for the two environment settings that separate learning from enforcing.
+No grant for a control write is ever proposed: those go to core, and an operator who wants a plugin named
+adds it by hand. `wp/s7/run.sh` plays the whole sequence a host would run, from learning to enforcing, with
+the traffic oracle over both.
+
+The sequence a host would run, in one script, with the traffic oracle over both modes:
+
+| Step | Result |
+|---|---|
+| learning mode, the oracle | 39 requests, 0 failures, 1 order, 14,801 statements captured, 0 refusals |
+| the proposal from that capture | 27 participants, 12 with write grants, control grants to core alone |
+| `wp bed status` | mode, drop-in, policy size, control grants, the refusal log |
+| enforcing mode, the same oracle | 39 requests, 0 failures, 1 order, **0 statements refused** |
+
+That is the stage's gate: a host switches a site to enforcing mode with proposed grants and the site serves,
+with no action by the owner. The proposal never grants a control write, so the twelve participants that
+write get their own tables and row scopes and nothing else, and core keeps the control grants.
+
+## One broker, two databases (30 November 2026)
+
+A problem found while wiring S6: the PostgreSQL driver of S3 was only a translator. It subclassed `wpdb`
+directly, so the attribution, the transaction protocol, the policy check and the capture, all of which live
+in the MySQL drop-in, were absent. S3's gate measured translation and nothing else, and S6's atomicity
+cases would have been meaningless, because there was no span to be atomic about.
+
+The broker is now one class, `wp/e2/class-bed-attribution-db.php`, and each driver is a subclass that
+overrides one method:
+
+```
+Bed_Attribution_DB::query()   attribution, the protocol, the policy, the capture, the tag
+      -> execute( $sql )      the database, and nothing else
+Bed_Attribution_DB::execute() MySQL, through wpdb
+Bed_PG_DB::execute()          translate, then PostgreSQL
+```
+
+Two consequences. The rules the PostgreSQL driver enforces are the same rules, not a second copy that
+drifts. And the one rule that genuinely differs between the databases is now a decision a driver makes:
+`ddl_in_span_allowed()` is false on MySQL, where DDL commits the open transaction and so ends the span
+without anyone asking, and true on PostgreSQL, where DDL is transactional. That is the relaxation the
+implementation plan predicted for S3, in one line rather than in prose.
+
+It also exposed a smaller bug. The broker tags every statement with a trailing comment naming the
+participants, and several of the translator's rules read the statement to its end, so with the tag present
+the SHOW emulation stopped matching and dbDelta would have been told nothing. The tag is now taken off
+before translation and put back after.
+
+## A statement that fails takes the transaction with it (30 November 2026)
+
+Found while running S6's gate, and the sharpest difference between the two databases so far. MySQL leaves a
+transaction usable after a statement fails. PostgreSQL does not: the transaction is aborted, and every
+statement after it is refused until the transaction ends. WordPress relies on MySQL's behaviour. A plugin
+issues a statement it expects to fail, reads the error and carries on; `dbDelta` does it by design.
+
+Under the request span this is fatal rather than inconvenient. One failed statement early in a page load
+would turn the rest of that page into a hundred refused statements and a rolled-back span, whatever the
+statement was about.
+
+The driver therefore runs each statement inside the span behind a savepoint of its own, re-used rather than
+accumulated: `RELEASE SAVEPOINT bed_stmt; SAVEPOINT bed_stmt; <statement>` goes out in one round trip, and
+on failure the driver rolls back to that savepoint, so the failure costs that statement and nothing else.
+Re-use matters: a savepoint per statement, kept, would leave hundreds of open subtransactions on a page
+view, and PostgreSQL's performance falls off past sixty-four of them.
+
+This is a cost the request span pays only on PostgreSQL, and it belongs in the overhead measurement rather
+than in a footnote.
+
+## I6: how much runs only out of band, and what a boundary there costs (30 November 2026)
+
+The render path's hook traffic killed the per-hook boundary (I1). I6 asks the narrower question the plan
+expects to be the likely answer: is there enough code that runs *only* out of band, where the interface is a
+request or a scheduled argument in and a response or a side effect out, for a boundary drawn there to be
+worth its cost? The drop-in now tags each captured statement with the context it ran in, and
+`wp/i6/run.sh` drives the render path, the admin, the REST routes, admin-ajax, cron and WP-CLI.
+
+| Context | Requests | Statements |
+|---|---|---|
+| admin | 17 | 4,718 |
+| render | 15 | 3,936 |
+| rest | 5 | 1,451 |
+| ajax | 4 | 1,177 |
+| cli | 3 | 837 |
+| cron | 3 | 742 |
+| login | 2 | 569 |
+
+Out of band means cron, REST, admin-ajax and the command line. The admin is counted beside them, not among
+them, because an administrator's page is interactive and its latency is visible.
+
+Per participant, the share of its statement shapes that appear in no render request:
+
+| Participant | Shapes | Only out of band | Share | Statements out of band |
+|---|---|---|---|---|
+| woocommerce | 48 | 10 | 21% | 36% |
+| theme:storefront | 26 | 0 | 0% | 16% |
+| core | 21 | 1 | 5% | 19% |
+| wordfence | 16 | 0 | 0% | 29% |
+| mailpoet | 13 | 0 | 0% | 31% |
+| paid-memberships-pro | 12 | 1 | 8% | 30% |
+| elementor | 9 | 1 | 11% | 33% |
+| contact-form-7 | 7 | 7 | 100% | 100% |
+| wp-mail-smtp | 6 | 5 | 83% | 31% |
+| wordpress-seo | 4 | 0 | 0% | 34% |
+| tablepress | 3 | 0 | 0% | 29% |
+| wpforms-lite | 3 | 0 | 0% | 31% |
+
+Across these, **25 of 168 shapes (15 percent) appear only out of band**, 32 (19 percent) only out of band or
+in the admin. Two plugins of twelve have most of their shapes out of band, and both are small: Contact Form
+7 issues 13 statements in the whole run, and WP Mail SMTP 74.
+
+The boundary's cost, measured as one fresh PHP process loading WordPress with the bed's 27 plugins:
+
+```
+median 2,893 ms over 5 runs (min 2,868, max 3,001)
+```
+
+That is a cold process, and a pool of warm runtimes is the obvious mitigation, which was not measured. Even
+so the shape of the answer is clear. A boundary around out-of-band execution would isolate about a sixth of
+the statement shapes, most of them belonging to two small plugins, while the plugins that do the work on a
+commerce site keep nearly all of their shapes in the render path where the boundary cannot go.
+
+**The verdict on isolation, across I1, I2, I5 and I6.** The per-hook boundary is dead on volume. The
+interference that memory isolation would stop is real and the broker cannot see it, but three of its four
+classes need the capability model of I4, whose cost is unmeasured. And the partial boundary that was the
+plan's likely answer covers a sixth of the code at seconds per crossing, cold. The architecture's inward
+extension is therefore not a process boundary at all for now; the isolation delivered stays the database
+confinement of the design's section 8, with the existing means around PHP beside it. The plan was written to
+be able to fail, and on its own evidence this is what failing looks like.
+
+## The tool that finds a statement which answered differently (30 November 2026)
+
+A statement that fails is easy to find: PostgreSQL says so and the driver logs it. A statement that succeeds
+and returns the wrong answer is the dangerous one, and nothing in the gate was looking for it.
+`wp/s3/diffrequest.py` reads the driver's trace, which records every statement of a request with the MySQL
+form, the PostgreSQL form and the rows PostgreSQL returned, and replays each one against MariaDB. Both sides
+are counted by the database, with `SELECT COUNT(*) FROM (<statement>)`, because a post's content holds
+newlines and counting lines of output turns one row into seventy-three.
+
+Run over a cart request on PostgreSQL, 225 statements compared, it found the class of bug the error count
+could never show: **three tables were empty on PostgreSQL**, so Wordfence's settings read as absent rather
+than as an error. The loader had reported them, as `copy failed`, and the reason is worth stating. MariaDB's
+dump writes a binary column's bytes as themselves; `COPY` in text format wants PostgreSQL's hex escape, so
+the whole table was refused and the site saw an empty table. The loader now re-encodes a binary column as
+hex, undoing MariaDB's own escaping first.
+
+Doing that exposed a second fault in the same place. A dumped value that holds a newline is written as a
+backslash and a real newline, so a row can span several lines, and splitting the dump on the newline alone
+cuts a row in half. Wordfence's configuration holds such a value, a list of ignored 404 paths one per line.
+The loader now joins a line that ends in an odd number of backslashes with the one after it. Tables loaded
+went from 148 of 151 to 150, and the last one is this row.
+
+The same run also showed what the cart failure is *not*: among the compared statements, none of the cart's
+own queries answered differently, and no statement of that request failed. The cart's item is in the
+session row, the row is written, the span commits, the next request reads the row back, and WooCommerce
+still reports an empty cart. The cause is therefore above SQL, and finding it needs the cart's own hooks
+instrumented rather than the statements. That is the one gap left in S3's gate.

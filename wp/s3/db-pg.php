@@ -1,0 +1,295 @@
+<?php
+/**
+ * S3: the drop-in on PostgreSQL. A wpdb driver that keeps WordPress sending MySQL and runs it on
+ * PostgreSQL through the S1 translator, so the application's code does not change.
+ *
+ * What it must reconcile, beyond translating the statement:
+ *   - the insert id, which MySQL reports from the connection and PostgreSQL reports per sequence;
+ *   - the row and affected-row counts, which wpdb reads from driver fields;
+ *   - the NUL sentinel the loader writes in place of a byte PostgreSQL's text type refuses, reversed here
+ *     so PHP's unserialize sees the property names it wrote (S2);
+ *   - escaping, which is the connection's job and not sprintf's.
+ *
+ * Installed as wp-content/db.php with BED_PG=1 and BED_PG_DSN set. This is a first increment: it serves
+ * reads and ordinary writes, and reports what it cannot translate rather than failing silently.
+ */
+defined( 'ABSPATH' ) || exit;
+
+// the policy check and the broker, the same ones the MySQL drop-in loads
+if ( file_exists( WP_CONTENT_DIR . '/bed-policy.php' ) ) require_once WP_CONTENT_DIR . '/bed-policy.php';
+require_once ( file_exists( WP_CONTENT_DIR . '/class-bed-attribution-db.php' )
+    ? WP_CONTENT_DIR . '/class-bed-attribution-db.php'
+    : '/src/wp/e2/class-bed-attribution-db.php' );
+require_once ABSPATH . WPINC . '/class-wpdb.php';
+
+$bed_sdi = getenv( 'BED_SDI' ) ?: '/src/tmp/wpbed/sqlite-di/sqlite-database-integration';
+foreach ( [ 'parser/class-wp-parser-token.php','parser/class-wp-parser-grammar.php','parser/class-wp-parser-node.php','parser/class-wp-parser.php',
+            'mysql/class-wp-mysql-token.php','mysql/class-wp-mysql-lexer.php','mysql/class-wp-mysql-parser.php' ] as $f ) {
+    require_once "$bed_sdi/wp-includes/database/$f";
+}
+require_once '/src/wp/s1/class-bed-pg-translator.php';
+
+class Bed_PG_DB extends Bed_Attribution_DB {
+    /** @var resource|null */ private $pg;
+    public static $untranslated = 0;
+    public static $pg_errors = 0;
+    private const NUL_SENTINEL = '\x01NUL\x01';
+    /** The MySQL case of every column whose name is not lower case, from the schema dump. */
+    private static $case = [];
+
+    public function db_connect( $allow_bail = true ) {
+        $dsn = getenv( 'BED_PG_DSN' ) ?: 'host=127.0.0.1 port=5433 dbname=wordpress user=postgres';
+        $this->pg = @pg_connect( $dsn );
+        if ( ! $this->pg ) { if ( $allow_bail ) wp_die( 'bed: cannot connect to PostgreSQL' ); return false; }
+        $this->has_connected = true;
+        $this->ready = true;
+        $this->set_charset( null );
+        if ( $schema = getenv( 'BED_PG_SCHEMA' ) ) {
+            $j = json_decode( (string) file_get_contents( $schema ), true );
+            if ( is_array( $j ) ) {
+                Bed_PG_Translator::$schema = $j;
+                self::$case = array_filter( $j, fn( $k ) => str_starts_with( $k, '@case:' ), ARRAY_FILTER_USE_KEY );
+            }
+        }
+        return true;
+    }
+    public function set_charset( $dbh, $charset = null, $collate = null ) { /* PostgreSQL is UTF8 here */ }
+    public function set_sql_mode( $modes = array() ) { /* no equivalent */ }
+    public function select( $db, $dbh = null ) { /* the dsn names the database */ }
+    public function has_cap( $db_cap ) {
+        return in_array( strtolower( $db_cap ), [ 'collation', 'group_concat', 'subqueries', 'set_charset', 'utf8mb4' ], true );
+    }
+    public function db_version() { return '8.0.0'; }   // what WordPress's checks expect to see
+    /**
+     * A MySQL version string, because plugins parse this one rather than read it. MailPoet hands it to
+     * Doctrine, which requires major.minor.patch and dies on anything else. The real server is named in
+     * the broker's own status, not here.
+     */
+    public function db_server_info() { return '8.0.0'; }
+    /**
+     * Escape a value for a literal. Two values MySQL accepts make PostgreSQL's escaper throw: a NUL byte,
+     * which a text column cannot hold, and a byte sequence that is not valid UTF-8. The NUL becomes the
+     * same sentinel the loader stored, and anything the escaper refuses is escaped by hand, so a plugin
+     * that writes binary into a text column still gets its row rather than a fatal error.
+     */
+    public function _real_escape( $str ) {
+        if ( ! is_scalar( $str ) && null !== $str ) return '';
+        $str = (string) $str;
+        // Bytes first, before anything rewrites them. A value that is not text in this connection's
+        // encoding belongs in a binary column, which the loader made bytea, and PostgreSQL reads the
+        // '\x..' form as bytea. The doubled backslash survives the lexer, which unescapes the literal.
+        if ( $str !== '' && ! mb_check_encoding( $str, 'UTF-8' ) ) {
+            $this->note( 'ESCAPE', 'value is not UTF-8: written as bytes' );
+            return '\\\\x' . bin2hex( $str );
+        }
+        // The escaping here is MySQL's, not PostgreSQL's, because the statement this value goes into is
+        // read by MySQL's lexer before it is translated. The lexer unescapes the literal, so a lone
+        // backslash in the value is eaten and never reaches PostgreSQL: serialised objects lose the NUL
+        // markers of their private properties, and JSON loses its escapes. PostgreSQL's own escaper does
+        // not double a backslash, because for PostgreSQL a backslash is not an escape.
+        //
+        // The order is fixed. The NUL stand-in goes in first, since a text column cannot hold a NUL, and
+        // the backslashes it contains are then doubled along with the value's own.
+        $str = str_replace( "\0", self::NUL_SENTINEL, $str );
+        $str = str_replace( '\\', '\\\\', $str );
+        return str_replace( "'", "''", $str );
+    }
+    private function note( $kind, $what ) {
+        if ( $log = getenv( 'BED_PG_LOG' ) ) file_put_contents( $log, "$kind\t$what\n", FILE_APPEND );
+    }
+    /**
+     * The result's column names, back in the case MySQL would have returned. MySQL matches an identifier
+     * without regard to case and names the column as the table declares it; PostgreSQL folds an unquoted
+     * identifier to lower case. A plugin reads $row->comment_ID by name, so a lower-cased key is not a
+     * cosmetic difference: the property is missing and the plugin reads null. The column's own table
+     * decides, which the result itself reports, so two tables may hold the same name in different cases.
+     * @return array<string,string> the lower-cased name to the name the caller expects
+     */
+    private function case_map( $res ): array {
+        $map = [];
+        $n = pg_num_fields( $res );
+        for ( $i = 0; $i < $n; $i++ ) {
+            $name = pg_field_name( $res, $i );
+            if ( $name !== strtolower( $name ) ) continue;         // an alias already carries its case
+            $tbl = @pg_field_table( $res, $i );
+            if ( ! is_string( $tbl ) ) continue;                    // a computed column has no table
+            $orig = self::$case[ '@case:' . strtolower( $tbl ) . '.' . $name ] ?? null;
+            if ( $orig !== null ) $map[ $name ] = $orig;
+        }
+        return $map;
+    }
+
+    /**
+     * The result's bytea columns. MySQL hands back the bytes of a blob column; PostgreSQL hands back the
+     * '\x..' text that represents them. A plugin that keeps a number in a blob column then adds one to
+     * what it read, and in PHP 8 that is a fatal error rather than a wrong answer, so the bytes have to
+     * be restored before the row reaches the caller.
+     * @return array<string,true> the field names to decode
+     */
+    private function bytea_fields( $res ): array {
+        $out = [];
+        $n = pg_num_fields( $res );
+        for ( $i = 0; $i < $n; $i++ ) {
+            if ( pg_field_type( $res, $i ) === 'bytea' ) $out[ pg_field_name( $res, $i ) ] = true;
+        }
+        return $out;
+    }
+
+    /** Reverse the loader's NUL sentinel so unserialize sees what PHP wrote. */
+    private function unsentinel( $v ) { return is_string( $v ) && str_contains( $v, self::NUL_SENTINEL ) ? str_replace( self::NUL_SENTINEL, "\0", $v ) : $v; }
+
+    /** The row count of the last SQL_CALC_FOUND_ROWS query, which the next FOUND_ROWS() asks for. */
+    private $found_rows = 0;
+    /** Is the per-statement savepoint established, and at which nesting level was it taken? */
+    private $sp_live = false;
+    private $sp_level = -1;
+
+    /** Is the request span open, so that a failed statement would take the whole transaction with it? */
+    private function span_open() { return (bool) self::$levels; }
+
+    protected function execute( $query ) {
+        if ( ! $this->ready ) return false;
+        $this->flush();
+        $this->func_call = "\$db->query(\"$query\")";
+        $this->last_query = $query;
+        // MySQL answers FOUND_ROWS() from the server's memory of the preceding query. PostgreSQL has no
+        // such memory, so the driver keeps it: the count is taken when the query runs, and handed back here.
+        // the broker's tag is a trailing comment, so the statement has to be read without it
+        $bare = preg_replace( '{\s*/\*\s*bed\s.*?\*/\s*$}s', '', $query );
+        if ( preg_match( '/^\s*SELECT\s+FOUND_ROWS\s*\(\s*\)\s*;?\s*$/i', $bare ) ) {
+            $query = 'SELECT ' . (int) $this->found_rows . ' AS found_rows';
+        }
+        $calc = (bool) preg_match( '/\bSQL_CALC_FOUND_ROWS\b/i', $bare );
+        // translate, and report rather than hide what cannot be translated
+        try {
+            [ $pg_sql, $residue ] = Bed_PG_Translator::translate( $query );
+        } catch ( Throwable $e ) {
+            self::$untranslated++;
+            $this->last_error = 'bed: untranslated statement';
+            if ( $log = getenv( 'BED_PG_LOG' ) ) file_put_contents( $log, "UNTRANSLATED\t" . str_replace( "\n", ' ', $query ) . "\n", FILE_APPEND );
+            return false;
+        }
+        // One failed statement aborts a PostgreSQL transaction, and every statement after it is refused
+        // until the transaction ends. MySQL leaves the transaction usable, and WordPress relies on that:
+        // a plugin issues a statement it expects to fail and carries on. Inside the request span each
+        // statement therefore runs behind a savepoint of its own, re-used rather than accumulated, so a
+        // failure costs that statement and nothing else. The savepoint rides along in the same round trip.
+        // A statement that is itself a savepoint, or that ends one, is the protocol's own and is not
+        // wrapped: PostgreSQL discards every savepoint established after the one released, so a
+        // per-statement savepoint taken around it would take the protocol's savepoint with it.
+        $boundary = (bool) preg_match( '/^\s*(SAVEPOINT|RELEASE|ROLLBACK|COMMIT|START|BEGIN)\b/i', $pg_sql );
+        $guard = $this->span_open() && ! $boundary;
+        $err = '';
+        if ( $boundary ) { $this->sp_live = false; $this->sp_level = -1; }
+        if ( $guard ) {
+            // The savepoint goes out on its own. Sent in the same batch as the statement it guards, it is
+            // rolled back with it when the statement fails, and then there is nothing to roll back to.
+            // Release only a savepoint taken at this nesting level. Releasing one taken before a
+            // participant's own savepoint would release that too, and the protocol's rollback to it would
+            // then find nothing: PostgreSQL discards every savepoint established after the one released.
+            $same_level = $this->sp_live && $this->sp_level === count( self::$levels );
+            @pg_query( $this->pg, ( $same_level ? 'RELEASE SAVEPOINT bed_stmt; ' : '' ) . 'SAVEPOINT bed_stmt' );
+            $this->sp_live = true;
+            $this->sp_level = count( self::$levels );
+            $res = @pg_query( $this->pg, $pg_sql );
+            if ( false === $res ) {
+                // the error text has to be kept: the rollback that follows clears it
+                $err = pg_last_error( $this->pg );
+                @pg_query( $this->pg, 'ROLLBACK TO SAVEPOINT bed_stmt' );
+                $this->sp_live = true;
+                $this->last_error = $err;
+            }
+        } else {
+            $this->sp_live = false; $this->sp_level = -1;
+            $res = @pg_query( $this->pg, $pg_sql );
+            if ( false === $res ) $err = pg_last_error( $this->pg );
+        }
+        if ( false === $res && str_contains( $err, 'must appear in the GROUP BY clause' ) ) {
+            // MySQL returns a column from one row of the group; PostgreSQL refuses it unless it depends on
+            // a grouped key. Only now, with the refusal in hand, is it worth aggregating the column: doing
+            // it to every statement would change answers PostgreSQL was willing to give.
+            Bed_PG_Translator::$repair_group_by = true;
+            try { [ $repaired, $r2 ] = Bed_PG_Translator::translate( $query ); } catch ( Throwable $e ) { $repaired = null; }
+            Bed_PG_Translator::$repair_group_by = false;
+            if ( $repaired !== null && $repaired !== $pg_sql ) {
+                if ( $guard ) @pg_query( $this->pg, 'SAVEPOINT bed_stmt' );
+                $retry = @pg_query( $this->pg, $repaired );
+                if ( $retry !== false ) {
+                    $this->note( 'GROUPBY', 'repaired by aggregating the ungrouped columns' );
+                    $res = $retry; $pg_sql = $repaired;
+                } elseif ( $guard ) {
+                    // the repair failed too, and a failure left unrolled takes every later statement of
+                    // the request with it
+                    $err = pg_last_error( $this->pg );
+                    @pg_query( $this->pg, 'ROLLBACK TO SAVEPOINT bed_stmt' );
+                }
+            }
+        }
+        if ( false === $res ) {
+            self::$pg_errors++;
+            $this->last_error = $err !== '' ? $err : pg_last_error( $this->pg );
+            if ( $log = getenv( 'BED_PG_LOG' ) ) file_put_contents( $log, "PGERROR\t" . trim( (string) $this->last_error ) . "\t" . str_replace( "\n", ' ', $query ) . "\t" . str_replace( "\n", ' ', $pg_sql ) . "\n", FILE_APPEND );
+            return false;
+        }
+        $this->num_queries++;
+        if ( $trace = getenv( 'BED_PG_TRACE' ) ) {
+            // every statement with the rows it returned or touched, for comparing a page against MySQL
+            file_put_contents( $trace, pg_affected_rows( $res ) . "\t" . ( @pg_num_rows( $res ) ?: 0 ) . "\t"
+                . str_replace( "\n", ' ', $query ) . "\t" . str_replace( "\n", ' ', $pg_sql ) . "\n", FILE_APPEND );
+        }
+        if ( $calc ) {
+            // the same query without its window: how many rows the page is a part of
+            $body = preg_replace( '/\s+LIMIT\s+\d+(\s+OFFSET\s+\d+)?\s*$/i', '', $pg_sql );
+            $cnt = @pg_query( $this->pg, 'SELECT count(*) AS c FROM (' . $body . ') "bed_calc"' );
+            $this->found_rows = $cnt ? (int) ( pg_fetch_assoc( $cnt )['c'] ?? 0 ) : 0;
+            if ( ! $cnt ) $this->note( 'FOUNDROWS', 'the count for SQL_CALC_FOUND_ROWS could not be taken' );
+        }
+        $upper = strtoupper( ltrim( $query ) );
+        if ( str_starts_with( $upper, 'SELECT' ) || str_starts_with( $upper, 'SHOW' ) || str_starts_with( $upper, 'DESC' ) || str_starts_with( $upper, 'WITH' ) ) {
+            $this->last_result = [];
+            $rename = $this->case_map( $res );
+            $bytes = $this->bytea_fields( $res );
+            while ( $row = pg_fetch_assoc( $res ) ) {
+                $out = [];
+                foreach ( $row as $k => $v ) {
+                    if ( $v !== null && isset( $bytes[ $k ] ) ) $v = pg_unescape_bytea( $v );
+                    $out[ $rename[ $k ] ?? $k ] = $this->unsentinel( $v );
+                }
+                $this->last_result[] = (object) $out;
+            }
+            $this->num_rows = count( $this->last_result );
+            return $this->num_rows;
+        }
+        $this->rows_affected = pg_affected_rows( $res );
+        if ( str_starts_with( $upper, 'INSERT' ) || str_starts_with( $upper, 'REPLACE' ) ) {
+            // PostgreSQL reports the id per sequence; lastval() is the one this session just used
+            $r = @pg_query( $this->pg, 'SELECT lastval()' );
+            $this->insert_id = $r ? (int) ( pg_fetch_row( $r )[0] ?? 0 ) : 0;
+        }
+        return $this->rows_affected;
+    }
+    /** PostgreSQL's DDL is transactional, so a plugin creating its own table inside the span is allowed. */
+    protected static function ddl_in_span_allowed() { return true; }
+    /** Each statement inside the span runs behind its own savepoint, so a failure is already undone. */
+    protected static function contains_failed_statements() { return true; }
+
+    public function close() { if ( $this->pg ) { pg_close( $this->pg ); $this->pg = null; $this->ready = false; } return true; }
+}
+
+Bed_PG_DB::$request_id = substr( bin2hex( random_bytes( 6 ) ), 0, 12 ) . '/' . bed_request_context();
+$wpdb = new Bed_PG_DB( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+if ( function_exists( 'add_filter' ) ) {
+    add_filter( 'status_header', function ( $header, $code ) { Bed_PG_DB::$status = (int) $code; return $header; }, 10, 2 );
+}
+// The span's end is registered from inside the first shutdown callback, so that it runs after the ones
+// registered before it, WordPress's own among them. The same reasoning as the MySQL drop-in's.
+register_shutdown_function( function () {
+    register_shutdown_function( function () {
+        Bed_PG_DB::end_request();
+        if ( $log = getenv( 'BED_PG_LOG' ) ) {
+            file_put_contents( $log, sprintf( "SUMMARY\t%s\tuntranslated=%d\tpg_errors=%d\trefused=%d\n",
+                $_SERVER['REQUEST_URI'] ?? '-', Bed_PG_DB::$untranslated, Bed_PG_DB::$pg_errors,
+                Bed_PG_DB::$refused ), FILE_APPEND );
+        }
+    } );
+} );

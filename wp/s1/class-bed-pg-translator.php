@@ -1,0 +1,956 @@
+<?php
+/**
+ * S1: the driver core, MySQL to PostgreSQL, driven by WordPress's MySQL lexer.
+ * The includer must have loaded the lexer and parser classes.
+ */
+class Bed_PG_Translator {
+    public static $residue = [];     // reason => count
+    public static $schema = [];      // "table.column" or "column" => PostgreSQL data type, for the casts
+    private static $aliases = [];    // lower-cased alias => the case the statement wrote, per statement
+    private static $alias_all = [];  // every output alias of the statement, lower-cased
+    private static $is_tables_q = false;  // is this statement a query over information_schema.TABLES
+    /**
+     * Aggregate a selected column the grouping does not name. Off by default, because PostgreSQL accepts
+     * such a column when it depends on a grouped key, and aggregating it then picks a different row than
+     * MySQL did. The driver turns it on only for a statement PostgreSQL has already refused, so a
+     * statement that works is never altered.
+     */
+    public static $repair_group_by = false;
+    private static $col_alias_at = []; // token index of each AS that introduces a column alias
+
+    /** The rewriters, built from the spec: each takes the argument list and returns the PostgreSQL call. */
+    private static function funcs(): array {
+        static $f = null;
+        if ( $f !== null ) return $f;
+        $f = [];
+        foreach ( self::FUNCS_SPEC as $name => $tmpl ) {
+            $f[ $name ] = function ( array $args ) use ( $tmpl ) {
+                $want = substr_count( $tmpl, '%s' ) + substr_count( $tmpl, '$s' );
+                if ( count( $args ) < $want ) $args = array_pad( $args, $want, 'NULL' );
+                return vsprintf( $tmpl, array_slice( $args, 0, $want ) );
+            };
+        }
+        return $f;
+    }
+
+    /** Is this column reference a text column, so an aggregate or arithmetic on it needs a cast?
+     *  A qualifier is often a table alias, which the catalogue does not know, so fall back to the bare
+     *  column name, which the schema dump records when its type is the same in every table. */
+    private static function is_text_column( string $name ): bool {
+        $name = strtolower( $name );
+        $t = self::$schema[ $name ] ?? null;
+        if ( $t === null && str_contains( $name, '.' ) ) {
+            $bare = substr( $name, strrpos( $name, '.' ) + 1 );
+            $t = self::$schema[ $bare ] ?? null;
+        }
+        return $t !== null && in_array( $t, [ 'text', 'character varying', 'character' ], true );
+    }
+    /** The PostgreSQL type of a column reference, resolving a bare name against the statement's tables. */
+    private static function column_type( string $name, array $tables = [] ): ?string {
+        $name = strtolower( trim( $name, '"' ) );
+        if ( isset( self::$schema[ $name ] ) ) return self::$schema[ $name ];
+        $bare = str_contains( $name, '.' ) ? substr( $name, strrpos( $name, '.' ) + 1 ) : $name;
+        foreach ( $tables as $t ) {
+            $k = strtolower( $t ) . '.' . $bare;
+            if ( isset( self::$schema[ $k ] ) ) return self::$schema[ $k ];
+        }
+        return self::$schema[ $bare ] ?? null;
+    }
+    /** The tables a statement names, so a bare column can be resolved. */
+    private static function tables_of( string $pg ): array {
+        preg_match_all( '/\b(?:FROM|JOIN|INTO|UPDATE)\s+"([^"]+)"/i', $pg, $m );
+        return array_unique( $m[1] ?? [] );
+    }
+
+    /** The column reference a token run denotes, qualified or bare, or null when it is not a plain column. */
+    private static function column_ref( array $toks ): ?string {
+        $ids = []; foreach ( $toks as $t ) {
+            $nm = $t->get_name();
+            if ( in_array( $nm, [ 'IDENTIFIER', 'BACK_TICK_QUOTED_ID' ], true ) ) $ids[] = strtolower( $t->get_value() );
+            elseif ( $nm !== 'DOT_SYMBOL' ) return null;         // anything else means it is an expression
+        }
+        if ( ! $ids ) return null;
+        return count( $ids ) >= 2 ? $ids[ count( $ids ) - 2 ] . '.' . end( $ids ) : $ids[0];
+    }
+
+    /**
+     * MySQL functions with a PostgreSQL equivalent that is not a rename. The AES pair needs pgcrypto, and
+     * carries a caveat worth stating: MySQL's AES_ENCRYPT folds a key of any length into 128 bits in its
+     * own way, so a value MySQL encrypted cannot be decrypted here. A plugin that keeps an encrypted
+     * column must re-encrypt it at migration, and the differential verdict shows the column as different.
+     */
+    private const FUNCS_SPEC = [
+        'HEX'         => "upper(encode(%s::bytea, 'hex'))",
+        'UNHEX'       => "decode(%s, 'hex')",
+        'AES_ENCRYPT' => "encrypt(%s::bytea, %s::bytea, 'aes')",
+        'AES_DECRYPT' => "decrypt(%s::bytea, %s::bytea, 'aes')",
+        'CHAR_LENGTH' => 'length(%s)',
+        'LCASE'       => 'lower(%s)',
+        'UCASE'       => 'upper(%s)',
+        'CURDATE'     => 'current_date',
+        'UTC_TIMESTAMP' => "timezone('UTC', now())",
+        'FROM_UNIXTIME' => 'to_timestamp(%s)',
+        'CONVERT_TZ'  => 'timezone(%3$s, timezone(%2$s, %1$s))',
+    ];
+    private const EXTRACT_OF = [ 'YEAR_SYMBOL' => 'YEAR', 'MONTH_SYMBOL' => 'MONTH', 'DAY_SYMBOL' => 'DAY',
+                                 'DAYOFMONTH_SYMBOL' => 'DAY', 'HOUR_SYMBOL' => 'HOUR', 'MINUTE_SYMBOL' => 'MINUTE' ];
+
+    /**
+     * The conflict target for an upsert. MySQL's ON DUPLICATE KEY means any unique key; PostgreSQL needs one
+     * named. The right one is the unique index whose columns the insert actually supplies: a primary key the
+     * statement never writes, an identity, can never conflict, so choosing it would turn a duplicate into an
+     * error instead of an update.
+     */
+    private static function conflict_target( string $table, array $insertCols ): ?string {
+        $spec = self::$schema[ '@unique:' . strtolower( $table ) ] ?? null;
+        if ( ! $spec ) return null;
+        $have = array_map( 'strtolower', $insertCols );
+        $best = null;
+        foreach ( explode( '|', $spec ) as $idx ) {
+            $cols = array_map( 'trim', explode( ',', strtolower( $idx ) ) );
+            if ( ! $cols || array_diff( $cols, $have ) ) continue;      // the insert must supply every column
+            if ( $best === null || count( $cols ) < count( $best ) ) $best = $cols;
+        }
+        if ( $best === null ) return null;
+        return implode( ', ', array_map( fn( $c ) => '"' . $c . '"', $best ) );
+    }
+
+    /** @return array{0:string,1:array} the PostgreSQL statement and the residue reasons found */
+    public static function translate( string $sql ): array {
+        // The broker tags every statement with a trailing comment naming the participants on the stack.
+        // Several rules here read the statement to its end, so the tag is taken off and put back after.
+        $tag = '';
+        if ( preg_match( '{\s*/\*\s*bed\s.*?\*/\s*$}s', $sql, $tm ) ) {
+            $tag = $tm[0];
+            $sql = substr( $sql, 0, strlen( $sql ) - strlen( $tm[0] ) );
+        }
+        [ $out, $res ] = self::translate_body( $sql );
+        return [ $out . $tag, $res ];
+    }
+
+    private static function translate_body( string $sql ): array {
+        $res0 = [];
+        // MySQL session statements have no PostgreSQL equivalent and no effect worth emulating; a plugin
+        // setting @@time_zone or sql_mode must not fail the request, so they become a no-op select
+        if ( preg_match( '/^\s*SET\s+(?!ROLE|LOCAL|TRANSACTION|CONSTRAINTS)/i', $sql ) ) return [ 'SELECT 1', [ 'MySQL session SET: no-op' => 1 ] ];
+        // MySQL's system variables. The time zone is the one plugins read, to convert a stored UTC value
+        // into the server's zone; the rest are settings PostgreSQL does not have, and a plugin reading one
+        // gets null rather than a failed statement.
+        if ( str_contains( $sql, '@@' ) ) {
+            $sql = preg_replace( '/@@(?:global\.|session\.|local\.)?time_zone\b/i', "current_setting('TimeZone')", $sql );
+            $sql = preg_replace( '/@@(?:global\.|session\.|local\.)?[\w$]+/', 'NULL', $sql );
+        }
+        $is_tables = (bool) preg_match( '/\binformation_schema\s*\.\s*`?tables`?/i', $sql );
+        self::$is_tables_q = $is_tables;
+        if ( $is_tables ) $res0['information_schema.TABLES: answered from the catalogue by MySQL\'s column names'] = 1;
+        $show = self::show( $sql );
+        if ( $show !== null ) return $show;
+        $lx = new WP_MySQL_Lexer( $sql, 80038 );
+        $toks = [];
+        foreach ( $lx->remaining_tokens() as $t ) { if ( $t->get_name() !== 'EOF' ) $toks[] = $t; }
+        $res = $res0;
+        // The aliases this statement declares, in the case it wrote them. An alias is a name the caller
+        // reads back from the result, so its case is part of the answer; PostgreSQL keeps the case only if
+        // the identifier is quoted as written. Every mention of the alias takes the same case, so that an
+        // ORDER BY on it still binds.
+        self::$aliases = []; self::$alias_all = []; self::$col_alias_at = [];
+        $in_from = false;
+        for ( $k = 0; $k < count( $toks ); $k++ ) {
+            $nm = $toks[ $k ]->get_name();
+            if ( in_array( $nm, [ 'FROM_SYMBOL', 'JOIN_SYMBOL', 'UPDATE_SYMBOL', 'INTO_SYMBOL' ], true ) ) { $in_from = true; continue; }
+            if ( in_array( $nm, [ 'WHERE_SYMBOL', 'GROUP_SYMBOL', 'ORDER_SYMBOL', 'HAVING_SYMBOL', 'LIMIT_SYMBOL',
+                                  'UNION_SYMBOL', 'SELECT_SYMBOL', 'SET_SYMBOL' ], true ) ) { $in_from = false; continue; }
+            if ( $nm !== 'AS_SYMBOL' ) continue;
+            $a = $toks[ $k + 1 ] ?? null;
+            if ( ! $a || ! in_array( $a->get_name(), [ 'IDENTIFIER', 'BACK_TICK_QUOTED_ID' ], true ) ) continue;
+            if ( $in_from ) continue;                        // a table alias, which columns are qualified by
+            $v = $a->get_value();
+            self::$col_alias_at[ $k ] = true;
+            self::$alias_all[ strtolower( $v ) ] = true;
+            if ( $v !== strtolower( $v ) ) self::$aliases[ strtolower( $v ) ] = $v;
+        }
+        $out = self::emit( $toks, $res );
+        $out = self::wrap_distinct_order_by( $out, $toks, $res );
+        $out = self::upsert( $out, $toks, $res );
+        // Everything below reads the statement as text, so the string literals are put aside first. A
+        // value is not SQL: a plugin's option name "w3-total-cache" contains what looks like arithmetic,
+        // and rewriting it would corrupt the row. The lexer is what makes the difference knowable.
+        [ $out, $lits ] = self::mask_strings( $out );
+        $out = self::case_types( $out, $res );
+        $out = self::group_by_order( $out, $res );
+        $out = self::empty_in( $out, $res );
+        $out = self::numeric_empty( $out, $res );
+        $out = self::text_arithmetic( $out, $res );
+        $out = self::date_arithmetic( $out, $res );
+        if ( self::$repair_group_by ) $out = self::group_by_select( $out, $res );
+        $out = self::alias_case( $out );
+        $out = self::ddl( $out, $res );
+        $out = self::unmask_strings( $out, $lits );
+        if ( $is_tables ) $out = self::information_schema( $out );
+        return [ $out, $res ];
+    }
+
+
+    /**
+     * MySQL's SHOW and DESCRIBE, answered from PostgreSQL's catalogue. These are not queries a plugin can
+     * be asked to give up: dbDelta reads the columns and the indexes of a table before it alters it, and a
+     * plugin checks whether its own table exists before creating it. Without them a plugin creates a table
+     * that is already there. The column names are MySQL's, because the caller reads them by name.
+     * @return array{0:string,1:array}|null null when the statement is not one of these
+     */
+    private static function show( string $sql ): ?array {
+        $q = trim( rtrim( trim( $sql ), ';' ) );
+        if ( ! preg_match( '/^(SHOW|DESCRIBE|DESC)\s/i', $q ) ) return null;
+        $res = [];
+        // SHOW [FULL] TABLES [LIKE 'pattern']
+        if ( preg_match( "/^SHOW\s+(?:FULL\s+)?TABLES(?:\s+FROM\s+\S+)?(?:\s+LIKE\s+'((?:[^'\\\\]|\\\\.)*)')?$/i", $q, $m ) ) {
+            $w = isset( $m[1] ) && $m[1] !== '' ? " AND tablename LIKE '" . str_replace( "'", "''", $m[1] ) . "'" : '';
+            return [ 'SELECT tablename AS "Tables_in_database" FROM pg_tables WHERE schemaname = current_schema()' . $w, $res ];
+        }
+        // SHOW COLUMNS FROM t  /  DESCRIBE t
+        if ( preg_match( '/^(?:SHOW\s+(?:FULL\s+)?COLUMNS\s+FROM|DESCRIBE|DESC)\s+`?([\w$]+)`?(?:\s+LIKE\s+\'((?:[^\'\\\\]|\\\\.)*)\')?$/i', $q, $m ) ) {
+            $t = strtolower( $m[1] );
+            $w = isset( $m[2] ) && $m[2] !== '' ? " AND c.column_name LIKE '" . str_replace( "'", "''", $m[2] ) . "'" : '';
+            return [ 'SELECT c.column_name AS "Field", '
+                . "CASE WHEN c.character_maximum_length IS NOT NULL THEN c.data_type || '(' || c.character_maximum_length || ')' ELSE c.data_type END AS \"Type\", "
+                . "CASE WHEN c.is_nullable = 'YES' THEN 'YES' ELSE 'NO' END AS \"Null\", "
+                . "CASE WHEN kc.column_name IS NOT NULL THEN 'PRI' ELSE '' END AS \"Key\", "
+                . 'c.column_default AS "Default", '
+                . "CASE WHEN c.is_identity = 'YES' THEN 'auto_increment' ELSE '' END AS \"Extra\" "
+                . 'FROM information_schema.columns c '
+                . 'LEFT JOIN information_schema.table_constraints tc ON tc.table_name = c.table_name '
+                . "AND tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = c.table_schema "
+                . 'LEFT JOIN information_schema.key_column_usage kc ON kc.constraint_name = tc.constraint_name '
+                . 'AND kc.column_name = c.column_name '
+                . "WHERE c.table_schema = current_schema() AND c.table_name = '" . $t . "'" . $w
+                . ' ORDER BY c.ordinal_position', $res ];
+        }
+        // SHOW INDEX FROM t: what dbDelta compares its own index list against
+        if ( preg_match( '/^SHOW\s+(?:INDEX|INDEXES|KEYS)\s+FROM\s+`?([\w$]+)`?$/i', $q, $m ) ) {
+            $t = strtolower( $m[1] );
+            return [ 'SELECT t.relname AS "Table", CASE WHEN ix.indisunique THEN 0 ELSE 1 END AS "Non_unique", '
+                . 'i.relname AS "Key_name", a.attnum AS "Seq_in_index", a.attname AS "Column_name", '
+                . "'A' AS \"Collation\", 0 AS \"Cardinality\", NULL AS \"Sub_part\", NULL AS \"Packed\", "
+                . "CASE WHEN a.attnotnull THEN '' ELSE 'YES' END AS \"Null\", 'BTREE' AS \"Index_type\" "
+                . 'FROM pg_class t JOIN pg_index ix ON t.oid = ix.indrelid JOIN pg_class i ON i.oid = ix.indexrelid '
+                . 'JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) '
+                . "WHERE t.relname = '" . $t . "' AND t.relnamespace = current_schema()::regnamespace "
+                . 'ORDER BY i.relname, a.attnum', $res ];
+        }
+        // SHOW VARIABLES and the rest: a plugin reading a MySQL setting gets an empty answer rather than an error
+        $res['SHOW statement answered as empty: ' . strtoupper( preg_split( '/\s+/', $q )[1] ?? '' )] = 1;
+        return [ 'SELECT NULL AS "Variable_name", NULL AS "Value" WHERE false', $res ];
+    }
+
+
+    /**
+     * A grouped query that sorts by a column the grouping does not name. MySQL picks a value from one row
+     * of the group; PostgreSQL refuses the query. Aggregate the sort column the way MySQL's choice would
+     * land: the largest for a descending sort, the smallest for an ascending one.
+     */
+    private static function group_by_order( string $pg, array &$res ): string {
+        if ( ! preg_match( '/\bORDER\s+BY\b/i', $pg ) ) return $pg;
+        if ( ! preg_match( '/\bGROUP\s+BY\b/i', $pg ) ) {
+            // one row, from an aggregate over the whole table: MySQL accepts a sort that cannot apply,
+            // PostgreSQL refuses the ungrouped column. Dropping the sort is what MySQL effectively does.
+            if ( preg_match( '/^\s*SELECT\s+(COUNT|SUM|MAX|MIN|AVG)\s*\(.*?\)\s*(AS\s+"?[\w$]+"?\s*)?\bFROM\b/is', $pg )
+                 && ! preg_match( '/\bFROM\s*\(/i', $pg ) ) {
+                $cut = preg_replace( '/\s+ORDER\s+BY\b.*?(?=\s+LIMIT\b|\s+OFFSET\b|$)/is', '', $pg );
+                if ( $cut !== $pg ) $res['ORDER BY on an aggregate with no grouping: dropped, it orders one row'] = 1;
+                return $cut;
+            }
+            return $pg;
+        }
+        $gpos = stripos( $pg, 'GROUP BY' );
+        $opos = stripos( $pg, 'ORDER BY' );
+        if ( $opos < $gpos ) return $pg;
+        $group = substr( $pg, $gpos, $opos - $gpos );
+        $tail = substr( $pg, $opos );
+        $end = preg_match( '/\b(LIMIT|OFFSET|FOR\s+SHARE|FOR\s+UPDATE)\b/i', $tail, $mm, PREG_OFFSET_CAPTURE )
+            ? $mm[0][1] : strlen( $tail );
+        $order = substr( $tail, 0, $end );
+        $rest = substr( $tail, $end );
+        $changed = false;
+        // the grouping's own terms, so a column that only appears inside a grouped expression still counts
+        // as ungrouped: MySQL sorts by a value it picks from the group, PostgreSQL will not
+        $terms = [];
+        foreach ( explode( ',', preg_replace( '/^\s*GROUP\s+BY\s*/i', '', $group ) ) as $g ) {
+            $g = strtolower( trim( $g ) );
+            $terms[] = $g;
+            $terms[] = trim( $g, '"' );
+            if ( str_contains( $g, '.' ) ) $terms[] = trim( substr( $g, strrpos( $g, '.' ) + 1 ), '"' );
+        }
+        $order = preg_replace_callback( '/("?[\w$]+"?(?:\."?[\w$]+"?)?)(\s+(?:ASC|DESC))?(\s*(?:,|$))/i',
+            function ( $m ) use ( $terms, &$changed ) {
+                $ref = $m[1];
+                if ( preg_match( '/^(ORDER|BY|ASC|DESC|NULLS|FIRST|LAST)$/i', trim( $ref, '"' ) ) ) return $m[0];
+                if ( isset( self::$alias_all[ strtolower( trim( $ref, '"' ) ) ] ) ) return $m[0];   // an output alias
+                $low = strtolower( $ref );
+                $bare = trim( $low, '"' );
+                $tail = str_contains( $bare, '.' ) ? substr( $bare, strrpos( $bare, '.' ) + 1 ) : $bare;
+                if ( in_array( $low, $terms, true ) || in_array( $bare, $terms, true ) || in_array( $tail, $terms, true ) )
+                    return $m[0];                                                        // it is grouped
+                if ( preg_match( '/\(/', $ref ) ) return $m[0];                          // an expression
+                $dir = strtoupper( trim( (string) ( $m[2] ?? '' ) ) );
+                $fn = $dir === 'ASC' ? 'min' : 'max';
+                $changed = true;
+                return $fn . '(' . $ref . ')' . ( $m[2] ?? '' ) . $m[3];
+            }, $order );
+        if ( ! $changed ) return $pg;
+        $res['ORDER BY a column outside the GROUP BY: aggregated, as MySQL picks one row of the group'] = 1;
+        return substr( $pg, 0, $opos ) . $order . $rest;
+    }
+
+
+    /**
+     * An empty IN list. WordPress builds one when the set it collected is empty, and both databases refuse
+     * it, so it is a symptom of an earlier difference rather than a dialect gap. IN (NULL) matches nothing,
+     * which is what the caller's empty set meant, and the statement runs instead of failing the request.
+     */
+    private static function empty_in( string $pg, array &$res ): string {
+        if ( ! preg_match( '/\bIN\s*\(\s*\)/i', $pg ) ) return $pg;
+        $res['empty IN list: emitted as IN (NULL), which matches nothing'] = 1;
+        return preg_replace( '/\bIN\s*\(\s*\)/i', 'IN (NULL)', $pg );
+    }
+
+    /** Split a comma-separated SQL list, respecting quotes and parentheses. */
+    private static function split_list( string $s ): array {
+        $out = []; $buf = ''; $depth = 0; $q = false; $n = strlen( $s );
+        for ( $i = 0; $i < $n; $i++ ) {
+            $c = $s[ $i ];
+            if ( $q ) {
+                $buf .= $c;
+                if ( $c === "'" ) { if ( ( $s[ $i + 1 ] ?? '' ) === "'" ) { $buf .= "'"; $i++; } else { $q = false; } }
+                continue;
+            }
+            if ( $c === "'" ) { $q = true; $buf .= $c; continue; }
+            if ( $c === '(' ) { $depth++; $buf .= $c; continue; }
+            if ( $c === ')' ) { $depth--; $buf .= $c; continue; }
+            if ( $c === ',' && $depth === 0 ) { $out[] = $buf; $buf = ''; continue; }
+            $buf .= $c;
+        }
+        if ( trim( $buf ) !== '' ) $out[] = $buf;
+        return $out;
+    }
+
+    private const NUMERIC_TYPES = [ 'smallint', 'integer', 'bigint', 'numeric', 'real', 'double precision', 'boolean' ];
+
+    /**
+     * The empty string written into a number. MySQL outside strict mode coerces it to zero and warns;
+     * PostgreSQL refuses the statement. WordPress and its plugins rely on the coercion, because a form
+     * field that was left blank arrives as an empty string. The column's type decides, so this needs the
+     * schema; without the schema the statement is left alone and the error is reported instead.
+     */
+    private static function numeric_empty( string $pg, array &$res ): string {
+        if ( ! self::$schema || ! preg_match( "/''/", $pg ) ) return $pg;
+        $tables = self::tables_of( $pg );
+        $is_num = function ( string $col ) use ( $tables ) {
+            $t = self::column_type( $col, $tables );
+            return $t !== null && in_array( $t, self::NUMERIC_TYPES, true );
+        };
+        $hit = false;
+        // INSERT INTO "t" (cols) VALUES (...), (...)
+        if ( preg_match( '/^(\s*INSERT\s+INTO\s+"?[\w$]+"?\s*\()([^()]*)(\)\s*VALUES\s*)(.+)$/is', $pg, $m ) ) {
+            $cols = array_map( fn( $c ) => trim( trim( $c ), '"' ), self::split_list( $m[2] ) );
+            $tail = $m[4];
+            $tail = preg_replace_callback( '/\(((?:[^()\']|\'(?:[^\']|\'\')*\')*)\)/', function ( $t ) use ( $cols, $is_num, &$hit ) {
+                $vals = self::split_list( $t[1] );
+                if ( count( $vals ) !== count( $cols ) ) return $t[0];
+                foreach ( $vals as $k => $v ) {
+                    if ( trim( $v ) === "''" && $is_num( $cols[ $k ] ) ) { $vals[ $k ] = ' 0'; $hit = true; }
+                }
+                return '(' . implode( ',', $vals ) . ')';
+            }, $tail );
+            if ( $hit ) { $res["the empty string written into a number: zero, as MySQL coerces it"] = 1; return $m[1] . $m[2] . $m[3] . $tail; }
+            return $pg;
+        }
+        // UPDATE "t" SET "c" = '' , ...
+        $pg2 = preg_replace_callback( '/("?[\w$]+"?)(\s*=\s*)\'\'/', function ( $m ) use ( $is_num, &$hit ) {
+            if ( ! $is_num( trim( $m[1], '"' ) ) ) return $m[0];
+            $hit = true; return $m[1] . $m[2] . '0';
+        }, $pg );
+        if ( $hit ) $res["the empty string written into a number: zero, as MySQL coerces it"] = 1;
+        return $pg2;
+    }
+
+
+    /**
+     * Arithmetic on a text column. WordPress sorts a meta value numerically by writing "meta_value + 0",
+     * because MySQL coerces the text to a number. PostgreSQL has no such operator, so the column is cast,
+     * with the empty string treated as null the way MySQL's coercion treats it as zero-ish.
+     */
+    private static function text_arithmetic( string $pg, array &$res ): string {
+        if ( ! self::$schema || ! preg_match( '/[+\-*\/]/', $pg ) ) return $pg;
+        $tables = self::tables_of( $pg );
+        $col = '((?:"?[\w$]+"?\.)?"?[\w$]+"?)';
+        $hit = false;
+        $wrap = function ( string $c ) { return "NULLIF(" . $c . ", '')::numeric"; };
+        $pg = preg_replace_callback( '/' . $col . '\s*([+\-*\/])\s*(-?\d+(?:\.\d+)?)/',
+            function ( $m ) use ( $tables, &$hit, $wrap ) {
+                if ( ! self::is_text_in( $m[1], $tables ) ) return $m[0];
+                $hit = true; return $wrap( $m[1] ) . ' ' . $m[2] . ' ' . $m[3];
+            }, $pg );
+        $pg = preg_replace_callback( '/(-?\d+(?:\.\d+)?)\s*([+\-*\/])\s*' . $col . '/',
+            function ( $m ) use ( $tables, &$hit, $wrap ) {
+                if ( ! self::is_text_in( $m[3], $tables ) ) return $m[0];
+                $hit = true; return $m[1] . ' ' . $m[2] . ' ' . $wrap( $m[3] );
+            }, $pg );
+        if ( $hit ) $res['arithmetic on a text column: cast to numeric, as MySQL coerces it'] = 1;
+        return $pg;
+    }
+
+    /** Is this reference a text column, resolving a bare name against the statement's tables? */
+    private static function is_text_in( string $ref, array $tables ): bool {
+        $t = self::column_type( str_replace( '"', '', $ref ), $tables );
+        return $t !== null && in_array( $t, [ 'text', 'character varying', 'character' ], true );
+    }
+
+
+    /**
+     * A sort or grouping term that names an output alias. The alias kept the case the statement wrote, so
+     * the reference to it must match: MySQL binds the name without regard to case, PostgreSQL does not.
+     * Only a bare name is rewritten; a qualified reference names a column of a table, not an alias.
+     */
+    private static function alias_case( string $pg ): string {
+        if ( ! self::$aliases ) return $pg;
+        return preg_replace_callback( '/\b(ORDER\s+BY|GROUP\s+BY|HAVING)\b(.*?)(?=\bLIMIT\b|\bOFFSET\b|\bFOR\s+SHARE\b|\bFOR\s+UPDATE\b|$)/is',
+            function ( $m ) {
+                $tail = preg_replace_callback( '/(?<![.\w])"([^"]+)"(?![\w$."(])|(?<![."\w])([A-Za-z_][\w$]*)(?![\w$."(])/', function ( $w ) {
+                    $bare = $w[1] !== '' ? $w[1] : ( $w[2] ?? '' );
+                    $low = strtolower( $bare );
+                    if ( preg_match( '/^(asc|desc|nulls|first|last|and|or|not|null|by|case|when|then|else|end|is|in)$/', $low ) ) return $w[0];
+                    return isset( self::$aliases[ $low ] ) ? '"' . self::$aliases[ $low ] . '"' : $w[0];
+                }, $m[2] );
+                return $m[1] . $tail;
+            }, $pg );
+    }
+
+
+    /**
+     * A grouped query that selects a column the grouping does not name. MySQL returns the value from one
+     * row of the group, chosen by nothing in particular; PostgreSQL refuses the query. The column is
+     * aggregated with min(), which is one row of the group and is at least the same row for the same data.
+     * Only a plain column is touched: an expression is left alone and reported if it fails.
+     */
+    private static function group_by_select( string $pg, array &$res ): string {
+        if ( ! preg_match( '/^\s*SELECT\b/i', $pg ) ) return $pg;
+        $gb  = self::top_level( $pg, 'GROUP BY' );
+        $sel = self::top_level( $pg, 'SELECT' );
+        $frm = $sel === false ? false : self::top_level( $pg, 'FROM', $sel + 6 );
+        if ( $gb === false || $sel === false || $frm === false ) return $pg;
+        $at = $sel + 6;
+        $list = substr( $pg, $at, $frm - $at );
+        foreach ( self::split_list( $list ) as $it ) {       // SELECT * cannot be aggregated column by column
+            if ( preg_match( '/^\s*(?:"?[\w$]+"?\.)?\*\s*$/', $it ) ) return $pg;
+        }
+        $gend = strlen( $pg );
+        foreach ( [ 'ORDER BY', 'LIMIT', 'HAVING', 'OFFSET' ] as $kw ) {
+            $k = self::top_level( $pg, $kw, $gb + 8 );
+            if ( $k !== false && $k < $gend ) $gend = $k;
+        }
+        $g = [ 1 => substr( $pg, $gb + 8, $gend - $gb - 8 ) ];
+        // the grouping's terms exactly as written. A bare name is not matched against a qualified column
+        // here: GROUP BY "ID" groups by the output alias ID, which covers the column that declares that
+        // alias and no other column whose name happens to end in id.
+        $terms = [];
+        foreach ( explode( ',', $g[1] ) as $t ) {
+            $t = strtolower( trim( $t ) );
+            $terms[] = $t; $terms[] = trim( $t, '"' );
+        }
+        $hit = false;
+        $items = array_map( function ( $item ) use ( $terms, &$hit ) {
+            $trim = trim( $item );
+            if ( $trim === '' ) return $item;
+            // an item that already aggregates is one value for the group
+            if ( preg_match( '/\b(COUNT|SUM|MIN|MAX|AVG|GROUP_CONCAT|STRING_AGG|ARRAY_AGG)\s*\(/i', $trim ) ) return $item;
+            if ( ! preg_match( '/^((?:"?[\w$]+"?\.)?"?[\w$]+"?)(\s+AS\s+"?[\w$]+"?)?$/i', $trim, $mm ) ) {
+                // an expression over ungrouped columns: MySQL evaluates it for one row of the group, so
+                // aggregate the expression itself and keep whatever name the statement gave it
+                if ( ! preg_match( '/^(.*?)(\s+AS\s+"?[\w$]+"?)\s*$/is', $trim, $em ) ) {
+                    $hit = true; return ' min(' . $trim . ')';
+                }
+                $expr = trim( $em[1] );
+                $low2 = strtolower( $expr );
+                foreach ( $terms as $t ) if ( $t !== '' && $t === $low2 ) return $item;   // the grouping names it
+                $hit = true;
+                return ' min(' . $expr . ')' . $em[2];
+            }
+            $ref = $mm[1]; $alias = $mm[2] ?? '';
+            $low = strtolower( $ref ); $bare = trim( $low, '"' );
+            $tail = str_contains( $bare, '.' ) ? substr( $bare, strrpos( $bare, '.' ) + 1 ) : $bare;
+            if ( in_array( $low, $terms, true ) || in_array( $bare, $terms, true ) ) return $item;
+            if ( ! str_contains( $bare, '.' ) && in_array( $tail, $terms, true ) ) return $item;
+            if ( $alias !== '' ) {                                  // the grouping may name the alias
+                $an = strtolower( trim( preg_replace( '/^\s*AS\s+/i', '', $alias ) ) );
+                if ( in_array( $an, $terms, true ) || in_array( trim( $an, '"' ), $terms, true ) ) return $item;
+            }
+            $hit = true;
+            return ' min(' . $ref . ')' . ( $alias !== '' ? $alias : ' AS "' . trim( $tail, '"' ) . '"' );
+        }, self::split_list( $list ) );
+        if ( ! $hit ) return $pg;
+        $res['a selected column outside the GROUP BY: aggregated, as MySQL picks one row of the group'] = 1;
+        return substr( $pg, 0, $at ) . implode( ',', $items ) . ' ' . substr( $pg, $at + strlen( $list ) );
+    }
+
+
+    /**
+     * Put the string literals aside, leaving a statement whose shape can be read with patterns. Each
+     * literal becomes a literal of digits, so a rule that asks "is this operand a string" still sees one
+     * and a rule that looks for a column, a number or an operator cannot see inside a value. The empty
+     * string is left as it is, because one rule is about exactly that.
+     * @return array{0:string,1:array<int,string>}
+     */
+    private static function mask_strings( string $sql ): array {
+        $lits = []; $out = ''; $n = strlen( $sql ); $i = 0;
+        while ( $i < $n ) {
+            $c = $sql[ $i ];
+            if ( $c !== "'" ) { $out .= $c; $i++; continue; }
+            $j = $i + 1; $body = '';
+            while ( $j < $n ) {
+                if ( $sql[ $j ] === "'" ) {
+                    if ( ( $sql[ $j + 1 ] ?? '' ) === "'" ) { $body .= "''"; $j += 2; continue; }
+                    break;
+                }
+                $body .= $sql[ $j ]; $j++;
+            }
+            if ( $body === '' ) { $out .= "''"; $i = $j + 1; continue; }
+            $k = count( $lits ); $lits[ $k ] = $body;
+            $out .= "'" . str_pad( (string) $k, 3, '0', STR_PAD_LEFT ) . "'";
+            $i = $j + 1;
+        }
+        return [ $out, $lits ];
+    }
+
+    /** Put the literals back where their stand-ins are. */
+    private static function unmask_strings( string $sql, array $lits ): string {
+        if ( ! $lits ) return $sql;
+        return preg_replace_callback( "/'(\d{3,})'/", function ( $m ) use ( $lits ) {
+            $k = (int) ltrim( $m[1], '0' ) ?: ( $m[1] === str_repeat( '0', strlen( $m[1] ) ) ? 0 : -1 );
+            return array_key_exists( $k, $lits ) ? "'" . $lits[ $k ] . "'" : $m[0];
+        }, $sql );
+    }
+
+
+    /** MySQL's information_schema.TABLES, as a plugin reads it: a table list with sizes and an engine. */
+    private const IS_TABLES = [
+        'table_catalog' => "current_database()", 'table_schema' => 'current_database()::text',   // MySQL's schema is its database
+        'table_name' => 'c.relname::text', 'table_type' => "'BASE TABLE'", 'engine' => "'InnoDB'",
+        'version' => '10', 'row_format' => "'Dynamic'", 'table_rows' => 'c.reltuples::bigint',
+        'avg_row_length' => '0', 'data_length' => 'pg_table_size(c.oid)',
+        'index_length' => 'pg_indexes_size(c.oid)', 'data_free' => '0', 'auto_increment' => 'NULL',
+        'table_collation' => "'utf8mb4_unicode_ci'", 'table_comment' => "''",
+    ];
+
+    /**
+     * A query over MySQL's information_schema. WordPress and several plugins ask it how large their tables
+     * are and whether a table exists; PostgreSQL has an information_schema of its own, but not these
+     * columns. The table reference becomes a subquery over the catalogue that answers by MySQL's names.
+     * The substitution happens after the emitter, because what it inserts is PostgreSQL and the lexer
+     * reads MySQL: a double-quoted name is a string to MySQL, and `::` is two colons.
+     */
+    private static function information_schema( string $pg ): string {
+        $cols = [];
+        foreach ( self::IS_TABLES as $name => $expr ) $cols[] = $expr . ' AS "' . strtoupper( $name ) . '"';
+        $sub = '(SELECT ' . implode( ', ', $cols )
+             . ' FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace'
+             . " WHERE c.relkind = 'r' AND n.nspname = current_schema()) AS t_is_tables";
+        return preg_replace( '/"?information_schema"?\s*\.\s*"?tables"?/i', $sub, $pg );
+    }
+
+
+    /**
+     * MySQL's date arithmetic. DATE_SUB(x, INTERVAL 7 DAY) is x minus seven days, and the interval is
+     * written without quotes, which PostgreSQL does not accept. Both the function and the interval are
+     * rewritten: the interval gets its quotes, and the function becomes the operator it stands for.
+     */
+    private static function date_arithmetic( string $pg, array &$res ): string {
+        if ( ! preg_match( '/\b(interval|date_sub|date_add|adddate|subdate)\b/i', $pg ) ) return $pg;
+        $units = 'microsecond|second|minute|hour|day|week|month|quarter|year';
+        $hit = false;
+        // INTERVAL 7 DAY -> interval '7 day'
+        $pg = preg_replace_callback( "/\binterval\s+(\d+)\s+($units)s?\b/i", function ( $m ) use ( &$hit ) {
+            $hit = true; return "interval '" . $m[1] . ' ' . strtolower( $m[2] ) . "'";
+        }, $pg );
+        // DATE_SUB(x, interval '..') -> (x - interval '..'), and the same for DATE_ADD
+        for ( $pass = 0; $pass < 3; $pass++ ) {
+            $before = $pg;
+            $pg = preg_replace_callback(
+                "/\b(date_sub|subdate|date_add|adddate)\s*\(\s*((?:[^()']|'[^']*'|\([^()]*\))+?)\s*,\s*(interval\s+'[^']*')\s*\)/i",
+                function ( $m ) use ( &$hit ) {
+                    $op = in_array( strtolower( $m[1] ), [ 'date_sub', 'subdate' ], true ) ? '-' : '+';
+                    $hit = true; return '(' . trim( $m[2] ) . ' ' . $op . ' ' . $m[3] . ')';
+                }, $pg );
+            if ( $pg === $before ) break;
+        }
+        if ( $hit ) $res['date arithmetic: the interval quoted and the function made an operator'] = 1;
+        return $pg;
+    }
+
+
+    /**
+     * The offset of a keyword at the top level of a statement: outside every parenthesis and every string.
+     * A lazy pattern is not enough. "EXTRACT(EPOCH FROM x)" contains the word FROM, and a rule that takes
+     * the first one cuts the select list in half, which is how the GROUP BY repair once produced
+     * min(EXTRACT(EPOCH) FROM ...). The literals are already masked when these rules run.
+     * @return int|false
+     */
+    private static function top_level( string $sql, string $kw, int $start = 0 ) {
+        $n = strlen( $sql ); $depth = 0; $q = false; $len = strlen( $kw );
+        for ( $i = $start; $i < $n; $i++ ) {
+            $c = $sql[ $i ];
+            if ( $q ) { if ( $c === "'" ) $q = false; continue; }
+            if ( $c === "'" ) { $q = true; continue; }
+            if ( $c === '(' ) { $depth++; continue; }
+            if ( $c === ')' ) { $depth--; continue; }
+            if ( $depth !== 0 ) continue;
+            if ( strcasecmp( substr( $sql, $i, $len ), $kw ) !== 0 ) continue;
+            $before = $i === 0 ? ' ' : $sql[ $i - 1 ];
+            $after = $sql[ $i + $len ] ?? ' ';
+            if ( preg_match( '/[\w$]/', $before ) || preg_match( '/[\w$]/', $after ) ) continue;
+            return $i;
+        }
+        return false;
+    }
+
+    /** Emit the token stream as PostgreSQL, applying the token-level rules. */
+    private static function emit( array $toks, array &$res ): string {
+        $parts = []; $n = count( $toks );
+        for ( $i = 0; $i < $n; $i++ ) {
+            $t = $toks[ $i ]; $name = $t->get_name(); $val = $t->get_value();
+            switch ( true ) {
+                case $name === 'AS_SYMBOL' && isset( self::$col_alias_at[ $i ] ):
+                    // the alias keeps the case the statement wrote, because the caller reads it back by name
+                    $a = str_replace( '"', '""', $toks[ $i + 1 ]->get_value() );
+                    $parts[] = 'AS "' . $a . '"'; $i++; break;
+                case self::$is_tables_q && isset( self::IS_TABLES[ strtolower( (string) $val ) ] )
+                      && ! ( ( $toks[ $i + 1 ] ?? null ) && $toks[ $i + 1 ]->get_name() === 'DOT_SYMBOL' ):
+                    // a column of the information_schema view, which the subquery names in MySQL's case
+                    $parts[] = '"' . strtoupper( $val ) . '"'; break;
+                case $name === 'BACK_TICK_QUOTED_ID':
+                    $parts[] = '"' . strtolower( str_replace( '"', '""', $val ) ) . '"'; break;
+                case $name === 'SINGLE_QUOTED_TEXT':
+                    // a zero date is a valid MySQL value and an error in PostgreSQL; rewrite it as the
+                    // loader rewrites the stored data, so a comparison against it still matches
+                    $v = str_replace( [ '0000-00-00 00:00:00', '0000-00-00' ], [ '0001-01-01 00:00:00', '0001-01-01' ], $val );
+                    $parts[] = "'" . str_replace( "'", "''", $v ) . "'"; break;
+                case $name === 'DOUBLE_QUOTED_TEXT':
+                    $parts[] = "'" . str_replace( "'", "''", $val ) . "'"; break;   // MySQL double quotes are a string
+                case $name === 'HEX_NUMBER':
+                    // MySQL's X'..' is a binary string, and the columns it is compared against are bytea
+                    // after the load. decode() gives bytea; a hex literal compared with text is residue.
+                    $hex = strtolower( $val );
+                    if ( str_starts_with( $hex, "x'" ) ) $hex = substr( $hex, 2, -1 );
+                    elseif ( str_starts_with( $hex, '0x' ) ) $hex = substr( $hex, 2 );
+                    if ( strlen( $hex ) % 2 ) $hex = '0' . $hex;
+                    $parts[] = "decode('" . $hex . "', 'hex')"; break;
+                case $name === 'LIKE_SYMBOL':
+                    $parts[] = 'ILIKE'; break;
+                case $name === 'SQL_CALC_FOUND_ROWS_SYMBOL':
+                    break;                                                          // dropped
+                case isset( self::EXTRACT_OF[ $name ] ) && ( $toks[ $i + 1 ] ?? null ) && $toks[ $i + 1 ]->get_name() === 'OPEN_PAR_SYMBOL':
+                    [ $inner, $i ] = self::take_parens( $toks, $i + 1 );
+                    $parts[] = 'EXTRACT(' . self::EXTRACT_OF[ $name ] . ' FROM ' . self::emit( $inner, $res ) . ')::int'; break;
+                case ( $name === 'SUM_SYMBOL' || $name === 'AVG_SYMBOL' ) && ( $toks[ $i + 1 ] ?? null ) && $toks[ $i + 1 ]->get_name() === 'OPEN_PAR_SYMBOL':
+                    [ $inner, $j ] = self::take_parens( $toks, $i + 1 );
+                    $ref = self::column_ref( $inner );
+                    if ( $ref !== null && self::is_text_column( $ref ) ) {
+                        // MySQL coerces a text column in an aggregate; PostgreSQL will not, so cast, treating
+                        // the empty string as null the way MySQL's coercion treats it as zero-ish
+                        $parts[] = strtoupper( $val ) . '(NULLIF(' . self::emit( $inner, $res ) . ", '')::numeric)";
+                        $i = $j; break;
+                    }
+                    if ( $ref !== null && self::$schema ) {
+                        $bare = str_contains( $ref, '.' ) ? substr( strtolower( $ref ), strrpos( strtolower( $ref ), '.' ) + 1 ) : strtolower( $ref );
+                        if ( ! isset( self::$schema[ strtolower( $ref ) ] ) && ! isset( self::$schema[ $bare ] ) )
+                            $res['aggregate over a column the schema does not name'] = 1;
+                    }
+                    $parts[] = strtoupper( $val ) . '(' . self::emit( $inner, $res ) . ')'; $i = $j; break;
+                case $name === 'UNIX_TIMESTAMP_SYMBOL' || ( $name === 'IDENTIFIER' && strcasecmp( $val, 'UNIX_TIMESTAMP' ) === 0 ):
+                    // MySQL's seconds since the epoch, as an integer, with no argument meaning now
+                    if ( ( $toks[ $i + 1 ] ?? null ) && $toks[ $i + 1 ]->get_name() === 'OPEN_PAR_SYMBOL' ) {
+                        [ $inner, $j ] = self::take_parens( $toks, $i + 1 );
+                        $arg = $inner ? self::emit( $inner, $res ) : 'now()';
+                        $parts[] = 'EXTRACT(EPOCH FROM ' . $arg . ')::bigint'; $i = $j; break;
+                    }
+                    $parts[] = 'EXTRACT(EPOCH FROM now())::bigint'; break;
+                case ( $name === 'IDENTIFIER' || str_ends_with( $name, '_SYMBOL' ) )
+                      && isset( self::funcs()[ strtoupper( $val ) ] )
+                      && ( $toks[ $i + 1 ] ?? null ) && $toks[ $i + 1 ]->get_name() === 'OPEN_PAR_SYMBOL':
+                    [ $inner, $j ] = self::take_parens( $toks, $i + 1 );
+                    $args = self::split_list( self::emit( $inner, $res ) );
+                    $parts[] = ( self::funcs()[ strtoupper( $val ) ] )( array_map( 'trim', $args ) );
+                    $res[ strtoupper( $val ) . ': translated to the PostgreSQL equivalent' ] = 1;
+                    $i = $j; break;
+                case $name === 'IFNULL_SYMBOL' || ( $name === 'IDENTIFIER' && strcasecmp( $val, 'IFNULL' ) === 0 ):
+                    $parts[] = 'COALESCE'; break;
+                case $name === 'RAND_SYMBOL':
+                    $parts[] = 'random'; break;
+                case $name === 'LIMIT_SYMBOL':
+                    // LIMIT a, b  ->  LIMIT b OFFSET a
+                    $a = $toks[ $i + 1 ] ?? null; $c = $toks[ $i + 2 ] ?? null; $b = $toks[ $i + 3 ] ?? null;
+                    if ( $a && $c && $b && $a->get_name() === 'INT_NUMBER' && $c->get_name() === 'COMMA_SYMBOL' && $b->get_name() === 'INT_NUMBER' ) {
+                        $parts[] = 'LIMIT ' . $b->get_value() . ' OFFSET ' . $a->get_value(); $i += 3;
+                    } else { $parts[] = 'LIMIT'; }
+                    break;
+                case $name === 'JOIN_SYMBOL':
+                    // MySQL accepts a JOIN with its condition in the WHERE clause; PostgreSQL requires ON,
+                    // USING, or the word CROSS. The join is a cross join, and the WHERE still restricts it.
+                    $stop = [ 'WHERE_SYMBOL', 'GROUP_SYMBOL', 'ORDER_SYMBOL', 'LIMIT_SYMBOL', 'HAVING_SYMBOL',
+                              'UNION_SYMBOL', 'JOIN_SYMBOL', 'SEMICOLON_SYMBOL' ];
+                    $has_cond = false; $depth = 0;
+                    for ( $k = $i + 1; $k < $n; $k++ ) {
+                        $nm = $toks[ $k ]->get_name();
+                        if ( $nm === 'OPEN_PAR_SYMBOL' ) { $depth++; continue; }
+                        if ( $nm === 'CLOSE_PAR_SYMBOL' ) { $depth--; continue; }
+                        if ( $depth > 0 ) continue;           // a derived table has its own clauses
+                        if ( $nm === 'ON_SYMBOL' || $nm === 'USING_SYMBOL' ) { $has_cond = true; break; }
+                        if ( in_array( $nm, $stop, true ) ) break;
+                    }
+                    $prev = $parts ? strtoupper( trim( (string) end( $parts ) ) ) : '';
+                    if ( $has_cond || in_array( $prev, [ 'LEFT', 'RIGHT', 'FULL', 'OUTER', 'NATURAL', 'CROSS' ], true ) ) {
+                        $parts[] = 'JOIN'; break;       // an outer join without a condition is an error in both
+                    }
+                    if ( $prev === 'INNER' ) array_pop( $parts );
+                    $parts[] = 'CROSS JOIN';
+                    $res['JOIN without ON: emitted as CROSS JOIN, as MySQL reads it'] = 1;
+                    break;
+                case $name === 'LOCK_SYMBOL' && self::ahead( $toks, $i, [ 'IN_SYMBOL', 'SHARE_SYMBOL', 'MODE_SYMBOL' ] ):
+                    $parts[] = 'FOR SHARE'; $i += 3; break;
+                default:
+                    $parts[] = $val;
+            }
+            // residue a stateless token stream cannot resolve
+            if ( $name === 'FOUND_ROWS_SYMBOL' || ( $name === 'IDENTIFIER' && strcasecmp( $val, 'FOUND_ROWS' ) === 0 ) )
+                $res['FOUND_ROWS(): needs driver state, the count of the preceding SQL_CALC_FOUND_ROWS query'] = 1;
+            if ( $name === 'IDENTIFIER' && strcasecmp( $val, 'information_schema' ) === 0 )
+                $res['information_schema: needs the schema emulation of S2'] = 1;
+        }
+        return self::join_sql( $parts );
+    }
+
+
+    /** MySQL's column types, in the DDL a plugin runs itself, mapped to PostgreSQL's. */
+    private const DDL_TYPES = [
+        'tinyint' => 'smallint', 'smallint' => 'smallint', 'mediumint' => 'integer', 'int' => 'integer',
+        'integer' => 'integer', 'bigint' => 'bigint', 'tinytext' => 'text', 'mediumtext' => 'text',
+        'longtext' => 'text', 'text' => 'text', 'datetime' => 'timestamp', 'double' => 'double precision',
+        'float' => 'real', 'tinyblob' => 'bytea', 'blob' => 'bytea', 'mediumblob' => 'bytea',
+        'longblob' => 'bytea', 'binary' => 'bytea', 'varbinary' => 'bytea', 'json' => 'jsonb',
+        'enum' => 'text', 'set' => 'text', 'year' => 'smallint', 'bit' => 'bit',
+    ];
+
+    /**
+     * Translate the DDL a plugin runs for itself. A plugin creates and alters its own tables at runtime
+     * through dbDelta or its own migrations, so the driver must carry the types, the identity column and
+     * the inline keys. The index definitions are dropped and recorded: an index is performance, and
+     * PostgreSQL wants it as a separate statement.
+     */
+    private static function ddl( string $pg, array &$res ): string {
+        if ( ! preg_match( '/^\s*(CREATE\s+TABLE|ALTER\s+TABLE)/i', $pg ) ) return $pg;
+        // types: name, optional width, optional unsigned/zerofill
+        $pg = preg_replace_callback(
+            '/\b(' . implode( '|', array_keys( self::DDL_TYPES ) ) . ')\b(?:\s*(\(\s*\d+\s*(?:,\s*\d+\s*)?\)))?((?:\s+(?:unsigned|zerofill))*)/i',
+            function ( $m ) {
+                $t = self::DDL_TYPES[ strtolower( $m[1] ) ];
+                // a width means nothing in PostgreSQL except for the string types
+                $keep = in_array( $t, [ 'text', 'bit' ], true ) && ! empty( $m[2] ) && $t === 'bit';
+                return $t . ( $keep ? $m[2] : '' );
+            }, $pg );
+        $pg = preg_replace( '/\b(varchar|char|decimal|numeric)\b(?:\s*(\(\s*\d+\s*(?:,\s*\d+\s*)?\)))?((?:\s+(?:unsigned|zerofill))*)/i', '$1$2', $pg );
+        // the identity column
+        if ( preg_match( '/\bAUTO_INCREMENT\b/i', $pg ) ) {
+            $pg = preg_replace( '/\bAUTO_INCREMENT\b(?!\s*=)/i', 'GENERATED BY DEFAULT AS IDENTITY', $pg, 1 );
+            $pg = preg_replace( '/\s*\bAUTO_INCREMENT\s*=\s*\d+/i', '', $pg );
+            $pg = preg_replace( '/\s*\bAUTO_INCREMENT\b/i', '', $pg );
+        }
+        // ALTER TABLE t ADD [UNIQUE] KEY|INDEX n (cols): PostgreSQL makes an index with its own statement
+        if ( preg_match( '/^\s*ALTER\s+TABLE\s+"?([\w$]+)"?\s+ADD\s+(UNIQUE\s+)?(?:KEY|INDEX)\s+(?:"?([\w$]+)"?\s*)?(\([^()]*\))\s*$/i', $pg, $m ) ) {
+            $table = strtolower( $m[1] );
+            $uniq = $m[2] ? 'UNIQUE ' : '';
+            $cols = $m[4];
+            $name = $m[3] ? strtolower( $m[3] ) : $table . '_' . substr( md5( $cols ), 0, 8 ) . '_idx';
+            return 'CREATE ' . $uniq . 'INDEX IF NOT EXISTS "' . $name . '" ON "' . $table . '" ' . $cols;
+        }
+        // inline keys: UNIQUE stays as a constraint, the rest are indexes PostgreSQL wants separately
+        $pg = preg_replace( '/\bUNIQUE\s+(?:KEY|INDEX)\b(?:\s+"[^"]*"|\s+\w+)?\s*(\([^()]*\))/i', 'UNIQUE $1', $pg );
+        $before = $pg;
+        $pg = preg_replace( '/,\s*(?:FULLTEXT\s+|SPATIAL\s+)?(?:KEY|INDEX)\b(?:\s+"[^"]*"|\s+\w+)?\s*\([^()]*\)/i', '', $pg );
+        if ( $pg !== $before ) $res['DDL index definitions dropped: PostgreSQL wants a separate CREATE INDEX'] = 1;
+        // table options
+        $pg = preg_replace( '/\s*\b(ENGINE|DEFAULT\s+CHARSET|CHARACTER\s+SET|COLLATE|ROW_FORMAT)\s*=?\s*[\w$]+/i', '', $pg );
+        if ( preg_match( '/\bON\s+UPDATE\s+CURRENT_TIMESTAMP\b/i', $pg ) ) {
+            $pg = preg_replace( '/\s*\bON\s+UPDATE\s+CURRENT_TIMESTAMP(\s*\(\s*\))?/i', '', $pg );
+            $res['ON UPDATE CURRENT_TIMESTAMP dropped: PostgreSQL needs a trigger'] = 1;
+        }
+        $pg = preg_replace( "/\bDEFAULT\s+'0000-00-00( 00:00:00)?'/i", "DEFAULT '0001-01-01$1'", $pg );
+        return $pg;
+    }
+
+    /**
+     * MySQL coerces the branches of a CASE to one type; PostgreSQL requires them to match already. Where a
+     * branch returns text and another a number, the numbers become text, which is the coercion MySQL would
+     * have applied. A nested CASE is recorded rather than guessed at.
+     */
+    private static function case_types( string $pg, array &$res ): string {
+        if ( ! preg_match( '/\bCASE\b/i', $pg ) ) return $pg;
+        $tables = self::tables_of( $pg );
+        return preg_replace_callback( '/\bCASE\b(.*?)\bEND\b/is', function ( $m ) use ( &$res, $tables ) {
+            $body = $m[1];
+            if ( preg_match( '/\bCASE\b/i', $body ) ) { $res['nested CASE: branch types not reconciled'] = 1; return $m[0]; }
+            if ( ! preg_match_all( '/\b(?:THEN|ELSE)\s+("(?:[^"]*)"|\'(?:[^\']*)\'|-?\d+(?:\.\d+)?)/i', $body, $ops, PREG_SET_ORDER ) ) return $m[0];
+            $kinds = [];
+            foreach ( $ops as $o ) {
+                $v = $o[1];
+                if ( $v[0] === "'" ) { $kinds['text'] = 1; continue; }
+                if ( $v[0] !== '"' ) { $kinds['number'] = 1; continue; }
+                $t = self::column_type( $v, $tables );
+                if ( $t === null ) { $kinds['unknown'] = 1; }
+                elseif ( in_array( $t, [ 'text', 'character varying', 'character' ], true ) ) { $kinds['text'] = 1; }
+                elseif ( $t === 'bytea' ) { $kinds['bytea'] = 1; }
+                else { $kinds['number'] = 1; }
+            }
+            unset( $kinds['unknown'] );
+            if ( count( $kinds ) < 2 ) return $m[0];
+            // MySQL coerces the branches to a string; do that explicitly, and encode bytes the way MySQL
+            // shows them rather than the way PostgreSQL casts them
+            $res['CASE branches of mixed type: reconciled as text, as MySQL coerces them'] = 1;
+            $body = preg_replace_callback( '/\b(THEN|ELSE)(\s+)("(?:[^"]*)"|-?\d+(?:\.\d+)?)/i', function ( $b ) use ( $tables ) {
+                $v = $b[3];
+                if ( $v[0] !== '"' ) return $b[1] . $b[2] . "'" . $v . "'";
+                $t = self::column_type( $v, $tables );
+                if ( $t === 'bytea' ) return $b[1] . $b[2] . "encode(" . $v . ", 'hex')";
+                if ( $t !== null && ! in_array( $t, [ 'text', 'character varying', 'character' ], true ) ) return $b[1] . $b[2] . $v . '::text';
+                return $b[1] . $b[2] . $v;
+            }, $body );
+            return 'CASE' . $body . 'END';
+        }, $pg );
+    }
+
+    private static function ahead( array $toks, int $i, array $names ): bool {
+        foreach ( $names as $k => $want ) { $t = $toks[ $i + 1 + $k ] ?? null; if ( ! $t || $t->get_name() !== $want ) return false; }
+        return true;
+    }
+    /** Collect the tokens inside a balanced paren group starting at $i (an OPEN_PAR); returns [inner, index of CLOSE_PAR]. */
+    private static function take_parens( array $toks, int $i ): array {
+        $depth = 0; $inner = []; $n = count( $toks );
+        for ( $j = $i; $j < $n; $j++ ) {
+            $nm = $toks[ $j ]->get_name();
+            if ( $nm === 'OPEN_PAR_SYMBOL' ) { $depth++; if ( $depth === 1 ) continue; }
+            if ( $nm === 'CLOSE_PAR_SYMBOL' ) { $depth--; if ( $depth === 0 ) return [ $inner, $j ]; }
+            $inner[] = $toks[ $j ];
+        }
+        return [ $inner, $n - 1 ];
+    }
+    /** Join emitted pieces with spacing that keeps SQL valid and readable. */
+    private static function join_sql( array $parts ): string {
+        $s = ''; $noSpaceBefore = [ ',', ')', '.', ';' ]; $noSpaceAfter = [ '(', '.' ];
+        $prev = '';
+        foreach ( $parts as $p ) {
+            if ( $p === '' ) continue;
+            if ( $s !== '' && ! in_array( $p, $noSpaceBefore, true ) && ! in_array( $prev, $noSpaceAfter, true ) ) $s .= ' ';
+            $s .= $p; $prev = $p;
+        }
+        return $s;
+    }
+
+
+    /**
+     * MySQL's INSERT ... ON DUPLICATE KEY UPDATE becomes PostgreSQL's INSERT ... ON CONFLICT (key) DO UPDATE,
+     * and VALUES(col) in the update list becomes EXCLUDED.col. The conflict target is the table's primary key
+     * from the schema dump; without it the statement cannot be translated and is reported.
+     */
+    private static function upsert( string $pg, array $toks, array &$res ): string {
+        if ( ! preg_match( '/^(.*?)\s+ON\s+DUPLICATE\s+KEY\s+UPDATE\s+(.*)$/is', $pg, $m ) ) return $pg;
+        $head = $m[1]; $set = $m[2];
+        if ( ! preg_match( '/^\s*INSERT\s+(?:IGNORE\s+)?INTO\s+"?([a-z0-9_]+)"?/i', $head, $tm ) ) {
+            $res['ON DUPLICATE KEY on an unrecognised target'] = 1; return $pg;
+        }
+        // the columns the insert supplies, from its column list
+        $insertCols = [];
+        if ( preg_match( '/^\s*INSERT\s+(?:IGNORE\s+)?INTO\s+"?[a-z0-9_]+"?\s*\(([^)]*)\)/i', $head, $cm ) ) {
+            foreach ( explode( ',', $cm[1] ) as $c ) $insertCols[] = strtolower( trim( trim( $c ), '" ' ) );
+        }
+        $target = self::conflict_target( $tm[1], $insertCols );
+        if ( $target === null ) { $res['ON DUPLICATE KEY without a known conflict target'] = 1; return $pg; }
+        $set = preg_replace( '/\bVALUES\s*\(\s*("?[a-z0-9_]+"?)\s*\)/i', 'EXCLUDED.$1', $set );
+        $res['ON DUPLICATE KEY -> ON CONFLICT'] = 1;
+        return $head . ' ON CONFLICT (' . $target . ') DO UPDATE SET ' . $set;
+    }
+
+    /** The bare column name of each comma-separated select-list item: the last identifier in the item. */
+    private static function bare_columns( array $selectList ): array {
+        $out = []; $cur = null; $depth = 0;
+        foreach ( $selectList as $t ) {
+            $nm = $t->get_name();
+            if ( $nm === 'OPEN_PAR_SYMBOL' ) $depth++;
+            elseif ( $nm === 'CLOSE_PAR_SYMBOL' ) $depth--;
+            elseif ( $depth === 0 && $nm === 'COMMA_SYMBOL' ) { if ( $cur !== null ) $out[] = $cur; $cur = null; continue; }
+            if ( in_array( $nm, [ 'IDENTIFIER', 'BACK_TICK_QUOTED_ID' ], true ) ) $cur = strtolower( $t->get_value() );
+        }
+        if ( $cur !== null ) $out[] = $cur;
+        return $out;
+    }
+    /**
+     * PostgreSQL requires every ORDER BY expression of a SELECT DISTINCT to appear in the select list.
+     * Where MySQL sorted by a column outside the list, wrap: the inner query keeps DISTINCT and adds the
+     * sort columns, the outer selects the original list and sorts.
+     */
+    private static function wrap_distinct_order_by( string $pg, array $toks, array &$res ): string {
+        $names = array_map( fn( $t ) => $t->get_name(), $toks );
+        if ( ( $names[0] ?? '' ) !== 'SELECT_SYMBOL' ) return $pg;
+        $hasDistinct = ( $names[1] ?? '' ) === 'DISTINCT_SYMBOL';
+        if ( ! $hasDistinct ) return $pg;
+        // find top-level FROM and ORDER BY
+        $depth = 0; $from = -1; $order = -1;
+        for ( $i = 0; $i < count( $toks ); $i++ ) {
+            $nm = $names[ $i ];
+            if ( $nm === 'OPEN_PAR_SYMBOL' ) $depth++;
+            elseif ( $nm === 'CLOSE_PAR_SYMBOL' ) $depth--;
+            elseif ( $depth === 0 && $nm === 'FROM_SYMBOL' && $from < 0 ) $from = $i;
+            elseif ( $depth === 0 && $nm === 'ORDER_SYMBOL' && $order < 0 ) $order = $i;
+        }
+        if ( $from < 0 || $order < 0 ) return $pg;
+        $selectList = array_slice( $toks, 2, $from - 2 );
+        $body       = array_slice( $toks, $from, $order - $from );
+        $orderPart  = array_slice( $toks, $order );          // ORDER BY ... [LIMIT ...]
+        // the sort expressions, up to a LIMIT
+        $sortToks = []; foreach ( array_slice( $orderPart, 2 ) as $t ) { if ( $t->get_name() === 'LIMIT_SYMBOL' ) break; $sortToks[] = $t; }
+        $limitToks = []; $seen = false; foreach ( $orderPart as $t ) { if ( $t->get_name() === 'LIMIT_SYMBOL' ) $seen = true; if ( $seen ) $limitToks[] = $t; }
+        // sort columns already in the select list? compare the bare identifier names
+        $listIds = []; foreach ( $selectList as $t ) if ( in_array( $t->get_name(), [ 'IDENTIFIER', 'BACK_TICK_QUOTED_ID' ], true ) ) $listIds[] = strtolower( $t->get_value() );
+        $sortIds = []; foreach ( $sortToks as $t ) if ( in_array( $t->get_name(), [ 'IDENTIFIER', 'BACK_TICK_QUOTED_ID' ], true ) ) $sortIds[] = strtolower( $t->get_value() );
+        $missing = array_values( array_diff( $sortIds, $listIds ) );
+        if ( ! $missing ) return $pg;
+        $res['DISTINCT with ORDER BY outside the list: wrapped'] = 1;
+        // split the sort into its expressions and their directions: the expressions join the inner select
+        // list, the directions stay in the outer ORDER BY, or ASC leaks into the select list
+        $sortExprToks = []; $dirs = []; $item = []; $depth = 0;
+        $flush = function () use ( &$sortExprToks, &$item ) { if ( $item ) { $sortExprToks[] = $item; $item = []; } };
+        foreach ( $sortToks as $t ) {
+            $nm = $t->get_name();
+            if ( $nm === 'OPEN_PAR_SYMBOL' ) $depth++;
+            elseif ( $nm === 'CLOSE_PAR_SYMBOL' ) $depth--;
+            if ( $depth === 0 && $nm === 'COMMA_SYMBOL' ) { $flush(); continue; }
+            if ( $depth === 0 && in_array( $nm, [ 'ASC_SYMBOL', 'DESC_SYMBOL' ], true ) ) { $dirs[ count( $sortExprToks ) ] = strtoupper( $t->get_value() ); continue; }
+            $item[] = $t;
+        }
+        $flush();
+        // each sort expression gets a name of its own in the subquery, because an expression has no column
+        // name to refer to from outside: "meta_value + 0" is not a column called meta_value
+        $innerAdds = implode( ', ', array_map(
+            fn( $k, $it ) => self::emit( $it, $res ) . ' AS "bed_sort_' . $k . '"',
+            array_keys( $sortExprToks ), $sortExprToks ) );
+        $inner = 'SELECT DISTINCT ' . self::emit( $selectList, $res ) . ', ' . $innerAdds . ' ' . self::emit( $body, $res );
+        // the subquery exposes its columns unqualified, so the outer list must drop the table qualifiers:
+        // SELECT t.term_id ... becomes SELECT term_id FROM ( ... ) s
+        $outerList = implode( ', ', array_map( fn( $c ) => '"' . $c . '"', self::bare_columns( $selectList ) ) );
+        // the outer sort refers to the inner column by its bare name
+        $sortCols = []; foreach ( array_keys( $sortExprToks ) as $k ) {
+            $sortCols[] = '"bed_sort_' . $k . '"' . ( isset( $dirs[ $k ] ) ? ' ' . $dirs[ $k ] : '' );
+        }
+        $outerSort = implode( ', ', $sortCols );
+        $tail = $limitToks ? ' ' . self::emit( $limitToks, $res ) : '';
+        return 'SELECT ' . $outerList . ' FROM (' . $inner . ') s ORDER BY ' . $outerSort . $tail;
+    }
+}
+

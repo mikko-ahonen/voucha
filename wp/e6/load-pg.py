@@ -30,6 +30,38 @@ def pgtype(data_type, column_type, prec, scale, extra):
     if t == 'bit': return 'smallint'
     return 'text'
 
+# pgcrypto: a plugin that encrypts its own column calls MySQL's AES_ENCRYPT, which the driver translates
+# into pgcrypto's encrypt(). Without the extension that plugin's configuration cannot be read at all.
+pg('CREATE EXTENSION IF NOT EXISTS pgcrypto')
+
+def dump_rows(data: bytes):
+    """The rows of a tab-separated dump. A value that holds a newline is written as a backslash and a real
+    newline, so a row can span several lines and splitting on the newline alone cuts a row in half."""
+    rows = []
+    buf = b''
+    for line in data.split(b'\n'):
+        buf = line if buf == b'' else buf + b'\n' + line
+        trailing = len(buf) - len(buf.rstrip(b'\\'))
+        if trailing % 2 == 1:
+            continue                      # the backslash escapes the newline: the row continues
+        rows.append(buf); buf = b''
+    if buf != b'':
+        rows.append(buf)
+    return rows
+
+
+def unescape_tab(cell: bytes) -> bytes:
+    """Undo the escaping MariaDB's tab-separated dump applies, so the bytes can be re-encoded as hex."""
+    out = bytearray(); i = 0
+    while i < len(cell):
+        c = cell[i:i+1]
+        if c == b'\\' and i + 1 < len(cell):
+            nxt = cell[i+1:i+2]
+            out += {b'n': b'\n', b't': b'\t', b'r': b'\r', b'0': b'\x00', b'\\': b'\\'}.get(nxt, nxt)
+            i += 2; continue
+        out += c; i += 1
+    return bytes(out)
+
 tables = my("SHOW TABLES").split()
 NUL_SENTINEL = b'\\x01NUL\\x01'   # reversible stand-in for a NUL byte, reversed by the driver on read
 zero_dates = 0; loaded = 0; nul_rows = 0; failed = []
@@ -58,7 +90,17 @@ for t in tables:
                 # a zero-date default is invalid in PostgreSQL; rewrite it the way the data is rewritten
                 v = dflt.replace('0000-00-00 00:00:00', '0001-01-01 00:00:00').replace('0000-00-00', '0001-01-01')
                 d += " DEFAULT '" + v.replace("'", "''") + "'"
-        if nullable == 'NO': d += ' NOT NULL'
+        if nullable == 'NO':
+            d += ' NOT NULL'
+            # MySQL's non-strict mode supplies an implicit default for a NOT NULL column an insert omits,
+            # and WordPress and its plugins rely on it; PostgreSQL raises instead, so give the column the
+            # same implicit default by type (the Wordfence inserts that failed the S3 gate)
+            if 'auto_increment' not in extra.lower() and dflt == '@@NODEF@@' and 'DEFAULT' not in d:
+                if pgt in ('bigint', 'integer', 'smallint', 'double precision') or pgt.startswith('numeric'): d += ' DEFAULT 0'
+                elif pgt in ('text', 'char') or pgt.startswith('varchar') or pgt.startswith('character'): d += " DEFAULT ''"
+                elif pgt == 'timestamp': d += " DEFAULT '0001-01-01 00:00:00'"
+                elif pgt == 'date': d += " DEFAULT '0001-01-01'"
+                elif pgt == 'time': d += " DEFAULT '00:00:00'"
         defs.append(d)
     if pk: defs.append('PRIMARY KEY (' + ', '.join(f'"{c}"' for c in pk) + ')')
     if pg(f'DROP TABLE IF EXISTS "{t}"', f'CREATE TABLE "{t}" ({", ".join(defs)})') is None:
@@ -85,6 +127,24 @@ for t in tables:
         n = data.count(b'\\0'); nul_rows += n
         data = data.replace(b'\\0', NUL_SENTINEL)
         print(f'  {t}: {n} NUL bytes escaped')
+    # A bytea column takes bytes, and COPY's text format wants them written as PostgreSQL's hex escape.
+    # MariaDB's dump writes the bytes themselves, which COPY refuses, so the whole table fails to load and
+    # the site reads an empty table rather than an error. Three of the bed's tables are in this position,
+    # all of them Wordfence's, and one of them holds its settings.
+    bytea_at = [i for i, c in enumerate(cols) if pgtype(c[1], c[2], c[4], c[5], c[6]) == "bytea"]
+    if bytea_at:
+        out = []
+        for row in dump_rows(data):
+            if row == b'':
+                out.append(row); continue
+            cells = row.split(b'\t')
+            for i in bytea_at:
+                if i < len(cells) and cells[i] != b'\\N':
+                    raw = unescape_tab(cells[i])
+                    cells[i] = b'\\\\x' + raw.hex().encode()   # hex holds no tab and no newline
+            out.append(b'\t'.join(cells))
+        data = b'\n'.join(out)
+        print(f'  {t}: {len(bytea_at)} binary column(s) written as hex')
     open(path, 'wb').write(data)
     if pg(f'COPY "{t}" FROM \'{path}\' WITH (FORMAT text, NULL \'\\N\')') is None: print(f'  copy failed: {t}'); continue
     for name, dt, ct, nullable, prec, scale, extra, dflt in cols:

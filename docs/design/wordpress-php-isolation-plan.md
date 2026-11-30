@@ -105,6 +105,36 @@ available from data already captured.
 *Gate.* Per plugin, the share of its statements and its code paths that execute only out of band, and the
 boundary cost for those paths alone.
 
+## What the experiments found (30 November 2026)
+
+Four of the six ran. The numbers and the method are in `wordpress-feasibility-results.md`; the verdict is
+here, because this plan is what it answers.
+
+- **I1.** A page view makes 79,877 hook calls, 22,443 of them across a participant boundary, 597 distinct
+  hooks. The per-call boundary is dead on volume alone: at any plausible cost per crossing this is seconds
+  a page.
+- **I2.** Of those crossings, 98.9 percent carry only scalars, 1.1 percent carry objects, and none carry a
+  resource or a closure. So a faithful proxy is definable, which makes the I1 verdict the sharper one: the
+  boundary fails on cost, not on meaning.
+- **I5.** The interference that memory isolation would stop is real and the broker cannot see it. Two test
+  plugins demonstrated all four classes, with zero database statements between them: reading another
+  participant's configuration, altering its values on its own filter, shadowing a function it calls, and
+  reading a credential it holds. Three of the four need the capability boundary of I4; the one the
+  per-hook boundary would have stopped is the one I1 ruled out.
+- **I6.** Only 15 percent of statement shapes run exclusively out of band, and the two plugins whose shapes
+  are mostly out of band are the two smallest. One fresh process loading WordPress costs a median of 2.9
+  seconds, cold.
+
+**I3 and I4 were not run**, and on this evidence should not be. I3 would build the boundary I1 priced out
+of reach. I4 remains the only design that would stop three of I5's four classes, and it is also the one
+whose cost is least known; it belongs to a later iteration with the capability list as its own piece of
+work.
+
+The architecture's inward extension is therefore nothing for now. The isolation the broker delivers is the
+database confinement of the design's section 8, with the existing means around PHP beside it: a pool per
+site, a file-system root per site, an egress allowlist. This plan was written to be able to fail, and this
+is what that looks like.
+
 ## What each outcome means for the architecture
 
 - **I1 or I2 kills the per-hook boundary.** Then the architecture's inward extension is I6's out-of-band

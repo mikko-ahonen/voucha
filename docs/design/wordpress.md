@@ -1,6 +1,9 @@
 # Secure WordPress runtime on voucha
 
-*Version 0.2, 29 November 2026. Replaces the 0.1 proposal in `wp.md`.*
+*Version 0.3, 30 November 2026. Replaces the 0.1 proposal in `wp.md`. The broker of sections 6 to 8 is
+built and runs a site from PostgreSQL; `wordpress-broker-implementation.md` has the stage status and
+`wordpress-feasibility-results.md` the evidence. The plugin isolation of section 13 was measured and does
+not pay for itself; `wordpress-php-isolation-plan.md` records why.*
 
 ## 1. Objective
 
@@ -159,6 +162,22 @@ The honest summary is that the mechanism removes one step from a chain: a partic
 
 Grants for large plugins converge on most of the WordPress tables. The value is not in what such a plugin may read. It is in what no plugin may write without a name on the list.
 
+A failed statement need not end the span where the driver can undo it. Rule 7 rolls the span back when a
+statement inside it fails, because on MySQL the broker cannot undo that statement and cannot know what the
+participant did next. Where each statement runs behind a savepoint of its own, the failure is already
+undone and the rest of the request is sound, so the span still commits. WordPress needs this rather than
+merely benefiting from it: a plugin issues a statement it expects to fail on nearly every request, dbDelta
+and Elementor's table check among them, and ending the request over it loses the visitor's cart.
+
+A statement that fails costs more on PostgreSQL than on MySQL, and the span has to pay for it. MySQL leaves
+a transaction usable after a statement fails, and WordPress relies on that: a plugin issues a statement it
+expects to fail, reads the error and carries on. PostgreSQL aborts the transaction instead, and refuses
+every statement after it. Inside the request span each statement therefore runs behind a savepoint of its
+own, re-used rather than accumulated, so a failure costs that statement alone. Re-use is not a detail: a
+savepoint per statement, kept, would leave hundreds of open subtransactions on a page view, and
+PostgreSQL's performance falls off past sixty-four of them. The cost belongs in the overhead measurement of
+section 12.
+
 ## 9. Migration per site
 
 The input is the site's own statements, which make a closed set. The pipeline has five steps.
@@ -172,6 +191,13 @@ The input is the site's own statements, which make a closed set. The pipeline ha
 An optional sixth step rewrites the SQL strings in the plugin source from the same syntax tree. A plugin update overwrites the rewrite, so the step is for sites whose plugin set is frozen. On old PHP that is every site, because WordPress stops updating plugins whose new version needs a newer PHP. The runtime layer remains the safety net for what the rewrite missed.
 
 The parser is not written here. The WordPress SQLite driver's parser is pure PHP and carries the corpus. For the JVM broker, Apache ShardingSphere's grammars parse MySQL and PostgreSQL and are maintained. The project writes a PostgreSQL generator and the emulations of step 2, and inherits the tests.
+
+Two faults in copying the data were found by running it, and both are silent rather than loud. MariaDB's
+dump writes a binary column's bytes as themselves, which PostgreSQL's `COPY` refuses, so a table is skipped
+and the site reads it as empty instead of failing: three tables of 151 on the bed, one of them holding a
+plugin's settings. And a dumped value that holds a newline is written as a backslash and a real newline, so
+a row spans several lines and splitting the dump on the newline cuts a row in half. A migration must count
+the rows it loaded against the rows it read, per table, and refuse to cut over on a mismatch.
 
 ## 10. Effects and processes
 
@@ -212,7 +238,14 @@ Each stage ends with a number or a verdict.
 - Whether a request-scoped transaction is viable on a commerce site, measured by lock hold time.
 - Statement shapes with table names built at runtime, and how far normalisation carries them.
 - The single `wp-content/db.php` slot. WordPress allows one database drop-in, and the broker takes it. A database-cache plugin, W3 Total Cache being the clear case, installs its own `wp-content/db.php` when its database cache is turned on, and WordPress serves only one. The broker must subsume the cache plugin's function or the operator must not run a database-cache plugin; the same contest holds for `object-cache.php` (W3 Total Cache, LiteSpeed) and `advanced-cache.php` (W3 Total Cache, WP Super Cache). Measured on a 27-plugin bed (feasibility results, #2).
-- Isolating plugins across PHP processes, for which `wordpress-php-isolation-plan.md` is the plan of record, six experiments ordered so the cheapest can end the line of work. Plugins share one namespace, pass objects by reference and hold references into the global query and post, so every hook call across a process boundary carries shared objects. The experiment is a page view with two plugins in two processes, measured. Until it is run, the isolation delivered is the database confinement of section 8 and the existing means around PHP, a pool per site, a file-system root per site and an egress allowlist.
+- Isolating plugins across PHP processes: measured on 30 November 2026, and closed. A page view makes 22,443
+  cross-participant hook calls, which prices a boundary at the hook out of reach. A boundary around
+  out-of-band execution, which was the likely answer, covers 15 percent of statement shapes at 2.9 seconds
+  a crossing in a cold process. The interference that memory isolation would stop is real, and the broker
+  cannot see any of it, but three of its four classes need a capability boundary whose cost nobody has
+  measured. So the isolation delivered is the database confinement of section 8, with the existing means
+  around PHP beside it: a pool per site, a file-system root per site, an egress allowlist.
+  `wordpress-php-isolation-plan.md` keeps the numbers and what would reopen the question.
 - Whether a patched and an unpatched PHP of the same version need telling apart. They report the same version number inside WordPress. The broker protects the database regardless of the PHP version, and that is the argument to a host.
 
 Outside this document: a general platform for legacy applications, and the rewriting of plugins beyond their SQL strings. The principle of the 0.1 proposal stands and is now a property. Shared transactional state without shared privileges is P1 and P2 together, enforced by the broker and checked on the model.
