@@ -413,3 +413,36 @@ Five findings, four of them things the seven-plugin bed could not have shown.
 **Gate passed.** The database refuses a control write to a role the policy does not name for it, with no broker in the path. This is the enforcement MariaDB cannot express at any granularity, because its grants are table-level and the rule distinguishes rows within a table.
 
 **Two findings from building it.** First, row-level security refuses *silently* in the UPDATE case: the policy's USING clause makes the control row invisible, so the statement affects zero rows instead of raising an error. That is safe, and it is why the broker must still refuse loudly in PHP, with the database as the quiet net beneath. A test that only checks for an error will report a blocked write as allowed, which mine did until corrected. Second, and this belongs to S2, the schema loader dropped MySQL's column defaults: WordPress's `user_url` and `user_activation_key` are `NOT NULL DEFAULT ''` in MySQL, and an insert that omits them succeeds there and fails on PostgreSQL. Carrying column defaults is a requirement of the schema translator, not an optimisation.
+
+## S1 and S2: the driver core and the schema translator (30 November 2026)
+
+*Broker implementation plan, stages S1 and S2. `wp/s1/translate.php` is the driver core: it lexes with WordPress's own MySQL lexer, so detection is sound rather than pattern-matched, and emits PostgreSQL by walking the token stream with node-level rewrites. `wp/s1/gate.sh` dumps the PostgreSQL column types the casts need and runs the captured corpus differentially against MariaDB. `wp/e6/load-pg.py` is the schema translator and loader.*
+
+### S1, the driver core
+
+| Run | Agreement on 232 SELECT shapes |
+|---|---|
+| the regex path it replaces (replay-v2) | 87% |
+| lexer-driven, first run | 88.8% |
+| with zero-date literals rewritten | 89.2% |
+| with schema-driven casts | **90.1%** |
+
+The rules it implements: backticked identifiers to lower-case quoted, `LIKE` to `ILIKE`, date parts to `EXTRACT`, `IFNULL` to `COALESCE`, `RAND` to `random`, `LIMIT a,b` to `LIMIT b OFFSET a`, `LOCK IN SHARE MODE` to `FOR SHARE`, `SQL_CALC_FOUND_ROWS` dropped, zero-date literals rewritten as the data is, and aggregates over a text column cast with `NULLIF(x,'')::numeric`. The one structural rule is the `DISTINCT` wrap: where MySQL sorted by a column outside a `DISTINCT` select list, the statement becomes an outer select over a subquery that carries the sort columns.
+
+**Three bugs the gate found in my own work, each a lesson about the boundary.** The outer query of the `DISTINCT` wrap kept the table qualifiers, which do not exist outside the subquery; the outer list must use bare column names. The sort direction `ASC` leaked into the inner select list, because the sort expressions and their directions had to be separated. And the schema lookup failed on `SUM(postmeta.meta_value)` because `postmeta` is a table *alias*, which the catalogue does not know, so the lookup now falls back to the bare column name, recorded in the dump when its type is the same in every table.
+
+**The residue, 23 of 232, is named and none of it is a parser failure.** Unmapped MySQL functions led by `FOUND_ROWS()`, which cannot be translated statelessly because it reports the count of the preceding `SQL_CALC_FOUND_ROWS` query and so needs driver state. Six differing-row cases on the volatile tables, the options autoload set and the action-scheduler queue, whose contents change between the two reads. Two `GROUP BY` not on a key and two `DISTINCT` over expressions rather than columns, both needing the parse tree the translator currently uses only for detection. One mixed-type `CASE`. And one `information_schema` query reading a column that exists only in MySQL, which is S2's work.
+
+### S2, the schema translator
+
+| Measure | Before | After |
+|---|---|---|
+| tables created of 151 | 150, then 73 after a regression | 148 |
+| rows, MariaDB against PostgreSQL | 23,937 / 23,716 | 24,046 / 23,998 |
+| rows dropped for NUL bytes | 122 | none, 1,348 NUL bytes escaped reversibly |
+| `wp_users` columns carrying their default | 0 | 9 |
+| an insert omitting defaulted columns | failed | succeeds |
+
+**Two gaps closed, and the gate caught both regressions I introduced closing them.** MySQL's column defaults were being dropped, so `user_url NOT NULL DEFAULT ''` became `NOT NULL` with no default and an insert that omits the column succeeded on MySQL and failed on PostgreSQL; that was the S4 test's failure, now fixed. Carrying the defaults then broke 78 tables, because a zero-date default is invalid in PostgreSQL and had to be rewritten the way the stored data is. Eight further tables failed because a `binary` column's MySQL default is an escaped-NUL string that is not a `bytea` literal, so those defaults are dropped, which is safe since every insert supplies the column. The loader now names the tables that fail to create, so a regression of this kind cannot hide again.
+
+**NUL bytes no longer cost rows.** PHP serialises protected and private property names with a NUL, which PostgreSQL's text type refuses, and the loader used to drop those rows and break parity. They are now escaped to a reversible sentinel, which the driver must reverse on read or PHP's `unserialize` will not see the names it wrote. That pairing is a requirement on the driver, recorded here because the loader alone cannot keep it.
