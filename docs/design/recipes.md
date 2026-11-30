@@ -167,3 +167,39 @@ So a single round of traffic cannot tell a dead plugin from one that waits to be
 can mean a feature is off rather than a plugin unused. The audit may therefore list candidates and must not
 recommend a deletion. What would settle it is a capture over days, the timestamps in the plugin's own data,
 and the owner's answer, which is the one piece of evidence no scan has.
+
+## 11. What a recipe is priced on, measured
+
+A recipe is identified by a construct, a plugin, and the version range it has been verified against. The
+range matters more than the version, and the bed says why. Three versions of WP-Optimize, scanned for a
+target of PHP 8.4:
+
+| version | PHP files | distinct findings |
+|---|---|---|
+| 4.7.1, the installed one | 597 | 6 |
+| 4.7.0, one release back | 592 | 6, the same labels with the same file counts |
+| 3.6.0, older | 540 | 10 |
+
+**A recipe survives a version bump for nothing.** Between 4.7.0 and 4.7.1 the plugin gained five PHP files
+and the finding set did not move at all. So the support obligation for an adjacent release is an automated
+re-run, and attention is owed only when the set changes.
+
+**Upgrading the plugin is often the cheapest recipe, and the audit should say so.** From 3.6.0 to 4.7.1 the
+author removed `mhash`, `MHASH_MD5` and `create_function` outright and cut `${var}` interpolation from five
+files to one. Four of the ten findings are answered by an update that costs the owner nothing. That belongs
+in the report before any button: of your findings, these go away if you update, these do not.
+
+**And these do not.** `utf8_encode` in three files, an implicitly nullable parameter in six, `E_STRICT`,
+`key_exists`, and an unguarded `get_magic_quotes_gpc` all survive into the current release of a maintained
+plugin. That residue is the market.
+
+**Lines are the wrong unit to price on.** The rule for `utf8_encode` is one rule whether it fires in three
+files or three hundred, so occurrences scale the review of the diff and not the writing of the rule. What
+the cost actually tracks is the number of distinct syntactic shapes the rule has to handle, plus the
+judgement each site needs where the transformation is not purely mechanical. Occurrences belong in the
+quote as a review multiplier, not as the basis.
+
+**The comparison that sells it.** A consultant doing this by hand reads 597 PHP files to find six findings
+in sixteen of them, for one plugin of twenty-seven, and has to do it again for every version and every
+site. The scan takes seconds and the result is reusable. That is the whole argument, and it does not depend
+on the recipe being clever.
