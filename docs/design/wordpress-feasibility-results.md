@@ -1055,6 +1055,35 @@ rewrite is sound only if the dynamic dispatch is mediated too, which is possible
 becomes known. `eval` cannot, and 27 occurrences is a tail small enough to treat as a policy failure and
 report. That is a verdict the audit should carry.
 
+**Patching php-src rather than replacing it.** This is a different proposition from the one above and a
+much better one: take the engine and change the few lines that make `$GLOBALS` special, rather than owe 964
+functions. Two things are worth knowing before anyone tries.
+
+The patch is small for `$GLOBALS` and large for the door that is actually used. WordPress and its plugins
+reach shared state with the keyword, not the array:
+
+| | occurrences in 32,082 files |
+|---|---|
+| `global $x;` | 6,774 |
+| `$GLOBALS` | 1,011 |
+
+The keyword compiles to a bind against the engine's symbol table and never touches `$GLOBALS`, so
+intercepting it means making the symbol table itself interceptable. That is a hash table the engine
+touches from everywhere, and putting a handler in front of lookups costs something on every global access.
+Freeing `$GLOBALS` alone would catch one access in seven.
+
+The objection that settles it is distribution rather than difficulty. The consultant installs files over
+SFTP on hosting they do not control, so a patched binary never arrives. And a product whose pitch is that
+the customer's PHP is out of support cannot ship a PHP that we maintain, rebuilt for every upstream
+security release, leaving a site the next consultant finds unsupportable.
+
+Where it does belong is the layer that owns the stack. Section 14 already says the platform embeds and
+supervises a PHP runtime, and a platform that embeds the runtime chooses it. A patched engine is also
+strictly stronger than a rewrite on the one thing a rewrite cannot reach, because enforcement in the VM
+sees a call assembled at runtime and `eval` alike, where the rewrite has a tail of 5,360 constructs and 27
+`eval`s. So the idea is scheduled rather than refused, and the rewrite is what gets the same doors open
+now, without owning a fork.
+
 **Targeting a PHP before 8.1, where `$GLOBALS` was still replaceable.** No, and for the product's own
 reason. The engagement exists because a PHP version loses support on 1 January 2027. A mechanism that
 needed the expiring version would depend on the condition it is sold to cure, could not run on the PHP the
