@@ -259,3 +259,59 @@ typed specification's properties and is proven with the framework's; the checkab
 a count, a sum or a collection field, is left to the simulator, the models and the oracle, and
 the report names it. Cardinality is stated as pair quantifiers (at most one, exactly one, none),
 which keeps the encoding cheap for the solver.
+
+## The SEPA four-node shape, read 30 November 2026
+
+The queue of 23 November ran the four-node shape (File, Batch, Transaction, Attempt) transition by
+transition under the current generator (`tmp/apa/sepa4s-FBTA`). At the time of reading, 32 of the 61
+transitions had a verdict: 10 pass, 16 disabled by the shape, 6 fail. Of the six failures, two are the
+solver running out of memory at 14 GB (transitions 18 and 47, after 8 and 10 hours) and are reruns, not
+counterexamples. The other four are read below. The shape is the first that holds an Attempt, so three
+of the four are guarantees the generator has never been asked for.
+
+**1. A fallback state reads the child's state where it must read the child's history (transitions 19,
+and probably 18).** A Batch in `BATCH_SCREEN_TRANSACTIONS` has two auto transitions: to
+`BATCH_PAY_TRANSACTIONS` under a guard that the counters cover the children, and to `BATCH_PROCESSING`
+with no guard. The second is the fallback, taken when the first guard fails. The generated rule
+(`FallbackStates`) says that a Batch in `BATCH_PROCESSING` entered from `BATCH_SCREEN_TRANSACTIONS` has
+something queued for it, or has a child Transaction whose state is outside the guard's counted states,
+`{TX_FAILED, TX_SCREENED}`. The counterexample's child is in `TX_COMPLETED`, which is outside that set
+by its current state and inside it by its history: the transaction was counted when it passed
+`TX_SCREENED` and has since moved on. The rule is satisfied, the invariant admits the state, and the
+quiescence conjunct then fails: the queue is empty, no effect is live, and the File is not terminal,
+because the Batch waits for a child that has already reported. The fix is to read the ranks the
+generator already derives instead of the current state: a child that has *never visited* any counted
+state. One line of `fallback-rules`, and the first rule of the generator found to be wrong rather than
+missing.
+
+**2. A final effect's outcome event is not tied to its status (transition 53).** The pre-state has
+`rail.inst.send` in `FAILED` with its *dispatch* event still queued and its *failure* event nowhere: not
+in the queue, and not consumed, since the owner has never visited the state the failure event leads to.
+The runtime cannot produce that state, because the transition that sets an effect to failed queues the
+failure event in the same step. The model has the status-to-event mapping already (`EffectEvent`) and
+uses it in the other direction, to accept a queued event. The rule to add is the converse: an effect
+that is not live has its outcome event queued, or its owner has visited a state that consuming the event
+leads to. Without it the invariant admits an attempt that waits in `ATTEMPT_INST_WAITING` for an answer
+that was already given and thrown away, and the quiescence conjunct fails.
+
+**3. A state entered only by a child's event does not imply the child reported (transition 48).** A
+Transaction enters `TX_PAY_RETRY_WAIT` only on `AttemptFailed`, which only an Attempt in
+`ATTEMPT_FAILED` emits. The counterexample's Transaction is in `TX_PAY_RETRY_WAIT` with its only Attempt
+in `ATTEMPT_DEBITED`, a state from which `ATTEMPT_FAILED` has not been visited. After the step the
+Transaction is `TX_FAILED` with a live child, which breaks the conjunct that a terminal parent has
+terminal children. The generator has this rule in the parent-to-child direction (`CommandedChildren`:
+once a commanding transition has fired, each child has the command queued or consumed) and not in the
+child-to-parent direction. The rule to add is its mirror, over the same first-entry analysis
+(`first-entry-only-via?`): a node in a state entered only by a child's event has a child of that type
+that visited the state emitting it.
+
+**4. The stale self-emitted event across a retry cycle (transition 46).** A Transaction in `TX_PAYING`
+has its own `TransactionGaveUp`, emitted from the retry-wait state of an earlier cycle, still queued
+behind the attempt's failure, and emits `TransactionRetry` in the step. One of the two will reach a
+state that neither handles nor ignores it, which the queue-acceptance rule of ticket #10 forbids. This
+is the frontier already named in the paper, the travel booking's three cross-cycle cases in SEPA's
+clothing, and it is not closed by any of the three rules above.
+
+Findings 1 to 3 are each a sentence about the runtime that the generator can derive from tables it
+already has. Finding 4 needs the counting history the paper's section 9.3 describes. The two memory
+failures need a bigger heap than 14 GB, which the host has.
