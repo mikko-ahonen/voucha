@@ -999,3 +999,66 @@ What it found on the bed, with the capture to settle it:
 | full-text `MATCH AGAINST` | 2 | in the code, not in the capture |
 | `wpdb`'s connection handle | 8 | a question for the capture and the handle log |
 | triggers, routines, events, spatial columns | none | facts about the data, which no code path can avoid |
+
+## What it would take to own the runtime, and the cheaper door (30 November 2026)
+
+Three ways to put the boundary inside the interpreter, in the order they occur to anyone: write an
+interpreter, extend php-src in C, or rewrite the code before php-src runs it. The measurements say the
+third, and they say it clearly.
+
+**An interpreter of our own.** `wp/audit/stdlib.php` counts what the installed code actually calls, with
+the tokeniser so a name in a comment is not counted:
+
+| | |
+|---|---|
+| PHP files read | 32,046 |
+| distinct PHP built-in functions called | 964 |
+| calls to them | 209,280 |
+
+That is the bill before a line of WordPress runs, and it excludes the extensions: PCRE's exact dialect,
+libxml's quirks, ICU, the serialisation byte format, destructor timing tied to reference counting. The
+history is unambiguous. Facebook built a PHP implementation with a large team, ran their own site on it,
+and then dropped PHP support because tracking php-src was unsustainable for them. Quercus is dead.
+PeachPie survives as a small team with a long compatibility tail. The implementation that works,
+Playground's php-wasm, compiles php-src rather than reimplementing it.
+
+It is also the wrong shape for this project twice over. Our customer cannot install a PHP extension, let
+alone a runtime, on shared hosting. And the method's own claim is that the application is kept whole while
+what is under it is replaced; owning the language the application is written in is the opposite of that.
+
+**Rewriting the code before it runs.** php-src stays the runtime, so the 964 functions stay PHP's and there
+is no compatibility tail to maintain. The rewrite happens once per plugin version, offline and cached, so a
+request pays nothing. nikic/PHP-Parser is the mature tool for it. And it reaches the doors PHP refuses at
+runtime: `global $wpdb;` becomes a mediated accessor, which is the `$GLOBALS` interception the language
+forbids; `ReflectionProperty::setAccessible` becomes a checked call, which closes I5's fourth class; a
+direct call into another participant's function becomes a checked call, which closes the third; and a check
+inserted in a loop header gives the timeout per participant that the BEAM has and PHP does not.
+
+What bounds it is the code the rewrite cannot follow, because a call assembled at runtime goes around it.
+`wp/audit/dynamic.php` counts that, and the first version of this count was wrong in the instructive way:
+it reported 12,362 unfollowable constructs by treating `Foo::$bar`, an ordinary static property read, as
+dynamic dispatch. Corrected:
+
+| construct | occurrences |
+|---|---|
+| a function named by a variable, `$f(...)` | 2,465 |
+| `call_user_func` and `call_user_func_array` | 947 |
+| a class named by a variable, `$cls::...` | 704 |
+| a method or property named by a variable | 572 |
+| `new $class` | 553 |
+| a variable variable | 92 |
+| `eval` | 27 |
+
+Five thousand three hundred and sixty in all, across 28 participants, and none of them is clean. So the
+rewrite is sound only if the dynamic dispatch is mediated too, which is possible: `call_user_func` and
+`$f(...)` can be rewritten into a checked dispatcher that applies the same policy at the moment the name
+becomes known. `eval` cannot, and 27 occurrences is a tail small enough to treat as a policy failure and
+report. That is a verdict the audit should carry.
+
+**Targeting a PHP before 8.1, where `$GLOBALS` was still replaceable.** No, and for the product's own
+reason. The engagement exists because a PHP version loses support on 1 January 2027. A mechanism that
+needed the expiring version would depend on the condition it is sold to cure, could not run on the PHP the
+site is moving to, and would arrive with its own expiry date. The restriction also landed because the old
+`$GLOBALS` blocked engine optimisations, so the language is moving away from it. Rewriting the code makes
+the question moot: the `global` door opens on 8.3 and later, by changing the code that walks through it
+rather than by asking the language for a key.
