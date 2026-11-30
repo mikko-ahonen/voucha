@@ -59,6 +59,24 @@ Statements per request on the bare bed, from MariaDB's Questions counter: shop p
 
 Two cautions on the numbers. The bed serves one request at a time from PHP's built-in server, so the proxy's connection pooling bought nothing here, and under concurrent load a pooled proxy would look better relative to direct connections. And the forwarder is Python; a native forwarder would cost less than 19 percent, so the hop's true floor is lower than measured.
 
+**Addendum, with a persistent object cache.** The first run had no persistent object cache, which no production site lacks, and the proxy's cost is per statement. `wp/e1/run-cached.sh` repeats the ShardingSphere measurement with the E7 drop-in in write-through mode, which is how a Redis cache behaves, after a warming round. PHP's opcode cache was on in both runs (3,300 scripts cached), and indexes do not enter, since both paths hit the same tables.
+
+| Page | Statements without the cache | With the cache |
+|---|---|---|
+| shop | 186 | 80 |
+| product | 207 | 53 |
+| Store API cart | 109 | 18 |
+| admin dashboard | 124 | 44 |
+
+| Group | n | direct p50 ms | proxied p50 ms | over | direct p95 ms | proxied p95 ms | over |
+|---|---|---|---|---|---|---|---|
+| all | 156 | 214.2 | 267.1 | 25% | 455.6 | 556.9 | 22% |
+| storefront | 60 | 143.7 | 188.9 | 31% | 241.1 | 268.7 | 11% |
+| store api | 20 | 104.0 | 103.3 | 0% | 659.4 | 848.0 | 29% |
+| admin | 72 | 271.0 | 316.2 | 17% | 455.6 | 556.9 | 22% |
+
+The cache cuts the statements per page by two thirds and the proxy's overhead from 106 percent to 25 percent at the median, within sight of the criterion. The verdict for stage 1 stands, because the drop-in costs nothing and needs no proxy, but the conclusion about the proxy changes: on a site with a persistent cache an off-the-shelf proxy is a quarter over, and a purpose-built one that forwards bytes and parses once per shape would be under the line. The first table also says what the bed's statement counts of E3 and E5 overstate: a cached site issues a third of the statements, and the shapes are the same.
+
 ## E2: attribution
 
 *30 November 2026. `wp/e2/db.php` is the shim, `wp/e2/bed-probe` the probe plugin, `wp/e2/test.py` the test. The test drives six flows through the shim with capture on, reads the participants the shim put on each statement, measures the stack walk, and compares page times with and without the shim.*
