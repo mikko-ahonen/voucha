@@ -372,3 +372,44 @@ Five findings, four of them things the seven-plugin bed could not have shown.
 **4. The drop-in slot is contested, and this is the real deployment conflict.** WordPress has one `wp-content/db.php` slot, and the broker occupies it. W3 Total Cache ships a `wp-content/db.php` template it installs when database caching is turned on, so the broker and a database-cache plugin cannot both own the slot. The same holds one level over: W3 Total Cache and LiteSpeed ship an `object-cache.php` that competes with the broker's cache drop-in, and W3 Total Cache and WP Super Cache ship an `advanced-cache.php`. The broker must either subsume the database-cache plugin's function or the operator must not run one. This is the sharpest harder-bed finding and belongs in the design's open questions.
 
 **5. Collation and case-folding agree, once the connection charset is right.** Ordering Finnish titles with ä, ö and å, and a case-insensitive match on a Finnish word, agree between MariaDB and PostgreSQL, the latter with `ILIKE` and the database's UTF-8 locale. A four-byte emoji, the flag 🇫🇮, agrees only when the MariaDB connection is `utf8mb4`, which is what WordPress sets. The test's default `utf8mb3` connection silently dropped every four-byte match and returned zero where PostgreSQL returned 54. The driver must pin `utf8mb4` on MariaDB and `UTF8` on PostgreSQL end to end, and a connection that does not is a silent-corruption bug, not an error.
+
+## I1 and I2: the per-hook runtime boundary is dead on volume (30 November 2026)
+
+*Isolation plan, experiments I1 and I2, answered by one instrumented run. `wp/i1/hook-census.php` loads as an mu-plugin and registers on the `all` hook, recording per hook its fires, the participants with callbacks on it, the participant that fired it (sampled one in twenty, from a shallow backtrace) and the argument types. `wp/i1/analyse.py` produces both gates. Measured over 39 requests on the 27-plugin bed.*
+
+| I1, boundary traffic | per request |
+|---|---|
+| hook fires, total | 79,877 |
+| fires with no registered callback | 55,685 |
+| same-participant only | 1,750 |
+| **cross-participant** | **22,443** |
+| distinct cross-participant hooks | 597 |
+
+| I2, can the arguments cross? | share of sampled arguments |
+|---|---|
+| scalars and arrays, cross by value | 98.9% |
+| objects, cross by value only | 1.1% |
+| resources, cannot cross | 0% |
+| closures, cannot cross | 0% |
+
+**The verdict, and it is a kill.** A per-hook runtime boundary on the render path would carry 22,443 crossings per request. At 50 µs for a local round trip with serialisation, that is over a second a page; at an optimistic 10 µs it is 224 ms. No host would pay it, and no amount of engineering removes the call count.
+
+**What is not the problem.** Serialisability is fine. Of the sampled arguments on cross-participant hooks, 98.9 percent are scalars or arrays, 1.1 percent are objects that can cross by value, and there were no resources and no closures at all. The design had expected the opposite, that `wpdb` handles and closures would make a faithful proxy undefinable. They do not appear. Isolation fails on volume, not on semantics, which is a more tractable kind of failure.
+
+**Where the volume sits.** It is concentrated, not spread. The translation hooks dominate: `gettext` alone is 444,033 of the 875,259 cross-participant fires, 51 percent, fired by WooCommerce into the translation plugins, with `gettext_with_context` and its default next. After them come the capability checks, `map_meta_cap` and `user_has_cap`, fired by core into many plugins. Every one of these is a pure function of scalars, so they are cacheable or batchable rather than proxyable, which is the one opening the census leaves.
+
+**Consequence for the plan.** I3 and I4 are not run as designed: measuring a boundary already known to cost a second a page would spend effort to confirm arithmetic. I6, isolating out-of-band execution where the interface is a request in and a response out, is the surviving route, and the census supports it, because the 22,443 crossings are the render path's, not cron's or a REST handler's. I5 remains worth doing before any boundary is built, since it is what would justify the cost.
+
+## S4: the policy compiled into PostgreSQL roles and row-level security (30 November 2026)
+
+*Broker implementation plan, stage S4. `wp/s4/compile-policy.py` turns the same policy file the broker enforces in PHP into 10 PostgreSQL roles, table privileges per the write grants, and row-level security with FORCE on the three control tables. `wp/s4/test.py` is the gate: it connects straight to PostgreSQL, assumes a participant's role, and attempts the writes with the broker entirely out of the path.*
+
+| Role | capability key | active-plugins option | users row | its ordinary writes |
+|---|---|---|---|---|
+| core, named for every control write | took effect | took effect | took effect | took effect |
+| woocommerce, ordinary grants only | refused | refused | refused | took effect |
+| akismet, no write grants | refused | refused | refused | refused |
+
+**Gate passed.** The database refuses a control write to a role the policy does not name for it, with no broker in the path. This is the enforcement MariaDB cannot express at any granularity, because its grants are table-level and the rule distinguishes rows within a table.
+
+**Two findings from building it.** First, row-level security refuses *silently* in the UPDATE case: the policy's USING clause makes the control row invisible, so the statement affects zero rows instead of raising an error. That is safe, and it is why the broker must still refuse loudly in PHP, with the database as the quiet net beneath. A test that only checks for an error will report a blocked write as allowed, which mine did until corrected. Second, and this belongs to S2, the schema loader dropped MySQL's column defaults: WordPress's `user_url` and `user_activation_key` are `NOT NULL DEFAULT ''` in MySQL, and an insert that omits them succeeds there and fails on PostgreSQL. Carrying column defaults is a requirement of the schema translator, not an optimisation.
