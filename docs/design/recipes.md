@@ -129,3 +129,41 @@ one is GPL too, and the recipe is published rather than owned. What is sold is t
 the verdict on the buyer's site and the responsibility for the change, which is how most commerce in this
 ecosystem already works. A recipe whose fix belongs upstream should go upstream, and then we stop shipping
 it. The catalogue shrinking is a good outcome, not a loss.
+
+## 9. Developed at cost, then resold
+
+The first buyer pays what the recipe costs to make, and the catalogue keeps it. Their alternative is
+consulting hours against an unbounded problem, so cost is already the cheap option for them, and every
+later site gets the same fix for nothing. That is the right trade on both sides.
+
+Two things about it need stating so the pricing lands on the right object.
+
+**What is resold is not the file.** A transformation derived from a GPL plugin is GPL, so the recipe is
+published. That costs nothing, because what the buyer is paying for is not the text. It is the verified
+application: the capture on their site, the differential verdict on their data, the cut-over, the rollback
+and the responsibility for the change. That part is not zero-marginal, it is the repeatable sale, and it is
+where the margin lives. Selling the artefact would be both unenforceable and beside the point.
+
+**The catalogue is an obligation as well as an asset.** A recipe a hundred sites depend on has to survive
+the next PHP release, the next plugin version and the bug found on site a hundred and one. That cost scales
+with the size of the catalogue, not with the number of sales, which argues for keeping the catalogue small:
+upstream what the plugin's author will take, and stop shipping it.
+
+## 10. Triage before the button
+
+A recipe that faithfully migrates a plugin nobody uses is money spent preserving a liability, and it enters
+the catalogue with its maintenance attached. So the audit should offer three verdicts per plugin and not
+one: fix it, remove it, or replace it.
+
+The honest difficulty is that the signals for "remove it" are weak, measured on the bed:
+
+| signal | what it found | what it means |
+|---|---|---|
+| issued no statement in a full traffic round | 1 real plugin, the importer | an importer correctly does nothing until someone imports |
+| has tables of its own with no rows in them | 3 plugins, Elementor among them | Elementor is in heavy use and the empty table is its telemetry, switched off |
+| has no tables at all | 18 of 30 | says nothing either way |
+
+So a single round of traffic cannot tell a dead plugin from one that waits to be asked, and an empty table
+can mean a feature is off rather than a plugin unused. The audit may therefore list candidates and must not
+recommend a deletion. What would settle it is a capture over days, the timestamps in the plugin's own data,
+and the owner's answer, which is the one piece of evidence no scan has.
