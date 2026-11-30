@@ -114,6 +114,39 @@ That is also why the broker on MySQL earns its place without being the product. 
 instrument that turns the scan's questions into a verdict, and it runs on the site as it stands, with no
 migration and no risk.
 
+## 4b. What can be mediated, and why that is a fact about PHP
+
+The broker works by standing where the application reaches a resource. It is worth knowing how many such
+places exist, because the answer bounds the architecture and it is a property of the language rather than of
+our effort.
+
+A door can be mediated when the application reaches the resource by calling a method on an object the host
+can replace. PHP lets that be intercepted completely. WordPress has three such doors, and all three are
+now in hand: `$wpdb` for the database, `$wp_object_cache` for the cache, and the hook table, which core
+reaches as `$wp_filter[$tag]->add_filter(...)` and duck-types, so it takes any object with those methods.
+
+Everything else WordPress shares is reached in ways PHP cannot intercept, measured on PHP 8.3.32:
+
+| attempt | result |
+|---|---|
+| assign an object to `$GLOBALS` | compile-time fatal: `$GLOBALS` can only be modified as `$GLOBALS[$name] = $value` |
+| bind `$GLOBALS` by reference, assign an array, unset it | the same fatal, and it is not catchable |
+| pass `$GLOBALS` to a function by reference | `Error`, it cannot be passed |
+| read a declared public property | read directly, `__get` never fires |
+| read it after `unset`, so `__get` can fire | intercepted, so interception costs the declared property |
+| take a reference to an intercepted property | notice, indirect modification has no effect, the write is lost |
+| write an element of an intercepted array | the same notice, the same silent loss |
+
+Two consequences. A host-backed object injected as `$GLOBALS` is not possible, and would be bypassed if it
+were, because WordPress reaches shared state with `global $wpdb;`, which binds the symbol table slot
+directly rather than going through `$GLOBALS`. And a proxy for WordPress's own objects would fail silently
+on exactly the patterns WordPress uses most, `$post->post_title` and `$wp_query->posts[3]` and the `&$this`
+of a filter.
+
+So the boundary of this architecture is three doors, and the reason is that PHP intercepts a method call
+completely, a property access partly, and a reference not at all. The database door is the one that
+matters, because the state behind it is the state that outlives the request.
+
 ## 5. Principles
 
 - **Enforce, do not trust.** The broker decides what a statement may do. A plugin's discipline is not an input.
