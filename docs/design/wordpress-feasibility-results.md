@@ -903,3 +903,66 @@ own queries answered differently, and no statement of that request failed. The c
 session row, the row is written, the span commits, the next request reads the row back, and WooCommerce
 still reports an empty cart. The cause is therefore above SQL, and finding it needs the cart's own hooks
 instrumented rather than the statements. That is the one gap left in S3's gate.
+
+## I7: the boundary is the registration, not the address space (30 November 2026)
+
+I1 to I6 asked where to put a wall between plugins and found that every affordable place was useless and
+every useful place unaffordable. That conclusion was wrong, because the question was. A wall between
+address spaces is one way to stop a plugin reaching another plugin. The broker never built a wall around
+the database either. It put itself at the one door and checked who was knocking.
+
+WordPress has a second door with the same four properties the database door has. There is one choke point,
+because a plugin changes another plugin's behaviour by registering a callback on a hook that plugin
+declares. Attribution is available, because the callback's code lives in a file that belongs to a
+participant. The protected set is small and nameable. And the policy can be observed rather than written.
+
+The numbers that make it work, read from the bed's 27 plugins:
+
+| | count |
+|---|---|
+| cross-participant hook calls in one page view | 22,443 |
+| cross-participant registrations in all of their code | 618 |
+| hooks WordPress itself fires, never governed | 2,347 |
+| hooks with a single participant as owner | 7,984 |
+| of those, hooks another participant registers on, so they get a guard | 161 |
+| grants a full traffic round proposes | 26 |
+
+The registration count is 36 times smaller than the call count, and unlike the calls it is a closed set
+that can be read from the code before the site ever runs. That is the same shape as the statement shapes of
+the migration: finite, enumerable, and verdictable one at a time.
+
+**The mechanism.** `wp/i7/hook-policy.py` reads ownership from the code, because a hook belongs to whoever
+fires it, and scans WordPress itself first so that no plugin can claim a core hook.
+`wp/i7/bed-hook-policy.php` installs a guard at the front of each governed hook. When the hook fires, the
+guard walks that hook's own callbacks, attributes each one, and removes those the policy does not grant. It
+re-walks only when the number of callbacks has changed, so a second dispatch costs one comparison. There is
+no second process, no second runtime, and no change to WordPress.
+
+**The gate.** The policy was generated from the code, a traffic round in learning mode proposed 26 grants,
+the operator declined one of them, and the site ran in enforcing mode:
+
+| | result |
+|---|---|
+| traffic oracle | 39 requests, 0 failures, 1 order |
+| refused | 44, all of them `bed-beta` on `bed_alpha_price` owned by `bed-alpha` |
+| alpha's own value | 110, its own number, against the 1 beta forced in I5 |
+| beta's view | it never saw the value |
+| cost | 230 microseconds of walking a request, over 24 dispatches of governed hooks |
+
+That is I5's second interference class closed, in one process, for a quarter of a millisecond.
+
+**What the first policy got wrong, and why that matters.** Jetpack fires `do_action( 'wp_loaded' )` in a
+compatibility shim, so the first generated policy made Jetpack the owner of a core hook and the guard
+removed every other participant's registration on it. The site still returned 200 and the test plugin
+stopped working, which is how it was caught. Core now owns every hook core fires, read from WordPress's own
+files including the root ones, since `wp_loaded` is fired from `wp-settings.php` rather than from
+`wp-includes`. The mechanism was never wrong. The ownership map was, and a generated policy needs the same
+suspicion as a generated grant.
+
+**What this does not close.** Of I5's four classes, this closes the second. The third, one participant
+taking a global function name another declares, is a load-time question and the data is already in hand:
+76 names are declared by more than one participant on this bed, ignoring polyfills of PHP's own functions,
+and 4,296 `function_exists` guards mark the places where load order decides the winner. The fourth,
+reading another participant's credential out of memory, has no in-process answer and belongs to a hardening
+extension that the policy can generate rules for. The first, reading another participant's configuration,
+is a read, and reads are outside the design's claim by section 8.3.

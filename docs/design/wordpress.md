@@ -238,7 +238,14 @@ Each stage ends with a number or a verdict.
 - Whether a request-scoped transaction is viable on a commerce site, measured by lock hold time.
 - Statement shapes with table names built at runtime, and how far normalisation carries them.
 - The single `wp-content/db.php` slot. WordPress allows one database drop-in, and the broker takes it. A database-cache plugin, W3 Total Cache being the clear case, installs its own `wp-content/db.php` when its database cache is turned on, and WordPress serves only one. The broker must subsume the cache plugin's function or the operator must not run a database-cache plugin; the same contest holds for `object-cache.php` (W3 Total Cache, LiteSpeed) and `advanced-cache.php` (W3 Total Cache, WP Super Cache). Measured on a 27-plugin bed (feasibility results, #2).
-- Isolating plugins across PHP processes: measured on 30 November 2026, and closed. A page view makes 22,443
+- Confining a plugin from another plugin inside one process: answered on 30 November 2026 by governing the
+  registration rather than the memory. A plugin changes another plugin's behaviour by registering a callback
+  on a hook that plugin declares, and that is one choke point with attribution available, a small nameable
+  protected set and a policy that can be observed, which is the same shape as the database door. On the bed
+  that is 161 hooks needing a guard against 22,443 cross-participant calls a page view, and the guard costs
+  230 microseconds a request. The policy gains a second half: a hook belongs to whoever fires it, and a
+  registration by anyone else needs a grant. See `wordpress-php-isolation-plan.md` section I7.
+- Isolating plugins across PHP *processes*: measured on 30 November 2026, and closed. A page view makes 22,443
   cross-participant hook calls, which prices a boundary at the hook out of reach. A boundary around
   out-of-band execution, which was the likely answer, covers 15 percent of statement shapes at 2.9 seconds
   a crossing in a cold process. The interference that memory isolation would stop is real, and the broker

@@ -136,11 +136,29 @@ here, because this plan is what it answers.
   are mostly out of band are the two smallest. One fresh process loading WordPress costs a median of 2.9
   seconds, cold.
 
-**I3 and I4 were not run, and will not be.** I3 would build the boundary I1 priced out of reach. I4 is the
+**I3 and I4 were not run, and will not be.** I7 is why that no longer costs anything. I3 would build the boundary I1 priced out of reach. I4 is the
 only design that would stop three of I5's four classes, and the decision against it is not about cost: it
 is that the runtime it needs belongs to another project with another purpose, as the note under I4 says.
 
-The architecture's inward extension is therefore nothing. The isolation the broker delivers is the database
+### I7. The registration, not the address space
+
+Added on 30 November 2026, after the conclusion below was shown to be wrong. The question every experiment
+above asked was where to put a wall. The broker never built a wall around the database; it stood at the one
+door and checked who was knocking. WordPress has a second door of the same shape: a plugin changes another
+plugin's behaviour by registering a callback on a hook that plugin declares. There are 22,443
+cross-participant hook calls in a page view and 618 cross-participant registrations in all of the bed's
+plugin code, of which 161 hooks need a guard on this site. Registration is 36 times rarer than dispatch and,
+unlike dispatch, it is a closed set readable from the code.
+
+*Gate, passed.* The policy generated from the code, 26 grants proposed by a traffic round in learning mode,
+one declined by the operator, and then enforcing mode: 39 requests with no failures and one order, 44
+refusals all of them the declined registration, the owner's value its own again, at 230 microseconds a
+request. The result is in `wordpress-feasibility-results.md`.
+
+The architecture's inward extension is therefore this, and not a process boundary. What follows was written
+before I7 and is kept because its measurements still hold.
+
+The architecture's inward extension would otherwise be nothing. The isolation the broker delivers is the database
 confinement of the design's section 8, with the means a host can already deploy around PHP beside it: a
 pool per site, a file-system root per site, an egress allowlist, and a hardening extension such as
 snuffleupagus to deny a participant the functions it has no business calling. None of those is ours to
