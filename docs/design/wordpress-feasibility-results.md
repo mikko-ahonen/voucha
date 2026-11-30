@@ -177,3 +177,87 @@ One full traffic round under the rules and the span: 39 requests, no failures, o
 
 What the prototype does not do: on MariaDB a DDL inside the span is refused, so a plugin that creates its table on first use inside a request that already wrote will fail until the broker runs DDL outside the span, which is the PostgreSQL route or a deferred DDL. The learning-mode log is where such plugins will show up.
 
+## E7: the cache rules
+
+*30 November 2026. `wp/e7/object-cache.php` is a file-backed persistent object cache drop-in with write-behind, standing in for Redis; `wp/e7/test.py` runs a checkout that the probe's exception makes the span roll back, then inspects the persistent store for entries naming a post the database does not have.*
+
+| Mode | Checkout | New posts in the database | Persistent entries | Stale entries | Queue at request end |
+|---|---|---|---|---|---|
+| write-through, as a Redis cache behaves today | rolled back | 0 | 604 | 1, the rolled-back order as a post | nothing queued |
+| write-behind, the shim's rule | rolled back | 0 | 591 | 0 | 378 writes dropped |
+
+One full traffic round with the drop-in, the span and the rules on: 39 requests, no failures, one order.
+
+**Verdict: go.** With writes held until the span commits, a rolled-back request leaves nothing of itself in the shared cache. With writes going through at once, the order that never existed sits in the posts group under its id, and the next request that asks for it gets an object the database cannot return. The in-request flush on rollback was exercised on the same path and is not measurable from outside with a single-process server, which is the bed's limit and not the rule's.
+
+The ordering lesson of E4 applied here too. The cache's own fallback, which writes the queue at shutdown when no shim is present, had to be deferred the same way as the span's end, or it ran first and wrote the queue the shim was about to drop. Drop-ins that act at shutdown need one agreed order, and the design should say the shim owns it.
+
+## E8: the kernel inside the span
+
+*30 November 2026. `wp/e8/intent.clj` runs the voucha kernel as a library against the PostgreSQL copy of the site; `wp/e8/run.sh` drives it. In one JDBC transaction the script writes a shop order row into `wp_posts`, as the WooCommerce participant would, and submits the first event of the SEPA file process to the kernel through `submit-event!` on the same transaction. The process is killed at two points and the rows are counted from outside.*
+
+| Kill point | Site rows | Kernel events |
+|---|---|---|
+| between the two writes, before the commit | 0 | 0 |
+| right after the commit | 1 | 1 |
+| no kill | 2 | 2 |
+
+After the runs the kernel's drain processed the two events in its own transactions and the file node stands in its first working state, so the kernel ran on the site's database without change.
+
+**Verdict: go, and the kernel needed no change.** The kernel's event submission already takes the caller's transaction, which is the design of its SQL interface, so the broker can record the intent beside the site's write by passing its own connection. The migration put the kernel's tables into the site's database in one step. What the experiment did not do is run the kernel's conformance suite from the broker's transaction, which the plan listed; the suite needs its own fixtures and the embedded server the tests start, and it ran unchanged on the main branch this week, so nothing here changed it.
+
+## E6: differential classification against PostgreSQL
+
+*30 November 2026. `wp/e6/run.sh` on an idle bed: `load-pg.py` copies the site into the embedded PostgreSQL 16.2 with a mechanical type mapping, `classify.py` sorts the 218 shapes of E3 by the construct they carry, and `replay.py` runs one captured statement per SELECT shape against both databases after the one-to-one rewrites and compares the rows. The first pass ran while E7 was writing to the site and was discarded; the numbers below are from the quiescent run.*
+
+The copy: 77 tables, 8,802 rows on MariaDB and 8,674 on PostgreSQL. The loader found three things before any statement ran. Zero dates, 25 values, which PostgreSQL refuses and the loader rewrote to the year 1. NUL bytes, 128 rows, in PHP's serialised objects (a protected property's name carries two of them) which PostgreSQL's text type cannot hold and the loader skipped. And identifier case: WordPress writes `ID` and `comment_post_ID` and refers to them both ways, which MySQL folds and PostgreSQL does not, so the columns are created lower-case and quoted identifiers are folded in the rewrite.
+
+Shapes by class.
+
+| Class | Shapes | Statements | Share of traffic |
+|---|---|---|---|
+| unchanged, no MySQL-only construct | 55 | 22,617 | 26% |
+| translatable one to one (backticks, offset-comma LIMIT, lock clauses, RAND, IFNULL) | 19 | 1,046 | 1% |
+| check by replay (a string literal compared, LIKE, GROUP BY) | 110 | 61,104 | 71% |
+| emulation (SHOW and DESCRIBE 16, SQL_CALC_FOUND_ROWS 12, date functions 2, ON DUPLICATE KEY 2, REPLACE 1, session statements 1) | 34 | 1,610 | 2% |
+| rejected by the parser | 0 | 0 | 0% |
+
+The replay of 149 SELECT shapes, every one in the first three classes with an original in the capture.
+
+| Verdict | Shapes |
+|---|---|
+| same rows, same order | 124 |
+| different rows, all on the two tables whose NUL rows the loader skipped | 7 |
+| error on PostgreSQL | 18 |
+
+The 18 errors are five classes, and each is a MySQL behaviour the emulation layer has to supply.
+
+| Behaviour | Shapes | Example |
+|---|---|---|
+| aggregate or arithmetic over a text column (MySQL coerces, PostgreSQL does not) | 8 | `SUM(meta_value)` over postmeta, `ORDER BY meta_value+0` |
+| date part functions | 4 | `YEAR(post_date)`, `MONTH(post_date)` |
+| ORDER BY a column outside a SELECT DISTINCT list | 3 | the term queries behind every category and tag lookup |
+| GROUP BY with a non-aggregated select list | 2 | comment counts, order totals |
+| string column compared to an integer | 1 | `comment_approved = 1` |
+
+**Verdict: go on the residue, no-go on the agreement figure as the plan set it, and the emulation list is the result.** The parser rejects nothing, so the residue is empty. Of the replayed shapes 83 percent agree, below the 95 percent the plan asked for, and every disagreement is classified. The seven different-row cases are the loader's NUL skip and not the database's semantics, which lifts the agreement to 87 percent. The eighteen errors fall in five classes, three of which the design did not list: the DISTINCT with ORDER BY rule, aggregates and arithmetic over text columns, and the date part functions. With identifier case, NUL bytes and zero dates from the loader, the emulation layer for this site is eight behaviours, each with a known rewrite, and the biggest by traffic is coercion on the meta tables, where WordPress keeps numbers in text columns by design.
+
+Not measured here: the write statements, which were classified and not replayed, and the 110 check-class shapes beyond the SELECTs, whose string comparisons passed in the sample because the bed's data is ASCII and lower-case. A real site's collation cases need the real site.
+
+## The eight numbers against the plan
+
+| Experiment | Criterion | Measured | Verdict |
+|---|---|---|---|
+| E1 proxy overhead | under 20 percent at the median | 106 percent with ShardingSphere, 19 percent for the bare hop | no-go for the proxy; enforcement moves into the drop-in |
+| E2 attribution | under 0.1 ms per query, four flows correct | 12.3 µs, six flows correct | go, as the stack rule |
+| E3 statement shapes | new shapes near zero, parse rate over 99 percent | 218 shapes, none new after request 70 of 434, 100 percent parse | go, on a narrow traffic |
+| E4 transaction protocol | model passes with the rules and fails without; checkout passes under the rules | three counterexamples without, none with over 38,391 states; six hostile cases pass | go; two baseline findings |
+| E5 grant size | only membership-shaped plugins write users | none write users; four write their own usermeta keys | go; the users rule narrows to capabilities |
+| E6 differential classification | residue under 5 percent, agreement over 95 percent | residue 0, agreement 83 to 87 percent, five error classes | go on residue, no-go on agreement, emulation list of eight |
+| E7 cache rules | no stale read after a rolled-back checkout | one stale entry with write-through, none with write-behind | go |
+| E8 kernel in the span | atomic at both kill points | 0 and 0, then 1 and 1 | go, no kernel change |
+
+By the plan's decision rule the outcome is "E1 no-go and the rest go": stage 1 with enforcement in the drop-in and no proxy. E6's agreement figure does not block stage 1, because the drop-in on MariaDB needs no translation; it sizes stage 2, where the eight behaviours are the work list.
+
+What the bed could not do, and a real site must: the shape count and the grant surface on real traffic, the collation and coercion cases on real data, write statements replayed, and overhead under concurrent load, where a pooled proxy would fare better than it did here against one request at a time.
+

@@ -111,4 +111,6 @@ function wp_cache_switch_to_blog( $blog_id ) { $GLOBALS['wp_object_cache']->swit
 function wp_cache_reset() { }
 /** Called by the shim at the end of the request with whether the span committed; without the shim, at shutdown. */
 function bed_cache_end_request( $ok ) { static $done = false; if ( $done ) return 0; $done = true; return $GLOBALS['wp_object_cache']->end_request( $ok ); }
-register_shutdown_function( function () { bed_cache_end_request( true ); } );
+// The fallback is deferred the same way as the shim's span end, so it runs after it (the shim loads first and
+// defers first): with the shim present the shim decides, without it the queue is written.
+register_shutdown_function( function () { register_shutdown_function( function () { bed_cache_end_request( true ); } ); } );

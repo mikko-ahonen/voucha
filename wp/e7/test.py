@@ -50,6 +50,7 @@ for mode, good, newp, entries, n, ex, last in results:
     print(f"{mode:<14}{('ok' if good else 'failed'):<9}{newp:>10}{entries:>14}{n:>6}  {ex} {last}")
 print("\none traffic round with the drop-in, the span and the rules:")
 shutil.rmtree(CD, ignore_errors=True); serve(base)
+urllib.request.urlopen('http://127.0.0.1:8080/wp-json/bed/v1/hostile?what=none').read()   # the disarm inside the rolled-back span was rolled back too
 out = sh(f'python3 /src/wp/bed/traffic.py --rounds 1 --out {B}/run/e7-round.csv --label cache')
 print(out.splitlines()[-1] if out else '(no output)'); ok &= 'failures 0' in out
 os.remove(f'{B}/www/wp-content/object-cache.php'); serve({})
