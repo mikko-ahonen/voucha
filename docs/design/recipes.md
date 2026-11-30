@@ -180,9 +180,41 @@ target of PHP 8.4:
 | 4.7.0, one release back | 592 | 6, the same labels with the same file counts |
 | 3.6.0, older | 540 | 10 |
 
-**A recipe survives a version bump for nothing.** Between 4.7.0 and 4.7.1 the plugin gained five PHP files
-and the finding set did not move at all. So the support obligation for an adjacent release is an automated
-re-run, and attention is owed only when the set changes.
+**The test is owed on every release, whatever it concludes.** Between 4.7.0 and 4.7.1 the plugin gained
+five PHP files and the finding set did not move. That is a result of testing, not a reason to skip it: the
+deliverable in the cheap case is a line of metadata saying the recipe now covers 4.7.1, and the only way to
+earn that line is to run the verification. So the recurring cost is one verification per recipe per
+release, forever, and it does not depend on the answer.
+
+That cost is measurable, and it is the operating cost of the whole business. Releases per year, from the
+plugin directory's own history:
+
+| plugin | releases | per year |
+|---|---|---|
+| MailPoet | 552 | 54.7 |
+| Elementor | 464 | 44.2 |
+| WooCommerce | 661 | 43.6 |
+| Jetpack | 482 | 30.4 |
+| Site Kit | 196 | 27.7 |
+| UpdraftPlus | 378 | 26.0 |
+| Wordfence | 305 | 20.9 |
+| WPForms | 205 | 19.1 |
+| Contact Form 7 | 212 | 11.0 |
+| Yoast SEO | 132 | 8.2 |
+| W3 Total Cache | 136 | 7.8 |
+| WP-Optimize | 111 | 6.2 |
+
+The mean over sixteen of the bed's plugins is 19.2 releases a year, and holding one recipe against each of
+those sixteen would cost 308 verification runs a year. A catalogue of a few hundred recipes over the
+popular plugins is therefore in the thousands of runs a year, which decides the architecture rather than
+merely informing it: the verification has to be a pipeline that fetches the release, runs the recipe's
+fixtures, re-runs the scan, diffs the finding set, and extends the metadata by itself. A human may be
+called when the set changes and at no other time. If a person has to look at each run, the catalogue
+cannot grow past a few dozen recipes.
+
+The rate of human attention is therefore the rate at which a finding set changes between releases, not the
+release rate. One data point so far: it did not change between WP-Optimize 4.7.0 and 4.7.1. That rate is
+worth measuring properly across a dozen plugins, because it is the number the staffing depends on.
 
 **Upgrading the plugin is often the cheapest recipe, and the audit should say so.** From 3.6.0 to 4.7.1 the
 author removed `mhash`, `MHASH_MD5` and `create_function` outright and cut `${var}` interpolation from five
