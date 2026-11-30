@@ -1,0 +1,128 @@
+# Isolated PHP runtimes: a plan to find out whether they can carry the security architecture
+
+*30 November 2026. The broker confines plugins at the database and nowhere else: they share one PHP process,
+one address space and one function namespace, and the design states that rather than claiming otherwise
+(`wordpress.md` section 8.3 and the open questions). This plan tests whether running plugins in isolated PHP
+runtimes can extend the architecture inward, and it is written to be able to fail. The ordering is
+deliberate: the three cheapest experiments can kill the idea before anything is built.*
+
+## The question, stated so it can be answered
+
+Not "can PHP be isolated", which is trivial, two processes isolate. The question is whether **WordPress's
+synchronous hook semantics survive a runtime boundary at a cost a host would pay, and what that boundary buys
+that the database broker does not already give**. Both halves matter. A boundary that preserves semantics but
+costs a second a page is useless; a boundary that is cheap but stops nothing the broker already stops is also
+useless.
+
+Four facts set the scale. A page view on the 27-plugin bed issues 584 database statements, and hook calls are
+more numerous than statements. Hooks are synchronous: a callback receives values and returns modified ones in
+the same microsecond. Filters pass objects, and some pass them by reference. Plugins define functions that
+other plugins call directly, with no indirection to intercept.
+
+## The experiments, in the order that risks least
+
+### I1. Measure what would have to cross the boundary
+
+Instrument the hook dispatcher and record, for one page view and one checkout, every hook call: its name, the
+calling participant, the receiving participant, the count, and for each argument and return value its type.
+Nothing is built; this is a census.
+
+*What it decides.* The boundary's traffic, in calls per request and bytes per call if serialised. If a page
+view makes tens of thousands of cross-participant hook calls carrying objects, the per-call boundary is dead
+and only the coarser designs of I5 remain. This is the cheapest experiment and the most likely to end the
+line of work, which is why it is first.
+
+*Gate.* A number, not a pass: cross-participant calls per request, and the share carrying objects.
+
+### I2. Decide what cannot cross at all
+
+From I1's census, classify every argument and return by whether it can cross a runtime boundary. Three
+classes cannot: resources (database and file handles), closures, and objects whose identity matters because
+the caller mutates them in place and expects the mutation seen. Count each.
+
+*What it decides.* Whether a faithful proxy is even definable. A hook that hands a plugin the `wpdb` object,
+or a closure to call later, or a `WP_Query` the callback mutates by reference, has no serialisation that
+preserves meaning. If those are common, the boundary must be drawn somewhere other than the hook.
+
+*Gate.* The share of cross-participant hook calls that are proxyable with semantics preserved. Below some
+level, I3 is not worth running, and the figure itself is the finding.
+
+### I3. Two runtimes, one page view
+
+The smallest real thing: one plugin moved to a second PHP runtime, its hooks proxied over a local socket, the
+rest of the site unchanged. Compare the rendered output byte for byte against the single-runtime baseline,
+and measure page time.
+
+*What it decides.* Whether the proxy is correct and what it costs for one plugin. One plugin is the honest
+unit: the cost scales with the number of isolated plugins and with their hook traffic.
+
+*Gate.* Identical output on the storefront, the checkout and the admin pages the traffic oracle covers, and
+page time overhead reported at the median and the 95th percentile. A correctness failure is a finding about
+WordPress's semantics; a cost failure is a finding about the design.
+
+### I4. One runtime per plugin, with explicit imports
+
+The capability route. WordPress Playground compiles PHP to wasm and runs it as an instance, which is the only
+PHP execution model with a real import boundary: an instance gets exactly the host functions it is given.
+Build one instance per plugin with an explicit import list derived from the plugin's observed needs, the same
+observation the policy toolchain already does for the database.
+
+*What it decides.* Whether PHP can be given the capability model the language lacks, and at what instantiation
+and memory cost per plugin per request. This is the experiment with the highest payoff and the least
+certainty.
+
+*Gate.* Instantiation time and resident memory per instance, and whether a plugin runs with imports narrower
+than the full PHP surface. A plugin that needs the whole surface gains nothing from the boundary.
+
+### I5. What isolation buys that the broker does not
+
+The experiment that justifies the others, and the one most easily skipped. Catalogue the classes of
+cross-plugin interference that are invisible at the database, because they never reach it: one plugin reading
+another's in-memory configuration after it is loaded, altering another's values by registering on its
+filters, redefining or shadowing a function another plugin calls, and reading credentials another plugin
+holds in memory. For each class, state which boundary of I3 or I4 stops it and which it does not.
+
+*What it decides.* Whether memory isolation closes a real gap. The broker already refuses every control write
+and confines each plugin's tables and rows, so isolation must be justified by interference that never touches
+the database. If the catalogue is thin, the architecture is better served by other work.
+
+*Gate.* A table of interference classes against the boundaries that stop them, with the classes the broker
+already covers marked as such. No new attack technique is developed; the classes follow from one address
+space, and each is demonstrated by a test plugin reading or altering a second test plugin's own state.
+
+### I6. Partial isolation, which is the likely answer
+
+Full isolation of the render path may be infeasible, and partial isolation may be enough. The render path has
+dense, object-carrying hook traffic; the out-of-band paths do not. Scheduled work, REST handlers, admin-ajax
+endpoints and webhook receivers each enter with a narrow interface: a request or a scheduled argument in, a
+response or a side effect out. Measure what share of each plugin's code runs only in those contexts, using
+the same capture the policy toolchain produces.
+
+*What it decides.* Whether a boundary drawn around out-of-band execution covers enough of the code that
+matters, at a cost the render path never pays. This is the design most likely to ship, and the measurement is
+available from data already captured.
+
+*Gate.* Per plugin, the share of its statements and its code paths that execute only out of band, and the
+boundary cost for those paths alone.
+
+## What each outcome means for the architecture
+
+- **I1 or I2 kills the per-hook boundary.** Then the architecture's inward extension is I6's out-of-band
+  isolation, and the render path stays one process with the database confinement as its only boundary. The
+  design says so today, and the finding would make that permanent rather than provisional.
+- **I3 works and costs little.** Then per-plugin isolation becomes a deployment option for the plugins whose
+  hook traffic is light, chosen per site from the census.
+- **I4 works.** Then PHP gets an import boundary it does not have, and the policy file gains a second half:
+  the host functions a participant may call, beside the tables and rows it may write. That is the strongest
+  possible outcome and should be treated as unlikely until measured.
+- **I5 comes back thin.** Then isolation is a cost without a benefit, whatever I3 and I4 show, and the work
+  stops on its own evidence.
+
+## What this plan does not do
+
+It develops no attack technique and needs no vulnerability material: every experiment uses two test plugins
+whose own state is the subject, and the measurements come from instrumenting the hook dispatcher and the
+runtimes. It does not touch the CVE-based validation of the broker's assumptions, which stays governed by the
+research proposal and its reviewed laboratory. And it assumes the broker of
+`wordpress-broker-implementation.md` is in place, because isolation is an extension of that architecture and
+not a replacement for it.
