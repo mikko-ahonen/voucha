@@ -48,7 +48,7 @@ This section defines the terms the rest of the paper uses, and the rules by whic
 
 ### 2.1 Nodes, events, effects and the process state
 
-The runtime keeps a process instance as a **tree** of **nodes**. Each node has a type, and every node but the root has a parent. A node type declares its **machine states**, which are the vertices of the type's state diagram. A node is in exactly one of its type's machine states at a time, and that is its **node state**. The node states of every node, the queued events and the live effects together form the **process state**. The committed process state after a transition is a **checkpoint**.
+The runtime keeps a process instance as a **tree** of **nodes**. Each node has a type, and every node but the root has a parent. A node type declares its **machine states**, the states drawn in its state diagram. A node is in exactly one of its type's machine states at a time, and that is its **node state**. The node states of every node, the queued events and the live effects together form the **process state**. The committed process state after a transition is a **checkpoint**.
 
 An **event** is a message addressed to one node. It has a name, a payload and a source node, and a flag that marks it as an **auto request**. An auto request asks a node to take an **auto transition**, which fires without an external event as soon as its guards pass. An **effect** is a request to an external system. All external systems the process calls are **participants**. A transition that requests an effect creates an **effect instance**, with an owner node, a specification and a status. The status is created, dispatched, completed, failed or cancelled, and in the models also lost. The durable record of a requested effect is an **intent**.
 
@@ -62,22 +62,19 @@ Three kinds of action change the process state:
 2. *Process an auto request.* The node's first auto transition whose guards pass is taken, as above. If none pass, the request is dropped and nothing is flagged.
 3. *Move an effect.* A created effect is dispatched. If its specification has a dispatch event, that event is queued. A live effect completes and queues its completion event, or fails and queues its failure event.
 
-Events for one node are processed in the order they were received. Events for different nodes may interleave freely. Every action is one atomic step.
+Events for one node are processed in the order they were received. Events for different nodes are processed in any order relative to each other. Every action is one atomic step.
 
 ### 2.3 Framework properties
 
-The framework properties are three.
+The framework guarantees the following properties:
 
 - S1, no rejection. The rejection flag is never set.
 - S2, hierarchical admissibility. Every node is in a node state its parent's current node state allows.
 - S3, no dead tree. A tree with no queued event and no live effect has a terminal root. We call such a tree **quiescent**.
-
-Two more concern liveness.
-
 - S4. A terminal node never moves.
 - L1. The tree finishes, under weak fairness of every action.
 
-The five are properties of the execution framework, and they hold or fail for every specification. Business requirements, such as the absence of a double charge or the completeness of a settlement, are declared per specification (section 3.3) and checked alongside the framework properties.
+All of these five properties hold or fail for every specification. Business requirements, such as the absence of a double charge or the completeness of a settlement, are declared per specification (section 3.3) and checked alongside the framework properties.
 
 ## 3. Specifying a process
 
@@ -89,17 +86,17 @@ A definition declares a process, including the node types. For each type it list
 
 ### 3.2 Plans
 
-Every transition has a **plan**. A plan is a list of operations over the node's data and the event's payload. An operation sets or increments a field, requests an effect, awaits its outcome, emits an event, creates a child, loops over a collection, or branches. In Clojure, plan is directly the data, and the runtime can interpret it directly. In Java, the plan is written as an annotated method, and section 4 describes how the method is converted into the same data.
+Every transition has a **plan**. A plan is a list of operations over the node's data and the event's payload. An operation sets or increments a field, requests an effect, awaits its outcome, emits an event, creates a child, loops over a collection, or branches. In Clojure, plan is data, and the runtime can interpret it directly. In Java, the plan is written as an annotated method, and section 4 describes how the method is converted into the same data.
 
 ### 3.3 Business properties
 
-A definition states properties of every tree beyond the framework properties of section 2.3, in an `:invariants` section. The properties are written in the plan IR's expression language. They range over the nodes, with their types, node states, parents, subtrees and data, and over the effects, with their names, owners and statuses. The compiler inlines named predicates.
+A definition can add additonal properties in the `:invariants` section. The properties are written in the plan IR's expression language. They range over the nodes, with their types, node states, parents, subtrees and data, and over the effects, with their names, owners and statuses. The compiler inlines named predicates.
 
-Two findings of the design's review shape the feature. The first is that properties split into two classes. A **provable** property ranges over the tree, the effects and scalar fields with quantifiers. A **checkable** property involves a count, a sum or a collection field. The second is that cardinality is stated as pair quantifiers, that is, at most one, exactly one, or none. Cardinality is among the costly encodings for the solver, and every property the examples need has the pair form.
+In our work, we found that properties split into two classes. A **provable** property ranges over the tree, the effects and scalar fields with quantifiers. A **checkable** property involves a count, a sum or a collection field. The second is that cardinality is stated as pair quantifiers, that is, at most one, exactly one, or none. Cardinality is among the costly encodings for the solver, and every property the examples need has the pair form.
 
-SEPA declares five properties, all provable. The order declares four, of which one is checkable, because the total charged is the lines' total, a sum. The travel booking declares five, all provable.
+SEPA declares five additional properties, all provable. The order declares four, of which one is checkable, the total charged is the sum of the lines. The travel booking declares five, all provable.
 
-The headline example is "one charge request per order". The property ranges over every charge effect the provider may have acted on, which means every charge not cancelled before dispatch and not definitely failed. The example retries a refused charge under a new key. A request that timed out here may have succeeded there, so it still counts, and a retry after it is the violation. Whether the provider honoured the idempotency key is the adapter's contract, outside the runtime's record.
+The property "one charge request per order" (in the order processing example), ranges over every charge effect the provider may have acted on, which means every charge not cancelled before dispatch and not definitely failed. The example retries a refused charge under a new key. A request that timed out here may have succeeded there, so it still counts, and a retry after it is the violation. Whether the provider honoured the idempotency key is the adapter's contract, outside the runtime's record.
 
 ### 3.4 The examples
 
@@ -129,12 +126,11 @@ By default, a method outside the allowed subset fails the compilation. It is pos
 
 ## 5. Verification
 
-The verification checks the semantics of section 2 over a specification, through three generated models and a generated inductive invariant. The models work under an abstraction, described first.
+The verification checks the semantics of section 2 over a specification, through three generated models and a generated inductive invariant.
 
 ### 5.1 What the models abstract
 
-Events may arrive in any order. The definition says which events are permissible in the present node state, and all orders are explored by the model verifications, including the loss of an outcome event. It is not possible to prove that every transport-level failure mode is modelled.
-
+Events may arrive in any order. The definition says which events are permissible in the present node state, and all orderings are explored by the model verifications, including the loss of an outcome event. It is not possible to prove that every transport-level failure mode is modelled.
 
 The resolution policies of section 6.3 are part of the runtime, and the models are independent of them. An outstanding effect produces one outcome event, which may be a completion, a failure, a dispatch acknowledgement or a timeout. The event may arrive in any order with other events, or it may never arrive. Based on this, we can verify the behaviour of the process under any outcome, but we cannot infer and validate whether a policy resolves correctly against a particular participant. Modelling the policies as process steps is a potential area for future research.
 
@@ -146,7 +142,7 @@ The definitions of the framework properties in section 2.3 are printed from the 
 
 The tooling generates three artifacts from the IR.
 
-The *P model* [29] is a machine that holds the tree, the queue and the effects, with the definition's tables. Plans are translated exactly, over dynamic values. The payload of the first event drives the tree's shape. The P checker samples schedules under seeds.
+The *P model* [29] is a machine that holds the tree, the queue and the effects, with the definition's tables. Plans are translated exactly, over dynamic values. The payload of the first event drives the tree's shape. The P checker runs the model many times, each time in a random order of events and outcomes.
 
 The *TLA+ specification for TLC* is the action system of section 2 over dynamic values. Plans are operators, and loops are recursive operators. TLC visits every reachable process state of the instance, deduplicated, and reports the exact count. If the author declares which children are alike, TLC identifies process states that differ only by a permutation of them. For that, node ids are pairs, collections are sets, and the queue is receipt-ordered without numbering.
 
@@ -156,9 +152,13 @@ The *typed TLA+ specification for Apalache* is described in section 5.3.
 
 TLC checks one instance. A property that holds for every tree size needs an inductive invariant. An inductive invariant is true of the initial process state, is preserved by every step, and implies the property.
 
-The typed specification is an abstraction of the model that keeps what a proof reads. Node ids are integers allocated fresh. A node's data is a record of the scalar fields of its type's declared schema. A payload is a record of the scalar fields of the event's schema. Collections are not carried. Where a plan creates one child per record of a collection, the specification creates a number of children chosen by the checker, up to a bound, and commands each with an arbitrary record of the scalars its schema declares. A count or a sum over a collection is an arbitrary integer. The abstraction covers every file, so a property holds of the abstraction only if it holds of every file. The definition is specialised per transition. Each transition is one action with literal machine states, guards, destination and emits, and no table is indexed by a symbolic value. The specialisation is what keeps a step cheap for the solver (section 9.3).
+The typed specification is a simplified model of the process, with only what the proof reads. Node ids are integers, allocated in order. A node carries only the scalar fields of its type's declared data schema, and a payload only the scalar fields of its event's schema. Collections are dropped.
 
-The invariant checked is the conjunction of three parts: well-formedness, the properties, and lemmas.
+Two places need a collection and get a substitute. Where a plan creates one child per record of a collection, the specification creates some number of children, chosen by the checker up to a bound, and gives each an arbitrary record of the scalars its schema declares. A count or a sum over a collection becomes an arbitrary integer. The simplified model therefore admits every behaviour of the real one and more, so a property proven of it holds for every input.
+
+The definition is also specialised per transition. Each transition is an action of its own, with its states, guards, destination and emits written as literals, so no table is looked up with a symbolic value. The specialisation keeps a step cheap for the solver (section 9.3).
+
+The invariant has three parts: well-formedness, the properties, and lemmas.
 
 **Well-formedness** is derived from the definition. It says what the runtime guarantees of any process state. Its rules fall into four groups.
 
@@ -194,29 +194,40 @@ The fourth group needs history. Each node of the typed specification carries the
 
 The last rules say when an event was queued relative to the node's own moves. The per-machine-state simulation of the queue cannot say this.
 
-Plans that branch or loop need three more rules, which the first two examples never demanded.
+Plans that branch or loop need three more rules:
 
 - A machine state entered by a plan that requests an effect in one branch and tells the node something in the other holds one branch's products, and never both.
 - A node awaits an effect only in machine states every entry into which requests it unconditionally.
 - A child created inside a loop over a collection is not assumed present, because the collection may be empty.
 
-The travel booking found each of the three.
+**The properties** are S1 to S3 and the definition's provable business properties (section 3.3). **Lemmas** are the application's own facts, given as a TLA+ predicate.
 
-**The properties** are S1 to S3 and the definition's provable business properties (section 3.3). **Lemmas** are the application's own facts, given as a TLA+ predicate. Neither of the first two examples needs any.
+Apalache runs three checks: 
+(1) The initial process state satisfies the invariant. 
+(2) One step from any process state that satisfies it reaches a process state that satisfies it. 
+(3) The invariant implies the properties.
 
-Apalache runs three checks. The initial process state satisfies the invariant. One step from any process state that satisfies it reaches a process state that satisfies it. The invariant implies the properties. When a step breaks the invariant, Apalache prints the process state it broke from. Such a process state shows either a runtime guarantee the invariant lacks, which the generator should derive, or an application fact, which the author states as a lemma. Every rule above was derived from one counterexample of the first kind. Section 9.3 counts them.
+When a step breaks the invariant, Apalache prints the process state it broke from. Such a process state shows either a runtime guarantee the invariant lacks, which the generator should derive, or an application fact, which the author states as a lemma. Every rule above was derived from one counterexample of the first kind. Section 9.3 counts them.
 
 ### 5.4 Evidence of translation fidelity, and its limits
 
-Three kinds of evidence exist. A conformance suite runs random event sequences through the runtime and through a reference model. It checks that they agree on every process state, and that they accept and reject the same plans. A differential test runs the same orders through the Java methods and through the plans extracted from them, against the real adapters. Fault-injection tests plant a defect in a definition, such as a missing ignore rule or a wrong counter, and check that the P checker and TLC find it and print the trace. Compiler mutation tests check that every validation rejects what it should.
+Three kinds of evidence exist for validating the translation fidelity:
 
-The evidence covers the cases tested. It is not a theorem that every execution of every permitted program is preserved. The statement we would want is a forward simulation from runtime process states c to model process states alpha(c), with stuttering: c --e--> c' implies alpha(c) --e or stutter--> alpha(c'). Proving it for the subset would strengthen the work. Checking it systematically, by validating committed runtime traces against the model, would also. Today the compiler, the runtime primitives, event serialisation, database isolation, locks and adapter contracts are the trusted computing base, as in related compiler and trace-validation work [31, 32].
+(1) A conformance suite runs random event sequences through the runtime and through a reference model. It checks that they agree on every process state, and that they accept and reject the same plans.
+(2) A differential test runs the same orders through the Java methods and through the plans extracted from them, against the real adapters.
+(3) Fault-injection tests plant a defect in a definition, such as a missing ignore rule or a wrong counter, and check that the P checker and TLC find it and print the trace. Compiler mutation tests check that every validation rejects what it should.
 
-The third example found a defect at this boundary, in the typed specification and not in the runtime. The generated transition passed the plan's result to the commit as an argument. Apalache inlines an argument at each of its uses, so each copy drew its own arbitrary values. The copy that decided the effects could take one branch of the plan, while the copy that decided the events took the other. The symptom was a step from the initial process state that left neither branch's product behind, which no plan can do. Binding the result once removed the defect. It also removed a several-fold duplication of every plan in the solver's input. The duplication only added behaviours, so no earlier proof is weakened. A counterexample to induction can therefore indict the translation as well as the invariant, and the first definition not shaped alongside the tooling is where that shows.
+The evidence covers the tested cases, but it is not a theorem that every execution of every permitted program is preserved.
+
+The statement we would want is a forward simulation from runtime process states c to model process states alpha(c), with stuttering: c --e--> c' implies alpha(c) --e or stutter--> alpha(c'). Proving it for the subset is future development area.
+
+Checking it systematically, by validating committed runtime traces against the model is another area for future research. Today, the compiler, the runtime primitives, event serialisation, database isolation, locks and adapter contracts are considered trusted computing base, as in related compiler and trace-validation work [31, 32].
+
+The step check on the travel booking's typed specification also found a defect in the translation tooling. The generated step passed the plan's result to the commit as an argument. Apalache copies an argument into each place it is used, and each copy of the plan drew its own arbitrary values. One copy could take one branch of the plan and another copy the other branch. The result was a step that produced neither branch's outcome, which no plan can do. The fix binds the plan's result once. It also removed a several-fold copy of every plan from the solver's input. The copies only added behaviours, so the earlier proofs stand. The step check therefore finds defects in the tooling as well as in a definition: a counterexample to induction can point at the translation, not only at the invariant.
 
 ### 5.5 The outside world's events
 
-Some events the definition handles are produced by nothing in it. An operator's cancel and a caller's command are examples. The compiler lists them. The simulator and the TLC specification inject each once per node and event, wherever the node state handles it. An operator acting at any moment is therefore among the interleavings. The P model does not yet inject them. The process state counts of section 9.1 include them.
+An operator's cancel and a caller's command are examples of events that are not produced from within the model. The simulator and the TLC specification inject each such event once per node, from every state that handles it. The checks therefore cover an operator's cancel arriving at every point where it would change the process. The current version of the P model does not inject them, but they are included in the state counts of section 9.1.
 
 ### 5.6 Checking business properties
 
@@ -232,11 +243,11 @@ The runtime implements the semantics of section 2 over a database.
 
 Take a checkpoint S, an event e, and the intents I requested by the plan. The runtime computes delta(S, e) = (S', I) in one database transaction. The new checkpoint and the intents are written in the same commit. The pattern is the transactional outbox [43], applied to a state machine. A rejected event is rolled back. This provides atomicity at the checkpoint-and-intent boundary of the runtime, but does not make any guarantees over external systems. The runtime relies on the correctness of database transaction and lock behaviour.
 
-The runtime guarantees that events for one node are processed in the order they were received. Events for different nodes may interleave freely. Every action is one atomic step, and the step is the checkpoint boundary.
+The runtime guarantees that events for one node are processed in the order they were received. Events for different nodes are processed in any order relative to each other. Processing one event is one atomic step, and the step ends with one checkpoint.
 
 ### 6.2 Dispatch and participants
 
-Intent dispatch happens after the commit. If the process crashes between commit and dispatch, the intent remains in the database, and recovery must resolve it. If the process crashed after the dispatch and before the outcome is stored, the external effect may have been applied. The runtime records such a case as unknown. The situation is resolved with the declared policy (section 6.3). If completion has a timeout, an event is fired at timeout. The event processing may be controlled by rules in the definition.
+An intent is dispatched after the commit. If the process crashes between the commit and the dispatch, the intent remains in the database, and a dispatcher sends it after the restart. If the process crashes after the dispatch and before the outcome is stored, the external effect may have been applied. The runtime records such a case as unknown, and the effect's declared policy resolves it (section 6.3). If the effect declares a completion timeout, the runtime fires the timeout event when it elapses, and the definition says how the node handles that event.
 
 All external systems that the process calls are **participants**. Participants accept **requests**. The outcome of a request may be success, failure, a transport-level duplicate, a delay, or the result may be unknown to the caller. A participant may also emit events on its own, and the definition can accept them as inputs.
 
@@ -244,7 +255,7 @@ All external systems that the process calls are **participants**. Participants a
 
 An effect specification declares how the runtime settles an intent with unknown outcome. Under the **retry-safe** policy, the runtime re-sends the request under the same **idempotency key**. This policy should be used if the participant may safely replay requests. Under the **query** policy, the runtime queries the participant for the status of the operation. Under the **manual** policy, the runtime parks the node and operator must resolve the situation. The operator's resolution is handled as an event that includes the identity of the operator. It is recorded as a seperate human override, instead of faking the success of remote effect occurred. Industrial effect-resolution platforms have similar rules [38].
 
-An unresolved charge is recorded as possibly applied, never as failed. Depending on the declared policy, the runtime repeats the operation under its idempotency key, queries the provider, or parks the node for an operator. The handler then accepts a conclusive outcome event and moves on.
+An unresolved charge is recorded as possibly applied. Depending on the declared policy, the runtime repeats the operation under its idempotency key, queries the provider, or parks the node for an operator. The handler then accepts a conclusive outcome event and moves on.
 
 ### 6.4 What the checkpoint is authoritative for
 
@@ -303,17 +314,17 @@ All runs were made on one development host with 8 cores and 30 GB of memory, in 
 
 | Instance | Distinct process states | Time | Note |
 |---|---|---|---|
-| Order, one line, no loss | 219 | seconds | all visited, S1–S3 hold, an operator's cancel at every moment among the interleavings |
+| Order, one line, no loss | 219 | seconds | all visited, S1–S3 hold, an operator's cancel injected at every point where it would change the process |
 | SEPA, one batch, one transaction | 179,153 | 1 min 19 s | S1–S3 hold, with the operator's cancel injected; 166,353 before the definition's last ignore rules, 88,671 without the cancel |
 | SEPA, one batch, two transactions | > 11.9 million, unfinished | stopped at 20 min | 6.4 million in 50 min before the ignore rules; with and without symmetry |
 
-Enumeration stops between one and two transactions per batch. Four levels of hierarchy, with effects at the leaves and events routed up, multiply the interleavings. Declaring the two items of an order alike halves the order instance's count. The same declaration did not bring the two-transaction SEPA instance within reach, because once attempts exist the transactions' records differ by more than their ids.
+Enumeration stops between one and two transactions per batch. Four levels of hierarchy, with effects at the leaves and events routed up, multiply the orders in which the events can be processed. Declaring the two items of an order alike halves the order instance's count. The same declaration did not bring the two-transaction SEPA instance within reach, because once attempts exist the transactions' records differ by more than their ids.
 
 ### 9.2 Fault injection
 
 The test suite plants four defects.
 
-1. The rule by which a failed transaction ignores a later pay command is removed. The batch's command then becomes a rejection. TLC finds the process state and prints the trace to it. The P checker finds it under sampled schedules.
+1. The rule by which a failed transaction ignores a later pay command is removed. The batch's command then becomes a rejection. TLC finds the process state and prints the trace to it. The P checker finds it in one of its random runs.
 2. A handler never emits its retry decision, which strands a transaction. The simulator finds the dead tree.
 3. A handler reports a debit done without requesting it. The simulator, TLC and the P checker each find a business property violated, on the first world that pays.
 4. The order example's earlier cancel design releases stock while a charge is in flight. Once the simulator injects the operator's cancel, it finds the late charge's event rejected.
@@ -425,6 +436,10 @@ The repository's suite has 313 tests and about 2,700 assertions. The conformance
 
 *Proof scope.* TLC's exploration holds for the instance. The induction holds under the abstraction of 5.3 and relative to the bounds the step check starts from. The bounds are two nodes, two queued events and two effects for both examples, and three of each for SEPA. A bound that does not fit a level of the hierarchy leaves that level vacuous. At three nodes none of SEPA's Attempt transitions is exercised, and a property over siblings is exercised only where the siblings fit. The abstraction also chooses the number of children a plan creates independently of the count the plan tests, which admits behaviours the runtime cannot produce. Model-to-runtime correspondence has conformance and differential evidence and no theorem.
 
+*The rules of the generator.* Each rule of the generator was written after a counterexample, to exclude a process state the runtime cannot produce. A rule that excludes a state the runtime can produce makes the proof silent about that state, and the solver cannot tell the two cases apart. DeMillo, Lipton and Perlis raised this objection to program proofs in 1979, and DeMillo and Lipton raise it again in 2026 against machine-generated proofs: who checks the definitions [56, 57]. Today each rule rests on a reading of the kernel's code, and the reading can be wrong. The rule of section 5.3 that only the last requested instance of a specification can be pending is not a runtime guarantee. The kernel admits a transition that requests a specification while an earlier instance is live. The rule holds for the three examples because no transition in them does that, and since November 2026 the compiler rejects a definition that does. The parametric proof of section 12 is the general answer. It would prove the rules from the runtime's step once, under axioms the compiler checks.
+
+*The checker.* The proof rests on the generator, on Apalache and on its solver, and the gap between the models and the runtime stays open (section 5.4). A proof can pass and check nothing, as the correction of 4 November shows (section 9.3). Three checks catch that. The verdict of every transition is pass, disabled or vacuous, and the tables count each kind. A change to the encoding runs through the implication check before any step check. A starting state that the solver finds in seconds where it took minutes is read as a lost conjunct, not as a speed-up.
+
 ## 12. Discussion and future work
 
 
@@ -433,6 +448,10 @@ The methodological point is that executable handler logic in a restricted applic
 The results reframe the claim. The inductive invariant of a queued hierarchical state machine is a function of its definition. The claim held on three examples of different shape and authoring language, the third written by someone else, with no lemma written by hand. The declared business properties ride on the invariant without lemmas of their own. On the third example the invariant closes all but one guarantee, in-order consumption across a retry cycle, and that guarantee names the next history the generator must derive.
 
 Each rule of the generator answers one counterexample from the solver. On the third definition, each failing check named a guarantee the generator did not yet derive, or a defect in the tooling, and the three failures that remain name the same guarantee. The work therefore stands against inductive invariant inference for distributed protocols (section 8.4), and not only against code-to-specification correspondence. The generator is to this runtime what Kondo's regular invariants are to message passing. It is a fixed schema of guarantees instantiated per definition, with the application's part left to be written, and here left empty.
+
+The proof is a tool for finding defects, and not the result. A pass says one bit. A counterexample says where to look, and each one was read. The induction found an operator's cancel while a charge was in flight, which no simulated or enumerated run had reached. It found the copied plan in the translation (section 5.4). Its parametric form found a rule the generator stated as a guarantee that the kernel does not keep (section 11). What the work leaves behind is the generator's rules, each one a sentence about the runtime, and the compiler checks that came from them. The proof objects are evidence that the rules hold at the bounds, and nothing more is claimed for them.
+
+There is no proof to repair. Fedorin lists proof repair, the work of adapting a proof to code that changed, as the cost that keeps verification out of ordinary software engineering [58]. Here the invariant is a function of the definition. A changed definition regenerates its invariant, and the cost of the change is solver time, hours per transition, with no one editing a proof. The same survey asks whether verification can be gradual, as typing can. The two classes of section 5.6 are that: a property is checked on an instance by enumeration first, and proven for every size by induction when it is in the provable class, and a definition moves from one to the other without changing its form.
 
 Three extensions would strengthen a publication. The first concerns the third definition. It exposed eight guarantees the generator lacked, a defect in the translation of branching plans, an artefact of the abstraction, and the frontier, with no lemma. Closing the frontier needs the counting history of section 9.3 or the parametric proof below.
 
@@ -603,3 +622,6 @@ The transition's action binds the result once and commits it: `LET r == Plan_16(
 [53] W. Schultz, I. Dardik, and S. Tripakis. “Plain and Simple Inductive Invariant Inference for Distributed Protocols in TLA+.” FMCAD, 2022, pp. 273–283. TU Wien Academic Press.
 [54] T. N. Zhang, T. Hance, M. Kapritsos, T. Chajed, and B. Parno. “Inductive Invariants That Spark Joy: Using Invariant Taxonomies to Streamline Distributed Protocol Proofs.” OSDI, 2024. https://www.usenix.org/conference/osdi24/presentation/zhang-nuda
 [55] I. Konnov, J. Kukovec, and T.-H. Tran. “TLA+ Model Checking Made Symbolic.” Proceedings of the ACM on Programming Languages 3 (OOPSLA), Article 123, 2019. https://doi.org/10.1145/3360549
+[56] R. A. DeMillo, R. J. Lipton, and A. J. Perlis. “Social Processes and Proofs of Theorems and Programs.” Communications of the ACM 22(5), 1979, pp. 271–280. https://doi.org/10.1145/359104.359106
+[57] R. DeMillo and R. Lipton. “The Industrialization of Noise: Why Automated Proof-Solving is the Same Old Dead End.” arXiv:2611.31286, 2026. https://arxiv.org/abs/2611.31286
+[58] D. Fedorin. “So You Want to Build a Mainstream Formally Verifiable Language.” danilafe.com, read 30 November 2026. https://danilafe.com/blog/verifiable_language/
