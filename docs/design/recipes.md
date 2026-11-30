@@ -1,0 +1,99 @@
+# Recipes: migration knowledge as an asset rather than an hour
+
+*30 November 2026. The organising idea behind the migration work. WordPress is the first catalogue; the
+structure is meant to outlive it, which is the point of writing it down separately from
+`wordpress.md`.*
+
+## 1. The problem a recipe solves
+
+Every finding in a day's work on one site is a piece of knowledge about how a legacy system has to change.
+Today that knowledge is prose in a results document. Prose does not compound. The tenth site costs what the
+first one cost, the consultant's hour is the product, and nothing accumulates except experience in one
+person's head.
+
+OpenRewrite made the other choice for Java. A **recipe** is a named transformation with tests, versioned
+and shared, so "how to migrate from JUnit 4 to JUnit 5" is written once and run by anyone. The catalogue is
+the asset and the hour is the delivery. We want the same thing for legacy systems reaching a deadline.
+
+## 2. What a recipe is here
+
+A recipe is a named transformation with three properties stated, because the third is the one people forget.
+
+**What it targets.** The site's own code, a third party's code, the schema, the data, or the policy.
+
+**When it applies.** This is where our case differs from OpenRewrite's, and it matters more than the
+transformation itself. The same knowledge can be applied at three times:
+
+| Applied | Reach | Cost |
+|---|---|---|
+| on the source, before running | whatever the code names | a rewrite to review, reapplied when the source changes |
+| in the engine, while running | everything, including a call assembled at runtime | an extension, and a stack we control |
+| at the resource boundary | every statement that crosses it, whatever produced it | a driver, and nothing else |
+
+The sixteen MySQL-to-PostgreSQL rules of the driver are the third kind, which is why they see every
+statement a plugin builds by concatenation. The PHP upgrade fixes are the first kind. The hook policy is
+the third kind applied to a different resource. A recipe should say which it is, because a rule on the
+source cannot see `call_user_func` and a rule at the boundary cannot change a declaration.
+
+**What it may assume.** A recipe that assumes the code is formatted a certain way, or that a function is
+not redefined, has to say so, because the assumption is what breaks on site eleven.
+
+## 3. The constraint OpenRewrite does not have
+
+OpenRewrite rewrites code its user owns. We rewrite code the customer does not own and cannot maintain, and
+the next plugin update overwrites our changes. That single fact decides which recipes may be source
+rewrites at all.
+
+- **The site's own code** is fair game: the theme, the must-use plugins, `wp-config.php`. Nobody else
+  updates it, so a rewrite stays.
+- **Third-party plugin source** may be rewritten only as a pipeline step that is reapplied to each new
+  version, with the recipe's own tests as the gate. A one-time edit of a plugin's files is a silent fork
+  and will be lost.
+- **Anything that cannot survive that** belongs at the boundary or in the engine instead. This is why the
+  SQL rules live in the driver: a plugin's statements change with every update, and the driver does not
+  care.
+
+## 4. The minimal-diff requirement
+
+A consultant has to read the change and an owner has to accept it, so a recipe must not reformat what it
+did not change. PHP has the tool: `nikic/PHP-Parser` is at 5.9.0, taken 40 million times a month, and its
+printer has `printFormatPreserving`, which reprints only the nodes a visitor touched. That is OpenRewrite's
+lossless tree property, available in the language we need it in.
+
+## 5. The catalogue starts non-empty
+
+Everything measured on the bed is already a recipe, written in prose and waiting to be made executable.
+
+**At the resource boundary, already built.** The sixteen translator rules: identifier case, `LIKE` to
+`ILIKE`, the offset comma in `LIMIT`, `IFNULL`, `RAND`, date extraction, `UNIX_TIMESTAMP`, date arithmetic,
+`CONVERT_TZ` and the system variables, hex literals, `AES_ENCRYPT` through pgcrypto, `SHOW` and `DESCRIBE`
+and `information_schema.TABLES` from the catalogue, the empty `IN` list, a `JOIN` with no `ON`, loose
+`GROUP BY`, `DISTINCT` with an outside `ORDER BY`, the empty string in a numeric column, arithmetic on a
+text column, MySQL column types in DDL, `AUTO_INCREMENT`, inline keys, and `FOUND_ROWS` as driver state.
+
+**On the schema and the data, already built.** Zero dates, implicit defaults for `NOT NULL` columns, the
+NUL stand-in, binary columns as hex, a dumped row that spans lines, the unique index that becomes a
+conflict target.
+
+**On the source, found and not yet written.** `utf8_encode` and `utf8_decode`, `strftime`,
+`get_magic_quotes_gpc` and its guard, `mysql_*` to `mysqli` or to `wpdb`, `${var}` interpolation, `$s{0}`
+string offsets, an implicitly nullable parameter, `FILTER_SANITIZE_STRING`, `key_exists`, and the
+return-type attribute on an internal interface.
+
+**On the policy, already built.** The table and row grants from a capture, the hook grants from ownership
+and a capture, and the PostgreSQL roles and row-level policies compiled from both.
+
+## 6. What this does to the audit
+
+The audit stops reporting a colour and starts reporting a quote. For each finding it says whether a recipe
+covers it, so the report reads: of twenty-three findings, nineteen have recipes and run unattended, three
+need a decision, one has no recipe and is the reason this site is yellow. A colour is an opinion. Coverage
+against a tested catalogue is an estimate someone can be held to.
+
+## 7. Beyond PHP
+
+The structure has nothing PHP in it. A catalogue of tested transformations, each naming its target and its
+application point; a report of coverage against it; a differential verdict per shape; and a rollback until
+the residue is accepted. Changing the language changes the parser and the catalogue, not the method. That
+is the claim the WordPress work is meant to validate, and it is the reason to build the catalogue as a
+thing rather than as a folder of fixes.
