@@ -1317,3 +1317,50 @@ same answer as for `wpdb`: a handle to a thing on the other side, not a copy of 
 in objects and references are the large ones, WooCommerce above all, and they are not quarantine candidates
 but they are where this test would fail if it fails. Running it against WooCommerce's hooks is the next
 measurement, and it is now an afternoon's work rather than a project, because the instrument exists.
+
+### What a wasm build of PHP cannot run, measured
+
+The reason recorded for setting the wasm route aside was ownership: php-wasm belongs to Playground, which
+built it to make WordPress reachable without a server rather than to confine anything. The other objection
+raised in discussion was that it does not support every plugin. That one is measurable, so here it is.
+
+`wp/i8/extensions.php` asks PHP which extension owns each function and then counts the calls the installed
+code makes. Playground's build configuration comes from the Dockerfile in its own repository.
+
+Forty extensions are called. The ones Playground's build does not include:
+
+| extension | plugins calling it | calls behind a `function_exists` or `extension_loaded` guard | calls with no guard nearby |
+|---|---|---|---|
+| apcu | 15 | 2 | 48 |
+| posix | 11 | 21 | 11 |
+| sodium | 8 | | |
+| intl | 7 | | |
+| bz2 | 3 | 2 | 7 |
+| sockets | 3 | 4 | 13 |
+| pcntl | 3 | 24 | 0 |
+| gmp | 3 | 6 | 53 |
+| ftp | 2 | 2 | 50 |
+| shmop, sysvsem, sysvshm, readline | 1 each | 1 | 17 |
+
+Everything else the plugins call is in the build, including curl, openssl, mbstring, iconv, libxml,
+SimpleXML, gd, mysqli, zlib, session, bcmath and fileinfo. So the gap is narrower than "wasm cannot run
+WordPress plugins" and wider than nothing.
+
+**The unguarded counts overstate it, and the file names say why.** The 48 bare apcu calls are in Composer's
+`ClassLoader.php`, which is its APCu-accelerated autoloader and is only used when that mode is chosen. The
+53 bare gmp calls are in phpseclib's `GMP.php`, one of several maths engines it selects between at runtime.
+The 50 bare ftp calls are UpdraftPlus's FTP storage backend, used if the user configured FTP. The shmop
+calls are WooCommerce's shared-memory GeoIP reader. In each case the guard is structural, one level above
+the call: the class is never instantiated unless the extension is there. A token-window check cannot see
+that, which is a limit of the measurement rather than a finding about the code.
+
+**What a wasm build genuinely cannot have is the process and socket class**, because there are no processes
+and no raw sockets to have. `pcntl` is fully guarded, 24 calls to 0. `posix` has eleven unguarded calls, in
+an SFTP implementation and Jetpack's block scanner. `sockets` has thirteen, all in one UDP client in Site
+Kit, which is telemetry.
+
+**So the honest form of the objection.** Features degrade rather than plugins failing: backups over FTP,
+shared-memory caches, a telemetry socket, a faster maths engine. That is a real cost and it is not the same
+as a plugin refusing to load. The decision not to build on php-wasm still rests on the ownership argument
+and on the architectural one, that Playground compiles PHP to run a whole WordPress rather than one plugin
+inside a larger site, and splitting a request across instances is not something it does.
