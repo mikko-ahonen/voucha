@@ -333,3 +333,19 @@ All nine translations agree row for row on the loaded site.
 | backticks and `LIMIT a,b` | double-quoted lower-case identifiers and `LIMIT b OFFSET a` | yes |
 
 **What this settles.** The eight behaviours E6 named as the residue, plus the case-insensitive `LIKE` the bed's ASCII data had hidden, each have a PostgreSQL form that returns the same rows. Two needed only that PostgreSQL's own semantics suffice once the form is right: the primary-key `GROUP BY` works unchanged because PostgreSQL recognises the functional dependency, and the zero-date comparison works once the loader has rewritten the value. The `GROUP BY` cases not grouped by a key, and `DISTINCT` with an `ORDER BY` expression rather than a column, remain for the AST driver, which can add the needed columns or rewrite the clause from the parse tree rather than by text. The parse rate was already total on the bed's shapes (E6), so the driver's open work is the generator from the parse tree to PostgreSQL, not the rules, which this increment fixes.
+
+## #3 Offline surface at scale (30 November 2026)
+
+*Independent workstream #3. The distributed SQLite plugin does not ship the 70,000-query corpus (that lives in the dev monorepo), so the surface here is the largest the bed can produce: `wp/e3/wide-capture.sh` drives three traffic rounds plus WP-CLI admin paths, cron, feeds, search, pagination and the REST surface with the shim capturing, well beyond E3's narrow traffic. `wp/e3/wide-process.sh` then measures the parse rate and the differential agreement with the emulation rules of increment 1 applied (`wp/e6/replay-v2.py`), against a freshly reloaded PostgreSQL for row parity.*
+
+| Measure | Value |
+|---|---|
+| statements captured | 33,803 over 161 requests and CLI calls |
+| distinct shapes | 317 (against E3's 218 on narrow traffic) |
+| parse rate, WordPress MySQL parser | 317 of 317, 100 percent, 0.46 ms per shape |
+| differential, SELECT sample | 211 replayed; 184 agree (87 percent) |
+| agreement excluding the volatile action-scheduler queue | 89 percent |
+
+**What this shows.** The parser scales: a surface half again as large and far more varied than E3's, including admin and REST paths, still parses whole. The verified emulation rules carry the agreement to about 87 percent on their own, as text rewrites. The remaining residue is the AST driver's defined job, and it is small and named: five `DISTINCT` with an `ORDER BY` expression outside the select list, two `GROUP BY` not grouped by a key, one `CASE` returning mixed types, and a handful of untranslated MySQL functions such as `FORMAT` reported as "function does not exist". None is a parser failure; each is a tree rewrite the regex layer cannot do safely but the AST translator can. The seven differing rows were the action-scheduler queue, whose state changes between the two reads, not a translation fault.
+
+**The driver's remaining work, quantified.** Parse, done. The one-to-one and the verified emulation rules, done and measured. What is left for the AST translator is the structural and type-aware rewrites, about a dozen shape kinds on this surface, plus the MySQL function set. The scalar of the task is a function table and a handful of tree rewrites, not an open-ended chase, which is the result #3 was meant to establish.
