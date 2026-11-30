@@ -47,35 +47,72 @@ Two things outside the project changed too. PostgreSQL now answers the behaviour
 
 ## 4. The customer
 
-The customer is the small shop that looks after other people's WordPress sites: an agency, a freelancer, a
-web studio with a dozen or a hundred client sites and nobody whose job is security. The site owner is still
-never involved. The shop is the operator, acting for owners who will not approve grants or read a residue
-list.
+The site being rescued belongs to a small business. The person doing the rescue is the consultant it hires
+occasionally, and only when something is unavoidable. The owner is never involved beyond paying, and the
+consultant is the operator: the one who reads the residue list, approves the grants and decides the
+cut-over.
 
-That is a judgement about where the neglect sits. A host patches PHP, ships WordPress's automatic updates
-and watches its own fleet, so a hosted site's core is usually current. What goes stale is plugin code on
-sites somebody else is paid to look after and does not get to. The shop knows this about itself, which is
-why it is the one willing to buy.
+That is a judgement about where the neglect sits and about who holds the budget. A host patches PHP, ships
+WordPress's automatic updates and watches its own fleet, so a hosted site's core is usually current. What
+goes stale is plugin code on a site nobody is paid to look after between emergencies. The owner spends
+nothing until spending is forced, which means the product has to arrive at the moment of the emergency and
+be finishable in one engagement.
 
-The shop's constraints decide the product's shape, and they are tight. No root, no control over the PHP
-pool, frequently no shell. They install by copying files over SFTP and by clicking in wp-admin. So the
-broker has to configure itself from a file beside it and from constants in `wp-config.php`, never from the
-environment, and it has to install by putting files in place. Sixteen environment variables drive the
-prototype today. That is work to do before it is a product, not a detail.
+The consultant's constraints decide the product's shape, and they are tight. One engagement, not a
+retainer. No root on the old hosting, no control over the PHP pool, frequently no shell. Files go over
+SFTP and settings go in through wp-admin. So the broker has to configure itself from a file beside it and
+from constants in `wp-config.php`, never from the environment, and it has to install by putting files in
+place. Sixteen environment variables drive the prototype today. That is work to do before it is a product,
+not a detail.
 
-**The first product is the broker on MySQL, with no migration at all.** Everything the shop most needs
-already works there. Which plugin issued which statement. A refusal for each of the five control writes
-unless the policy names the participant. One transaction per request, so a half-finished update leaves
-nothing behind. A refusal log that says what tried. And the hook policy, so one plugin cannot quietly
-change another's behaviour. None of it requires PostgreSQL, a database move, or a decision the owner has to
-understand. It lands on the hosting the shop's clients already have.
+**On MySQL the broker is a diagnostic, not a guarantee, and the difference is measured.** MariaDB 11.4 has
+no row-level security: `CREATE POLICY` is a syntax error. Its `SET ROLE` works inside a transaction but is
+scoped to the session, so it is still in force after a rollback, and `SET LOCAL ROLE` does not exist. So on
+MySQL the policy has exactly one enforcement point, the drop-in. Section 8's property holds only while all
+three of its parts hold, and the third is that the database is reached only through the broker. On MySQL
+that part is an assumption with nothing behind it, and one plugin of the 27 on the bed already breaks it by
+taking `wpdb`'s connection handle and calling `mysqli_real_query` on it. On PostgreSQL the same bypass
+meets the participant's role and the row-level policy and is refused.
 
-The PostgreSQL work is the replatforming path of section 14 and a later product for a buyer who has a
-database they can move. Selling it first would mean asking a shared-hosting customer to acquire a database
-server, which is the one thing they cannot do.
+What the broker on MySQL does give is worth having and worth naming honestly: which plugin issued which
+statement, one transaction per request, a refusal log, and the hook policy. That is a diagnostic a
+consultant can show an owner. It is not the guarantee.
+
+**So the product is the migration, and the security is what the migration buys.** That is not a harder
+sell, because the move is already compulsory. The PHP version on 53 percent of installations loses support
+on 1 January 2027, WordPress will not update a plugin whose new version needs newer PHP, and the sites that
+matter here are therefore frozen. The owner will pay for exactly one thing: making the site supported again
+without breaking it. The consultant's alternative is auditing twenty-seven frozen plugins by hand, which is
+work without an end. Ours is a tool that moves the site with a verdict per statement shape and a rollback,
+and leaves behind a database that can enforce what the plugins may write.
 
 The host is neither the customer nor the enemy. It is a later channel for the same broker across a fleet,
 and the likely buyer of the fleet version. Hosts can solve their own problems, or build on this one.
+
+## 4a. The front door: point it at a site and get an answer
+
+The first thing the tool does is tell the consultant whether the job is worth quoting. Point it at an
+installation and it reports one of four answers with the reasons behind each.
+
+| | meaning |
+|---|---|
+| GREEN | every construct found is one the driver handles and the schema carries over: convert it |
+| YELLOW | convert it after named work: remove a plugin, turn off a database cache, re-encrypt a column |
+| RED | something here cannot be carried, and the report says what |
+| UNKNOWN | the code holds something that may or may not run, and only watching the site will say |
+
+The fourth answer is the one that makes the other three honest. A scan of the code cannot decide, and two
+rounds of being wrong taught the rule. A pattern over the source read the English word "handler" in a
+comment as MySQL's HANDLER statement. Reading only string literals, with PHP's own tokeniser, still read
+the sentence "because a handler can read that spelling" inside an error message. And a string that does
+look like a statement still proves nothing, because Wordfence carries SQL fragments as test data inside its
+own injection parser. So the static phase proposes questions and the capture answers them: every statement
+in the capture went to the database, so it is SQL by definition and it is attributed to the participant that
+issued it.
+
+That is also why the broker on MySQL earns its place without being the product. Learning mode is the
+instrument that turns the scan's questions into a verdict, and it runs on the site as it stands, with no
+migration and no risk.
 
 ## 5. Principles
 
@@ -243,9 +280,7 @@ Each stage ends with a number or a verdict.
 
 **Stage 1, the broker on MariaDB.** Attribution, grants in learning mode, the transaction protocol, request-end cleanup, the cache rules. Deliverable: a site runs through the broker, and the capture corpus exists.
 
-**Stage 2, the product the shop buys.** Enforcing mode on MySQL, configured without the environment, installed by copying files, with the refusal log and the grant proposal in WP-CLI and in wp-admin. Deliverable: a client site of a real shop running in enforcing mode, and the shop able to say what each plugin may write.
-
-**Stage 3, the migration engine.** Shapes, differential verdicts, residue, cut-over of the first site to PostgreSQL. Deliverable: the coverage figure for that site. This is the second product and a different buyer.
+**Stage 2, the product the consultant buys.** The migration in one engagement: shapes, differential verdicts, residue, cut-over to PostgreSQL, rollback, then enforcing mode with the policy the capture proposed. Configured without the environment and installed by copying files. Deliverable: a frozen client site moved onto supported PHP and a database that enforces what each plugin may write, done in a day.
 
 **Stage 4, the bridge.** Intents inside the span, the order definition, scheduled work. Deliverable: a gateway timeout under test leaves an unknown outcome that the declared policy resolves, with no duplicate charge.
 
@@ -260,7 +295,7 @@ Each stage ends with a number or a verdict.
 - A plugin with a planted SQL injection cannot write the users table or activate a plugin through the broker.
 - Page view overhead on the reference site is measured and published. The target is under twenty percent at the median.
 - A gateway call that times out leaves one intent, one outcome record, and one charge.
-- A shop installs the broker on a client's shared hosting by copying files, runs learning mode for a week, switches to enforcing from WP-CLI or from a constant in `wp-config.php`, and the site serves its pages with no action by the owner.
+- A consultant installs the broker on a client's hosting by copying files, runs learning mode, migrates the site, switches to enforcing from WP-CLI or from a constant in `wp-config.php`, and the site serves its pages with no action by the owner. The whole sequence fits one engagement.
 - The broker needs nothing from the environment: a site with no shell and no pool configuration can run it.
 
 ## 13. Open questions and what stays outside

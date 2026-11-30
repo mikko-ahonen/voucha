@@ -966,3 +966,36 @@ and 4,296 `function_exists` guards mark the places where load order decides the 
 reading another participant's credential out of memory, has no in-process answer and belongs to a hardening
 extension that the policy can generate rules for. The first, reading another participant's configuration,
 is a read, and reads are outside the design's claim by section 8.3.
+
+## The audit: what a scan can and cannot decide (30 November 2026)
+
+`wp/audit/audit.py` and `wp/audit/scan.php` answer the question a consultant asks first: can this site be
+converted? The answer is GREEN, YELLOW, RED or UNKNOWN, with the reasons. Getting it to be trustworthy took
+three corrections, and each one is the same mistake in a thinner disguise.
+
+A pattern over the PHP source reported a MySQL `HANDLER` statement in three plugins. Every match was the
+English word handler in a comment. PHP's own tokeniser fixed the class of error, by asking code questions of
+the token stream and SQL questions only of string literals. It still reported `HANDLER` in Guzzle's host
+validator, where a string holds the sentence "because a handler can read that spelling as an IPv4".
+Requiring the string to contain a statement keyword as well removed that. And the finding that survived all
+of it, a full-text `MATCH AGAINST` in Wordfence, is SQL held as test data inside Wordfence's own injection
+parser.
+
+So the rule the tool now follows: **a static finding is a question, not a verdict.** The capture answers it,
+because every statement in the capture went to the database and is attributed to the participant that
+issued it. Run against the bed with a capture in hand, the audit returns YELLOW, which is the right answer:
+the site converted, and the work left over is named. Run without a capture it returns UNKNOWN and says what
+to go and watch. The first version returned RED for a site we had already migrated successfully, which would
+have cost the consultant the job.
+
+What it found on the bed, with the capture to settle it:
+
+| Finding | participants | verdict |
+|---|---|---|
+| `INSERT IGNORE` | 5 | work: ON CONFLICT DO NOTHING, not yet in the driver |
+| `REGEXP` | 3 | work: PostgreSQL spells it `~` with different character classes |
+| `GROUP_CONCAT` | 1 | work: string_agg takes its arguments in another order |
+| `AES_ENCRYPT` | 1 | work: the column must be re-encrypted during the move |
+| full-text `MATCH AGAINST` | 2 | in the code, not in the capture |
+| `wpdb`'s connection handle | 8 | a question for the capture and the handle log |
+| triggers, routines, events, spatial columns | none | facts about the data, which no code path can avoid |
