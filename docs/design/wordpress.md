@@ -344,6 +344,16 @@ Each stage ends with a number or a verdict.
 - Whether a request-scoped transaction is viable on a commerce site, measured by lock hold time.
 - Statement shapes with table names built at runtime, and how far normalisation carries them.
 - The single `wp-content/db.php` slot, which is sharper now that the customer is a shop rather than a host. A host can decide what runs on its machines. A shop arrives at a client site and finds whatever is already there, with no power to change the stack, so the broker has to detect a drop-in it did not install and say what it found rather than overwrite it. WordPress allows one database drop-in, and the broker takes it. A database-cache plugin, W3 Total Cache being the clear case, installs its own `wp-content/db.php` when its database cache is turned on, and WordPress serves only one. The broker must subsume the cache plugin's function or the operator must not run a database-cache plugin; the same contest holds for `object-cache.php` (W3 Total Cache, LiteSpeed) and `advanced-cache.php` (W3 Total Cache, WP Super Cache). Measured on a 27-plugin bed (feasibility results, #2).
+- Isolating a plugin for a reason that is not security, which is new on 30 November 2026 and reopens the
+  question from a different side. Plugins vendor the same libraries at different versions in plain
+  directories, so the class name goes to whichever loaded first. On the 27-plugin bed, seven plugins carry
+  a Composer record declaring 88 distinct libraries, ten of which more than one plugin brings, and in all
+  ten at least one copy is unprefixed. Eight are at differing versions, Guzzle and its four companions
+  between UpdraftPlus and W3 Total Cache among them, and the Jetpack autoloader exists because Automattic
+  had to build a runtime version-picker to survive it. A per-plugin runtime removes the collision outright.
+  That is a plainer argument than confinement, it is measurable on any site before anything is built, and
+  it is a pain a consultant has already met. The cost side is unchanged and still bounded by I8: about
+  thirty functions to proxy for a small plugin, with calls per request still unmeasured.
 - Confining a plugin from another plugin inside one process: answered on 30 November 2026 by governing the
   registration rather than the memory. A plugin changes another plugin's behaviour by registering a callback
   on a hook that plugin declares, and that is one choke point with attribution available, a small nameable
