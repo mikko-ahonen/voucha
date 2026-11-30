@@ -243,9 +243,13 @@ Each stage ends with a number or a verdict.
   out-of-band execution, which was the likely answer, covers 15 percent of statement shapes at 2.9 seconds
   a crossing in a cold process. The interference that memory isolation would stop is real, and the broker
   cannot see any of it, but three of its four classes need a capability boundary whose cost nobody has
-  measured. So the isolation delivered is the database confinement of section 8, with the existing means
-  around PHP beside it: a pool per site, a file-system root per site, an egress allowlist.
-  `wordpress-php-isolation-plan.md` keeps the numbers and what would reopen the question.
+  measured. The one runtime that offers that boundary is PHP compiled to wasm, and it belongs
+  to WordPress Playground, which built it to make WordPress accessible without a server rather than to
+  confine anything. Taking it on would mean owning a security boundary inside another project's runtime,
+  and we are not doing that. So the isolation delivered is the database confinement of section 8, with the means a host can
+  already deploy around PHP beside it: a pool per site, a file-system root per site, an egress allowlist,
+  and a hardening extension such as snuffleupagus to deny a participant the functions it has no business
+  calling. `wordpress-php-isolation-plan.md` keeps the numbers and the reasoning.
 - Whether a patched and an unpatched PHP of the same version need telling apart. They report the same version number inside WordPress. The broker protects the database regardless of the PHP version, and that is the argument to a host.
 
 Outside this document: a general platform for legacy applications, and the rewriting of plugins beyond their SQL strings. The principle of the 0.1 proposal stands and is now a property. Shared transactional state without shared privileges is P1 and P2 together, enforced by the broker and checked on the model.

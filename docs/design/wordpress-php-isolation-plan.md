@@ -74,6 +74,17 @@ certainty.
 *Gate.* Instantiation time and resident memory per instance, and whether a plugin runs with imports narrower
 than the full PHP surface. A plugin that needs the whole surface gains nothing from the boundary.
 
+*Not ours to build, decided 30 November 2026.* The substrate is real and maintained: Playground publishes
+PHP compiled to wasm as an npm package, released the day this was written, and a wasm instance reaches the
+world only through the imports its host supplies. That is the capability model PHP lacks. It is still the
+wrong project for us to take on. Playground built it to make WordPress instantly accessible without a
+server, and says so: its philosophy is a focused framework over alluring add-ons, with every feature judged
+against that vision. Confinement is a by-product of targeting the browser, not a guarantee anyone maintains.
+Building per-plugin isolation on it would mean owning a security boundary inside somebody else's runtime,
+whose standalone build outside Node is still an open question upstream, while the measurements above say the
+boundary we could afford buys a sixth of the code at seconds a crossing. The work belongs to whoever owns
+the runtime.
+
 ### I5. What isolation buys that the broker does not
 
 The experiment that justifies the others, and the one most easily skipped. Catalogue the classes of
@@ -125,15 +136,15 @@ here, because this plan is what it answers.
   are mostly out of band are the two smallest. One fresh process loading WordPress costs a median of 2.9
   seconds, cold.
 
-**I3 and I4 were not run**, and on this evidence should not be. I3 would build the boundary I1 priced out
-of reach. I4 remains the only design that would stop three of I5's four classes, and it is also the one
-whose cost is least known; it belongs to a later iteration with the capability list as its own piece of
-work.
+**I3 and I4 were not run, and will not be.** I3 would build the boundary I1 priced out of reach. I4 is the
+only design that would stop three of I5's four classes, and the decision against it is not about cost: it
+is that the runtime it needs belongs to another project with another purpose, as the note under I4 says.
 
-The architecture's inward extension is therefore nothing for now. The isolation the broker delivers is the
-database confinement of the design's section 8, with the existing means around PHP beside it: a pool per
-site, a file-system root per site, an egress allowlist. This plan was written to be able to fail, and this
-is what that looks like.
+The architecture's inward extension is therefore nothing. The isolation the broker delivers is the database
+confinement of the design's section 8, with the means a host can already deploy around PHP beside it: a
+pool per site, a file-system root per site, an egress allowlist, and a hardening extension such as
+snuffleupagus to deny a participant the functions it has no business calling. None of those is ours to
+write. This plan was written to be able to fail, and this is what that looks like.
 
 ## What each outcome means for the architecture
 
