@@ -142,6 +142,23 @@ property names, and JSON loses its escapes.
 A plugin that uses `wpdb`'s connection handle instead of `wpdb` cannot be served at all; one of the bed's
 27 does, on every admin page load.
 
+## What the customer change means for these stages (30 November 2026)
+
+The customer is the small shop that maintains other people's sites, not the host, and the first product is
+the broker on MySQL with no migration. The seven stages were ordered for a host with root. Two consequences
+for the work already built.
+
+The broker reads sixteen environment variables. A shop on shared hosting can set none of them. Every one
+needs an equivalent in a configuration file beside the drop-in or a constant in `wp-config.php`, with the
+environment kept only as an override for the bed and for a host that wants it. This is small work and it
+gates everything else, because without it the thing cannot be installed by the customer at all.
+
+S1 to S3 and S5 are the migration, which is the second product. They stay built and stay gated, and they
+stop being the critical path. The critical path is S4 and S7 on MySQL: the policy, the refusals, the grant
+proposal and the operator's surface, on the database the client site already has. S6's bridge follows the
+migration rather than preceding it, since an intent has nowhere useful to go until the runtime is beside
+the site.
+
 ## The known obstacles, and what each costs
 
 - **The single `wp-content/db.php` slot.** A database-cache plugin, W3 Total Cache being the clear case,
