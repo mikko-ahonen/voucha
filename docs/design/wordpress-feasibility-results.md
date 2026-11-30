@@ -85,3 +85,36 @@ The rule tested is the stack rule from E4: the participants of a statement are e
 
 Two defects of the shim found on the way, both in the test's own code and not in the design. The tag first went in front of the statement, and WordPress classifies a statement by its first word, so inserts lost their insert id and the checkout broke. The tag is now a trailing comment. And the drop-in loads before the plugin directory constants exist, so the paths come from the content directory constant.
 
+## E3: statement shapes
+
+*30 November 2026. `wp/e3/run.sh`: ten rounds of `traffic.py` plus one cron pass with the shim capturing every statement, `wp/e3/shapes.py` for the normalisation and the counts, `wp/e3/parse-check.php` for the parse rate with the WordPress SQLite driver's MySQL lexer and parser (plugin version 3.1.3).*
+
+A shape is the statement with every string literal replaced by `'?'`, every number by `0`, and every list of literals by `(?)`. The placeholders are typed so that a shape still parses; the first form, a bare `?` everywhere, failed on `SHOW TABLES LIKE`, which was the normaliser's fault and not the parser's.
+
+| Measure | Value | Criterion |
+|---|---|---|
+| statements captured | 86,377 over 434 requests | |
+| distinct shapes | 218 | |
+| request in which the last new shape appeared | 70 of 434 | new shapes near zero by the end |
+| parse rate | 218 of 218, 100 percent, 0.45 ms per shape | over 99 percent |
+| shapes with a table or column name carrying a number | 0 | |
+
+Shapes and statements by the innermost participant. A shape can appear under several participants.
+
+| Participant | Shapes | Statements |
+|---|---|---|
+| woocommerce | 138 | 29,601 |
+| core | 49 | 4,948 |
+| paid-memberships-pro | 28 | 15,097 |
+| theme:storefront | 23 | 4,124 |
+| wordpress-seo | 21 | 2,733 |
+| wpforms-lite | 15 | 8,137 |
+| elementor | 12 | 20,871 |
+| contact-form-7 | 6 | 80 |
+| akismet | 3 | 756 |
+| bed-probe | 3 | 30 |
+
+**Verdict: go, with the input's narrowness stated.** The set closed early and parsed whole. The growth curve says what a closed set looks like: 56 shapes after the first eight requests, 212 after forty, and nothing new after the seventieth, which was the first admin round. The number itself, 218, is small because the traffic is 39 request kinds. A real site adds every admin action, every plugin's cron task and every theme template, so the count on a real site is the measurement the plan asks for and this bed cannot give. What the bed shows is that the per-site count is reachable by observation and that the parser the design means to reuse takes WordPress's and these seven plugins' statements without exception.
+
+Two numbers worth keeping from the capture. Elementor issues 20,871 statements in twelve shapes, almost all option reads on every page, and Paid Memberships Pro 15,097 in 28, so a site's statement volume is dominated by a few plugins' repeated reads, which the persistent cache absorbs and the broker must not slow down. And WooCommerce alone has more shapes than the other six plugins together.
+

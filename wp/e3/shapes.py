@@ -12,11 +12,11 @@ a = ap.parse_args()
 def shape(sql):
     s = sql.strip()
     s = re.sub(r"\\'", "", s)                                  # escaped quotes inside strings
-    s = re.sub(r"'(?:[^'\\]|\\.)*'", "?", s)                   # string literals
-    s = re.sub(r'"(?:[^"\\]|\\.)*"', "?", s)
-    s = re.sub(r"\b0x[0-9a-fA-F]+\b", "?", s)
-    s = re.sub(r"(?<![\w`])-?\d+(?:\.\d+)?\b", "?", s)          # numbers not inside identifiers
-    s = re.sub(r"\(\s*\?(?:\s*,\s*\?)*\s*\)", "(?)", s)         # IN (?, ?, ?) and VALUES (?, ?)
+    s = re.sub(r"'(?:[^'\\]|\\.)*'", "'?'", s)                 # string literals keep their quotes, so the shape still parses
+    s = re.sub(r'"(?:[^"\\]|\\.)*"', "'?'", s)
+    s = re.sub(r"\b0x[0-9a-fA-F]+\b", "0", s)
+    s = re.sub(r"(?<![\w`'?])-?\d+(?:\.\d+)?\b", "0", s)         # numbers not inside identifiers become 0
+    s = re.sub(r"\(\s*(?:'\?'|0)(?:\s*,\s*(?:'\?'|0))*\s*\)", "(?)", s)   # IN ('?', '?') and VALUES (0, '?')
     s = re.sub(r"(\(\?\)\s*,\s*)+\(\?\)", "(?)", s)             # VALUES (?),(?),(?)
     s = re.sub(r"\s+", " ", s)
     return s
@@ -44,7 +44,7 @@ print("growth (requests: shapes): " + ", ".join(f"{k}: {curve[k-1]}" for k in li
 print("\nshapes and statements per innermost participant:")
 for p, s in sorted(per_part.items(), key=lambda x: -len(x[1])):
     print(f"  {p:<22}{len(s):>6} shapes {per_part_stmts[p]:>8} statements")
-dyn = [s for s in seen if re.search(r"\b\w+_\?\b|\?\w+", s)]
+dyn = [s for s in seen if re.search(r"\b\w+_0\b|\b0\w+", s)]
 print(f"\nshapes with a table or column name that carried a number (normalised away, a possible false merge): {len(dyn)}")
 for s in dyn[:8]: print("  " + s[:140])
 with open(a.out, 'w') as f:
