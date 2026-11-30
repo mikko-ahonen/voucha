@@ -1095,3 +1095,48 @@ site is moving to, and would arrive with its own expiry date. The restriction al
 `$GLOBALS` blocked engine optimisations, so the language is moving away from it. Rewriting the code makes
 the question moot: the `global` door opens on 8.3 and later, by changing the code that walks through it
 rather than by asking the language for a key.
+
+## The audit was measuring the wrong axis (30 November 2026)
+
+January forces one question and the audit was answering another. PHP 8.2's security fixes end on 1 January
+2027 and 53 percent of reporting sites are at or below it, so what the owner is told is "move to a
+supported PHP", and what the consultant is paid to answer is what that breaks. The audit measured whether
+the site's SQL survives a move to PostgreSQL, which is our question rather than theirs.
+
+`wp/audit/phpcompat.php` answers theirs, on the same tokeniser. It takes a target version and reports what
+the installed code does that the target has removed or deprecated, with the plugin's own `Requires PHP`
+header beside it. Two corrections were needed before the output was worth reading, and both are the same
+mistake as the earlier ones.
+
+Severity has to be relative to the target. The first run reported `utf8_encode` as "removed in PHP 9.0",
+which is true and irrelevant to a move to 8.4. And a call has to be checked for its guard, because
+`if ( function_exists( 'get_magic_quotes_gpc' ) )` is the standard idiom and reporting the call inside it as
+a break is crying wolf for the fourth time in a day.
+
+With both corrected, on the bed, for a target of PHP 8.4:
+
+| finding | participants |
+|---|---|
+| `utf8_encode`, deprecated in 8.2 | 7 |
+| an implicitly nullable parameter, deprecated in 8.4 | 7 |
+| `key_exists`, deprecated in 8.4 | 3 |
+| `strftime`, deprecated in 8.1 | 2 |
+| `${var}` interpolation, deprecated in 8.2 | 2 |
+| `mysql_query` and friends, removed in 7.0 | 2 |
+| `get_magic_quotes_gpc`, removed in 8.0, unguarded | 2 |
+| the same call behind a guard | 1 |
+
+Four participants call something the target has removed, with no guard: All-In-One WP Migration and
+UpdraftPlus reach for the `mysql` extension that went in PHP 7.0, and Loco Translate and WP-Optimize call
+`get_magic_quotes_gpc`, which went in 8.0. Each is a fatal error if the line executes, and whether it
+executes is the same question the SQL findings raise.
+
+**The verdict instrument for this axis exists and is cheaper than the SQL one.** Run the site on the target
+PHP with `E_ALL` and collect what fires, attributed to the file that caused it. That is the exact analogue
+of the capture, and it is definitive rather than suggestive.
+
+**And the bed is the wrong specimen to prove it on.** Its plugins are current versions, installed a day
+ago, so the traffic produced no deprecation notices at all on PHP 8.3. A real target has plugins frozen two
+to four years back, which is where the findings live. Testing the PHP axis properly needs a bed built from
+old plugin versions, which wordpress.org still serves. That is the same move as the harder bed of
+experiment #2, applied to the PHP axis rather than to the data.
