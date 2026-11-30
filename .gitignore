@@ -6,3 +6,4 @@ tmp/
 .env.local
 .env.claude
 !.claude
+__pycache__/
