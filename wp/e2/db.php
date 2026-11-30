@@ -43,9 +43,8 @@ class Bed_Attribution_DB extends wpdb {
         }
         return 'other';
     }
-    private static function refuse( $why, $query ) {
+    private static function refuse( $why, $query ) {   // rule 4: the issuer gets an error, the span is unchanged
         self::$refused++;
-        self::$span_failed = true;
         if ( $log = getenv( 'BED_RULES_LOG' ) ) file_put_contents( $log, self::$request_id . "\trefused\t$why\t" . substr( str_replace( "\n", ' ', $query ), 0, 120 ) . "\n", FILE_APPEND | LOCK_EX );
     }
     private static function note( $what ) {
@@ -59,7 +58,7 @@ class Bed_Attribution_DB extends wpdb {
         $open = count( self::$levels ) > 0;
         // the request span: opened by the shim at the first write, owned by nobody on the stack
         if ( self::span_mode() && ! $open && ( $kind === 'write' || $kind === 'start' ) ) {
-            parent::query( 'START TRANSACTION' );
+            $this->raw( 'START TRANSACTION' );
             self::$levels[] = [ 'owner' => '<request>', 'sp' => null ];
             self::note( 'span opened' );
             $open = true;
@@ -89,14 +88,21 @@ class Bed_Attribution_DB extends wpdb {
         }
     }
 
+    public static $status = null;       // the last status WordPress sent (status_header filter); http_response_code() is unreliable at shutdown
+    /** The shim's own statements bypass the rules and the tags. */
+    public function raw( $sql ) { return parent::query( $sql ); }
+
     /** Rule 7, and the request span's end: commit when the request ended well, roll back otherwise. */
     public static function end_request() {
         global $wpdb;
+        self::note( 'end_request: levels ' . count( self::$levels ) . ', status ' . var_export( self::$status, true ) . ', wpdb ' . ( $wpdb instanceof self ? 'shim' : get_class( $wpdb ) ) );
         if ( ! self::$levels ) return;
-        $status = function_exists( 'http_response_code' ) ? http_response_code() : false;
-        $ok = ! self::$span_failed && ( $status === false || $status < 400 ) && error_get_last() === null;
-        $wpdb->query( $ok ? 'COMMIT' : 'ROLLBACK' );
-        self::note( ( $ok ? 'span committed' : 'span rolled back' ) . ' at request end, status ' . var_export( $status, true ) . ', levels left open ' . count( self::$levels ) );
+        $status = self::$status ?? ( function_exists( 'http_response_code' ) ? http_response_code() : false );
+        $fatal = error_get_last();
+        $fatal = $fatal && in_array( $fatal['type'], [ E_ERROR, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR, E_RECOVERABLE_ERROR ], true );
+        $ok = ! self::$span_failed && ( $status === false || $status === null || $status < 400 ) && ! $fatal;
+        $wpdb->raw( $ok ? 'COMMIT' : 'ROLLBACK' );
+        self::note( ( $ok ? 'span committed' : 'span rolled back' ) . ' at request end, status ' . var_export( $status, true ) . ', levels closed ' . count( self::$levels ) );
         self::$levels = [];
         if ( ! $ok && function_exists( 'wp_cache_flush_runtime' ) ) { wp_cache_flush_runtime(); }   // E7: no value from a rolled-back write survives
         if ( function_exists( 'bed_cache_end_request' ) ) bed_cache_end_request( $ok );               // E7: the persistent cache's write-behind
@@ -152,8 +158,14 @@ class Bed_Attribution_DB extends wpdb {
 
 Bed_Attribution_DB::$request_id = substr( bin2hex( random_bytes( 6 ) ), 0, 12 );
 $wpdb = new Bed_Attribution_DB( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+if ( function_exists( 'add_filter' ) ) {
+    add_filter( 'status_header', function ( $header, $code ) { Bed_Attribution_DB::$status = (int) $code; return $header; }, 10, 2 );
+}
+// The drop-in loads before WordPress registers its own shutdown hook, and WooCommerce saves the session on that
+// hook, so the span's end is registered from inside the first shutdown callback: PHP runs it after the ones
+// registered before it, WordPress's included.
 register_shutdown_function( function () {
-    Bed_Attribution_DB::end_request();
+    register_shutdown_function( function () { Bed_Attribution_DB::end_request(); } );
     if ( $log = getenv( 'BED_COST_LOG' ) ) {
         file_put_contents( $log, Bed_Attribution_DB::$request_id . "\t" . Bed_Attribution_DB::$bed_queries . "\t" . sprintf( '%.1f', Bed_Attribution_DB::$walk_us ) . "\t" . ( $_SERVER['REQUEST_URI'] ?? '-' ) . "\n", FILE_APPEND | LOCK_EX );
     }

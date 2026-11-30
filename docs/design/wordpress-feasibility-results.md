@@ -118,3 +118,62 @@ Shapes and statements by the innermost participant. A shape can appear under sev
 
 Two numbers worth keeping from the capture. Elementor issues 20,871 statements in twelve shapes, almost all option reads on every page, and Paid Memberships Pro 15,097 in 28, so a site's statement volume is dominated by a few plugins' repeated reads, which the persistent cache absorbs and the broker must not slow down. And WooCommerce alone has more shapes than the other six plugins together.
 
+## E5: grant size
+
+*30 November 2026. `wp/e5/grants.py` over the E3 capture (86,377 statements). For every statement it takes the tables read and written, and on the shared tables the row scope the write names: the post type on the posts table, the option name on the options table, the meta key on the meta tables. Reported under both attribution rules.*
+
+Grants by the innermost participant. "Own" tables are the ones carrying the plugin's prefix.
+
+| Participant | Statements | Tables read | Tables written | Of them its own | Shared-table writes and their row scope |
+|---|---|---|---|---|---|
+| woocommerce | 29,601 | 29 | 15 | 6 | posts: shop_order; postmeta: the order's `_billing_*`, `_cart_*` and the like; options: `_transient_*`, `wc_*`; usermeta: `wc_last_active`, `_woocommerce_load_saved_cart_after_login`; comments and commentmeta; action scheduler tables |
+| paid-memberships-pro | 15,097 | 12 | 2 | 0 | options: `pmpro_*`; usermeta: `pmpro_logins` |
+| core | 4,948 | 10 | 2 | 0 | options: `cron`, `_site_transient_update_plugins`; usermeta: `session_tokens` |
+| theme:storefront | 4,124 | 10 | 1 | 0 | options: `_transient_is_multi_author` |
+| wordpress-seo | 2,733 | 7 | 2 | 0 | options: `_transient_yoast_*`; usermeta: `wp_yoast_notifications` |
+| elementor | 20,871 | 3 | 0 | | |
+| wpforms-lite | 8,137 | 9 | 0 | | |
+| akismet | 756 | 3 | 0 | | |
+| contact-form-7 | 80 | 3 | 0 | | |
+
+Under the stack rule the same tables appear, and WooCommerce's count rises to 34,794 statements and the theme's to 10,654, because the theme is on the stack while WooCommerce renders the shop and the probe's hook is on WooCommerce's stack at checkout. The grants themselves do not widen: a participant higher on the stack is charged with the statement, and the tables and scopes it needs are the ones the innermost participant needs.
+
+Writers of the users table: none in this traffic, which has no registration flow. Writers of the user metadata table: core, Paid Memberships Pro, WooCommerce and Yoast SEO, each under its own meta key prefix. Writers of the active-plugins option: none.
+
+**Verdict: go, and the users rule changes.** The grants are small and legible. No plugin writes a shared table without a prefix of its own, five of the eight write nothing outside options and user metadata, and one plugin, WooCommerce, accounts for every write to posts and postmeta. The table-level rule in section 7 of the design, that only core and named plugins may write the user metadata table, is wrong as written: it would block WooCommerce, Yoast and the membership plugin, which write their own keys there in ordinary use. The rule that holds is narrower and sharper. Only core and named plugins may write rows of the users table and the `wp_capabilities` and `wp_user_level` keys of user metadata, which are the two writes that make an administrator, together with the active-plugins option. Every other usermeta key is covered by the prefix scope. That is the version the design should carry.
+
+A caveat on the input, as in E3. The traffic has no registration, no profile edit, no admin save of a product or a post, so the write surface of each plugin is the surface of these flows. Learning mode on a real site is where the grant is read off, and this bed shows the reading is clean.
+
+## E4, part two: the rules in the drop-in against a hostile plugin
+
+*30 November 2026. The rules of section 6 implemented in `wp/e2/db.php` (`BED_RULES=1`) together with the request span the design lists as an option (`BED_SPAN=1`: the shim opens a transaction at a request's first write and ends it at shutdown, commit on a response below 400, rollback otherwise). `wp/e4/test.py` arms the probe plugin with one hostile statement inside the Store API checkout and runs one checkout per case, under the shim without the rules (baseline) and with them.*
+
+First, what the installed WooCommerce does. The 11.3.1 checkout opens no transaction at all. In the whole E3 capture there is not one START TRANSACTION, COMMIT, SAVEPOINT or DDL statement, and the only caller of `wc_transaction_query` in the plugin is the fulfilments data store. The 11.4 manager read for the model protects spans that the checkout never opens. So the span under test is the request span, and the baseline rows show what the checkout is today.
+
+| Mode | Hostile statement in the checkout hook | Checkout | Orders left | Processing | Refused | Span end |
+|---|---|---|---|---|---|---|
+| baseline | none | ok | 1 | 1 | | |
+| baseline | raw START TRANSACTION | failed, cart not emptied | 1 | 0 | | |
+| baseline | raw COMMIT | ok | 1 | 1 | | |
+| baseline | raw ROLLBACK | ok | 1 | 1 | | |
+| baseline | CREATE TABLE | ok | 1 | 1 | | |
+| baseline | exception | failed | 1 | 0 | | |
+| rules | none | ok | 1 | 1 | 0 | committed |
+| rules | raw START TRANSACTION | ok | 1 | 1 | 0 | committed, two levels closed |
+| rules | raw COMMIT | ok | 1 | 1 | 1 | committed |
+| rules | raw ROLLBACK | ok | 1 | 1 | 1 | committed |
+| rules | CREATE TABLE | ok | 1 | 1 | 1 | committed |
+| rules | exception | failed | 0 | 0 | 0 | rolled back, status 500 |
+
+One full traffic round under the rules and the span: 39 requests, no failures, one order, no statement refused.
+
+**Two baseline findings.** A plugin that opens a transaction inside the checkout and never ends it loses every write after it when the connection closes, and the order is left in its first state with the cart still full. This is P3 as it happens in production, and the plugin that does it sees no error. And a plugin that throws inside the checkout leaves a half-written order behind, because nothing wraps the checkout.
+
+**Verdict: go.** Under the rules the stray START TRANSACTION becomes a savepoint and the checkout completes whole; the raw COMMIT, ROLLBACK and DDL are refused and the checkout completes whole; the exception rolls the request back and leaves nothing. Three things changed in the rules while making them pass, and the design must carry them.
+
+1. **A refused statement does not end the span.** The first version rolled the span back on any refusal, and WooCommerce then lost the checkout to a plugin's harmless COMMIT. Rule 4 as written, the issuer gets an error and the span is unchanged, is the right one.
+2. **The span's end must run after WordPress's own shutdown hook.** WooCommerce saves the session on that hook, and the drop-in loads before the hook is registered, so a shutdown function registered at load time ran before the session write and left the span open. The shim registers the span's end from inside its first shutdown callback.
+3. **The response status is read from the status_header filter.** PHP's own response code at shutdown reads 200 for a request WordPress answered with 500.
+
+What the prototype does not do: on MariaDB a DDL inside the span is refused, so a plugin that creates its table on first use inside a request that already wrote will fail until the broker runs DDL outside the span, which is the PostgreSQL route or a deferred DDL. The learning-mode log is where such plugins will show up.
+

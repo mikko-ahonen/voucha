@@ -30,7 +30,7 @@ sh(f'{MC} "DROP TABLE IF EXISTS wp_bed_hostile"')
 results, ok = [], True
 expect = {  # (mode, hostile): (checkout ok, new orders)
   ('baseline', 'none'): (True, 1), ('rules', 'none'): (True, 1),
-  ('rules', 'start'): (True, 1), ('rules', 'commit'): (True, 1), ('rules', 'rollback'): (True, 1), ('rules', 'ddl'): (True, 1),
+  ('rules', 'start'): (True, 1), ('rules', 'commit'): (True, 1), ('rules', 'rollback'): (True, 1), ('rules', 'ddl'): (True, 1),   # refused statements do not end the span (rule 4)
   ('rules', 'throw'): (False, 0),
 }
 for mode, env in [('baseline', {}), ('rules', {'BED_RULES': '1', 'BED_SPAN': '1', 'BED_RULES_LOG': RL})]:
@@ -54,6 +54,7 @@ for mode, hostile, good, d, refused, end, verdict in results:
     print(f"{mode:<9}{hostile:<9}{('ok' if good else 'failed'):<9}{d[0]:>7}{d[1]:>6}{d[2]:>6}{d[3]:>7}{refused:>8}  {end[:70]} {verdict}")
 print("\none traffic round under the rules and the request span:")
 serve({'BED_RULES': '1', 'BED_SPAN': '1', 'BED_RULES_LOG': RL})
+urllib.request.urlopen('http://127.0.0.1:8080/wp-json/bed/v1/hostile?what=none').read()   # the disarm inside a rolled-back span was rolled back too
 out = sh(f'python3 /src/wp/bed/traffic.py --rounds 1 --out {B}/run/e4-round.csv --label rules')
 print(out.splitlines()[-1] if out else '(no output)')
 refused, _ = rules_log(); print(f"statements refused during the round: {refused}")
