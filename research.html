@@ -34,31 +34,30 @@
     plugins' security fixes. Most published WordPress break-ins arrive through a plugin, not through PHP
     or the core, and they end in one of a few database writes: a new administrator, an activated plugin, a
     changed site address.</p>
-    <p>The owner of such an installation will not rewrite it, will not migrate it, and often will not
-    touch it at all. A remedy has to work under the application as it stands, operated by the host and not
-    by the owner.</p>
+    <p>The owner of such an installation will probably not rewrite it, will not migrate it, and might not 
+    even touch it at all. A remedy has to work under the application as it stands. </p>
   </section>
 
   <section id="layer">
-    <h2>The layer</h2>
-    <p>The work is a database drop-in. WordPress sends every statement through one database object, and
-    the drop-in replaces that object, so every statement passes one door. At that door the drop-in
-    attributes each statement to the plugins and themes on the call stack, checks it against a policy,
-    holds the writes of one request in one transaction, and records a plugin's outbound calls as intents
-    that the voucha runtime runs after the commit. The application's code does not change, and the plugins
-    keep running on PHP.</p>
-    <p>The transaction matters because the application does not open one. In the released WooCommerce a
-    checkout writes the order one statement at a time, with no transaction around it. A plugin that fails
-    midway can leave a half-written order, and WooCommerce's own issue tracker records the result. Under
-    one of voucha's transactions the order commits whole or not at all. The intents matter for the same
-    reason. A payment call that times out becomes a recorded unknown outcome with a declared policy, run
-    after the commit, not a second charge.</p>
+    <h2>The security layer</h2>
+    <p>The security layer is a <strong>Broker</strong>, built as a database drop-in. WordPress sends statements through the database object, and
+    the Broker replaces it. At that door the Broker attributes each statement to the plugins and themes on 
+    the call stack, checks it against a policy, holds the writes of one request in one transaction, and records a 
+    plugin's outbound calls as intents that the voucha runtime runs after the commit. The application's code does 
+    not change, and the plugins keep running on PHP.</p>
+    <p>The transaction matters, because WordPress plugins typically run autocommited, and plugin calls are nested.
+    In the released WooCommerce a
+    checkout writes the order one statement at a time, without explicits transactions. A plugin that fails
+    can leave a half-written order. WooCommerce issue tracker has several open issues for such scenarios. Under
+    voucha, the order commits whole or not at all. Similarly, the intents are important: 
+    an external payment call that times out is recorded as unknown outcome with a declared policy, run
+    after the commit, instead of producing a second charge.</p>
   </section>
 
   <section id="property">
     <h2>What it guarantees</h2>
-    <p>Three terms. A <strong>participant</strong> is a plugin, a theme or the application core. A
-    <strong>policy</strong> is a file that states, for each participant, the tables and the rows it may
+    <p>A <strong>participant</strong> is a plugin, a theme or the application core. A
+    <strong>policy</strong> is a file that states, for each participant, the tables, the rows and, later, the files it may
     write. A <strong>control write</strong> is a write that changes who may act on the installation or
     what code it runs, and there are five: a user created or its identity changed, a role or capability
     changed, a plugin or theme activated, the installation's addresses changed, and open registration or
@@ -70,17 +69,16 @@
     attributed to it and refused. The core holds every control grant by default; a plugin holds none
     until the operator names it.</p>
     <p>The guarantee is a property of the mechanism, not a count of attacks stopped. A model checker
-    verified it over every sequence of statements the architecture admits, with three parts as switches.
-    It holds while all three are in force, over 1,194 distinct states, and fails when any one is removed.
-    The three parts are that the policy is enforced rather than logged, that attribution reads the whole
-    call stack rather than the nearest frame, and that the installation's database is reachable only
-    through the layer. The last part is a requirement on the host, and the project does not implement
-    it.</p>
+    verified it over every sequence of statements the architecture admits. It holds over the 1,194
+    distinct states while the policy is enforced, attribution covers the whole call stack, and the
+    database is reached only through the Broker. Each is necessary: drop one, and a participant can perform
+    a control write. The last of the three, the database reached only through the Broker, is a requirement
+    on the host, and the project does not implement it.</p>
   </section>
 
   <section id="limits">
     <h2>What it does not claim</h2>
-    <p>The layer confines plugins at the database, and nowhere else. Three classes of compromise are
+    <p>The Broker confines plugins at the database, and nowhere else. Three classes of compromise are
     outside the guarantee, and naming them is part of it.</p>
     <ul class="links" style="flex-direction:column;gap:0.5rem;">
       <li>A session that is already an administrator's. The mechanism confines plugins, not the person
@@ -115,7 +113,9 @@
     of an installation's MySQL to PostgreSQL and the per-site migration that uses it. This is a research
     target, not a product.</p>
     <p class="small">The platform the work rests on is <a href="/">voucha</a>, a transactional state
-    runtime whose guarantees are generated and checked from the process definition.</p>
+    runtime whose guarantees are generated and checked from the process definition. voucha descends from the
+    transaction processing monitors that ran robust systems on the mainframe, CICS and Tuxedo, without their
+    distributed transactions or sagas.</p>
   </section>
 
   <section id="contact">
