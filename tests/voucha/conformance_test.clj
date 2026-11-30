@@ -25,6 +25,11 @@
 
 (defn- compiled [] (compiler/compile-definition fbt/definition))
 
+;; A longer run than the suite's: CONFORM_SEEDS seeds from the first one, CONFORM_STEPS steps each
+;; (tmp/fuzz-conformance.sh runs it beside the solver queue).
+(defn- seeds [defaults] (if-let [n (some-> (System/getenv "CONFORM_SEEDS") parse-long)] (range (first defaults) (+ (first defaults) n)) defaults))
+(defn- steps [default] (or (some-> (System/getenv "CONFORM_STEPS") parse-long) default))
+
 (defn- kernel-nodes []
   (into {} (map (fn [r] [(:node_id r) {:node-type (:node_type r) :parent-node-id (:parent_node_id r)
                                        :local-state (:local_state r) :status (:status r)
@@ -99,8 +104,8 @@
           (recur m (inc i)))))))
 
 (deftest the-kernel-agrees-with-the-reference-model-on-random-event-sequences
-  (doseq [seed [1 2 3 4 5]]
-    (tdb/clean-db #(conform! seed 40 app/handlers))))
+  (doseq [seed (seeds [1 2 3 4 5])]
+    (tdb/clean-db #(conform! seed (steps 40) app/handlers))))
 
 ;; --- plan validation, fuzzed on both sides ----------------------------------------------
 
@@ -135,5 +140,5 @@
   (let [specs (:specs (compiled))
         fuzz-handlers (into {} (map (fn [t] [(:handler t) (fn [ctx ev] (random-plan specs t ctx ev))]))
                             (:transitions specs))]
-    (doseq [seed [11 12 13]]
-      (tdb/clean-db #(conform! seed 30 fuzz-handlers)))))
+    (doseq [seed (seeds [11 12 13])]
+      (tdb/clean-db #(conform! seed (steps 30) fuzz-handlers)))))
