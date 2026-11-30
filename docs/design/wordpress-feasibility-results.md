@@ -1140,3 +1140,56 @@ ago, so the traffic produced no deprecation notices at all on PHP 8.3. A real ta
 to four years back, which is where the findings live. Testing the PHP axis properly needs a bed built from
 old plugin versions, which wordpress.org still serves. That is the same move as the harder bed of
 experiment #2, applied to the PHP axis rather than to the data.
+
+## I8: the outbound surface, which is what decides quarantine (30 November 2026)
+
+Every argument about isolation so far counted traffic *into* a plugin. Nothing counted traffic out, and
+that is the half that decides whether a boundary is affordable, because a quarantined plugin still calls
+`get_option` and `add_action` and every one of those has to come back. `wp/i8/outbound.php` counts it, and
+`wp/i8/surface.php` splits it by whether the call needs WordPress at all.
+
+WordPress defines 4,593 functions of its own. What the plugins actually call:
+
+| plugin | files | distinct WP functions | call sites |
+|---|---|---|---|
+| classic-editor | 1 | 53 | 186 |
+| duplicate-post | 51 | 62 | 181 |
+| wordpress-importer | 237 | 88 | 299 |
+| contact-form-7 | 171 | 155 | 1,686 |
+| akismet | 29 | 126 | 1,090 |
+| wp-mail-smtp | 738 | 241 | 6,824 |
+| wordfence | 475 | 226 | 7,712 |
+| elementor | 2,268 | 480 | 12,139 |
+| woocommerce | 3,660 | 825 | 46,976 |
+| jetpack | 2,365 | 873 | 34,394 |
+
+Then the split that matters. Contact Form 7's five most frequent calls are `__()`, `esc_html()`,
+`apply_filters()`, `add_action()` and `wp_parse_args()`, and three of the five touch no state: they
+translate, escape and merge arrays. A function with no state can live inside the quarantined runtime and
+cost nothing. Classifying by the file WordPress defines each function in, which is WordPress's own division
+of labour rather than a list we invented:
+
+| plugin | pure | hook | state | unclassified | must cross |
+|---|---|---|---|---|---|
+| classic-editor | 8 | 6 | 21 | 18 | 27 of 53 distinct, 120 of 186 sites |
+| duplicate-post | 11 | 5 | 33 | 13 | 38 of 62 distinct, 109 of 181 sites |
+| wordpress-importer | 23 | 4 | 37 | 24 | 41 of 88 distinct, 82 of 299 sites |
+| contact-form-7 | 54 | 6 | 44 | 51 | 50 of 155 distinct, 426 of 1,686 sites |
+| woocommerce | 174 | 9 | 281 | 361 | 290 of 825 distinct, 12,298 of 46,976 sites |
+
+**So a quarantine boundary for a small plugin is about thirty functions wide.** Twenty-seven for Classic
+Editor, thirty-eight for Duplicate Post. Put the pure helpers inside the runtime, proxy the rest. Against
+the inbound figure from I1, where nine of twenty-nine participants receive under a hundred crossings a page
+view, that is a finite and small engineering problem rather than an argument.
+
+**And the state accessors are not a new boundary.** A quarantined plugin's `get_option` is a request for the
+site's state, which is exactly what the broker already mediates at the database door with a policy
+attached. Quarantine does not add a layer; it moves a participant to the far side of the layer that exists.
+That is why the surface is small: the hook door and the database door are already built, and the third
+bucket is a library to copy rather than a boundary to cross.
+
+**What this does not settle.** The unclassified column is 18 to 51 functions wide and some of it will have
+to cross; classifying by defining file is coarse. Call sites in the source are not calls per request, and
+the per-request volume is still unmeasured. The correctness risk of I2 is untouched: 1.1 percent of
+crossings carry objects, and a filter that mutates one in place and expects the caller to see it will fail
+silently whatever the cost turns out to be. And this is one bed.
