@@ -73,4 +73,4 @@ The outputs are: a selection-ruled set of CVE cases with a three-verdict result 
 
 The hypothesis is falsifiable and is stated so it can fail: in enforcing mode, no participant that the policy does not grant a control write can perform one, by any path through the application's code, without modifying that code. A single case of the second verdict falsifies it for the design as it stands, and such a case is a result of the work, not a failure of it.
 
-Project source and the design and results documents referenced above are in the project repository; https://voucha.net describes the platform the work rests on.
+Project source and the design and results documents referenced above are in the project repository. The research target described here is summarised at https://voucha.net/research.html, and the platform it rests on at https://voucha.net.
