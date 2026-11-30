@@ -161,6 +161,40 @@ proposal and the operator's surface, on the database the client site already has
 migration rather than preceding it, since an intent has nowhere useful to go until the runtime is beside
 the site.
 
+## What is measured and what is believed (30 November 2026)
+
+Every number in these documents comes from one test bed that we assembled ourselves. That is worth stating
+plainly, because a day of work produced a stack of documents that read like a product.
+
+**Measured, on that bed.** A WordPress site with 27 plugins serves every page from PostgreSQL through the
+driver, and the traffic oracle passes as it does on MariaDB: 39 requests, no failures, one order. Fifty
+request spans opened and fifty committed. 151 of 151 tables load with equal row counts. The policy
+compiles into PostgreSQL roles and row-level security, and a control write is refused. The migration engine
+runs capture to cut-over and refuses the cut-over until the residue is accepted, with 96.8 percent of
+statements hitting a verdicted shape. A site write and an intent commit together or not at all across a
+kill on either side, and a payment whose answer is lost leaves one charge. Learning mode to enforcing mode
+with nothing refused. The hook policy governs 161 hooks and refuses a declined registration for 230
+microseconds a request. The request span costs 1.2 percent of page time.
+
+**Believed, not proven.** All of it is one site. We built that site, a day ago, with current plugin
+versions, clean data and 24,292 rows, served one request at a time by PHP's built-in server on an idle
+machine. A real target is a site nobody has maintained: plugins frozen two to four years back, a theme
+nobody documented, years of accumulated rows, and real concurrency. No site we did not build has ever been
+audited. No site at all has been migrated outside the bed. No consultant has used any of it.
+
+**The specific gaps, in the order they would change the answer.**
+
+1. **A site we did not build.** Everything above is one specimen, and it is the easy specimen. One real
+   neglected site would test the audit, the loader, the driver, the coverage figure and the residue at once,
+   and it is the cheapest way to convert the most belief into fact.
+2. **Concurrency.** The request span, the per-statement savepoints and the role switching were all measured
+   with one request in flight. PHP's built-in server cannot do better. None of the protocol's behaviour
+   under parallel requests is known, and enforcing mode cannot be a default until it is.
+3. **Data at scale.** 24,292 rows is not a shop. The loader, the differential verdict and the span's lock
+   hold time are all sensitive to volume, and none has seen any.
+4. **One recipe, implemented.** The catalogue is prose. Until a single recipe exists with fixtures and a
+   verification run against a real release, the claim that migration knowledge compounds is an assertion.
+
 ## The known obstacles, and what each costs
 
 - **The single `wp-content/db.php` slot.** A database-cache plugin, W3 Total Cache being the clear case,

@@ -1,8 +1,11 @@
 # Recipes: migration knowledge as an asset rather than an hour
 
-*30 November 2026. The organising idea behind the migration work. WordPress is the first catalogue; the
-structure is meant to outlive it, which is the point of writing it down separately from
-`wordpress.md`.*
+*30 November 2026. **Speculative.** This document is a business and product idea, written in one sitting
+from the measurements of a single test bed. Nothing in it has been built: the catalogue holds zero
+implemented recipes, no recipe has ever been verified against a release, and no site has been migrated
+with one. The numbers quoted are real and come from the bed; the conclusions drawn from them are not
+tested. Read it as a direction to argue with, not as a plan of record. The plan of record is
+`wordpress-broker-implementation.md` and the evidence is `wordpress-feasibility-results.md`.*
 
 ## 1. The problem a recipe solves
 
