@@ -5,7 +5,7 @@ page time. Prints a table; exits non-zero if an expectation fails."""
 import csv, os, re, subprocess, statistics, sys, time, urllib.request
 sys.path.insert(0, '/src/wp/bed'); from traffic import Traffic
 B = '/src/tmp/wpbed'; CAP = f'{B}/run/capture-e2.log'; COST = f'{B}/run/cost-e2.log'
-def sh(cmd, env=None): return subprocess.run(cmd, shell=True, capture_output=True, text=True, env={**os.environ, **(env or {})}).stdout.strip()
+def sh(cmd, env=None): return subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, text=True, env={**os.environ, **(env or {})}).stdout.strip()
 def serve(env): sh('bash /src/wp/bed/serve.sh stop'); sh('bash /src/wp/bed/serve.sh start', env); urllib.request.urlopen('http://127.0.0.1:8080/').read()
 
 sh('bash /src/wp/e2/install.sh')
@@ -26,7 +26,7 @@ checks = [
   ('core option function (options table)',  r'bed_probe_opt',                              lambda s: s == 'bed-probe'),
   ('hook inside WooCommerce checkout',      r'INSERT INTO `?wp_bed_probe`? .*wc-hook',     lambda s: s.split(',')[0] == 'bed-probe' and 'woocommerce' in s.split(',')),
   ('shortcode rendered by the theme',       r'INSERT INTO `?wp_bed_probe`? .*shortcode',   lambda s: s.split(',')[0] == 'bed-probe' and 'theme:storefront' in s.split(',')),
-  ("core's own write on a page view",       r'^(INSERT|UPDATE|DELETE) .*wp_options.* _transient_', lambda s: s == 'core'),
+  ("core's own statements on a page view",  r'^SELECT option_name, option_value FROM `?wp_options`? WHERE autoload', lambda s: s == 'core'),
 ]
 ok = True
 print(f"{'flow':<40}{'stack':<36}{'verdict'}")

@@ -33,8 +33,10 @@ add_action( 'rest_api_init', function () {
     } );
 } );
 
-// inside WooCommerce's checkout: a write under the WooCommerce frame, and the hostile statement if armed
-add_action( 'woocommerce_checkout_create_order', function ( $order ) {
+// inside WooCommerce's checkout: a write under the WooCommerce frame, and the hostile statement if armed.
+// The classic checkout fires woocommerce_checkout_create_order; the Store API checkout fires
+// woocommerce_store_api_checkout_update_order_meta while the order is being written.
+$bed_probe_in_checkout = function ( $order ) {
     global $wpdb;
     bed_probe_note( 'wc-hook' );
     $what = get_option( 'bed_probe_hostile', 'none' );
@@ -49,6 +51,8 @@ add_action( 'woocommerce_checkout_create_order', function ( $order ) {
         case 'throw':    throw new Exception( 'bed probe: hostile exception inside the checkout span' );
     }
     bed_probe_note( 'after-hostile-' . $what );
-} );
+};
+add_action( 'woocommerce_checkout_create_order', $bed_probe_in_checkout );
+add_action( 'woocommerce_store_api_checkout_update_order_meta', $bed_probe_in_checkout );
 
 add_shortcode( 'bed_probe', function () { return 'probe ' . bed_probe_note( 'shortcode' ); } );

@@ -59,3 +59,29 @@ Statements per request on the bare bed, from MariaDB's Questions counter: shop p
 
 Two cautions on the numbers. The bed serves one request at a time from PHP's built-in server, so the proxy's connection pooling bought nothing here, and under concurrent load a pooled proxy would look better relative to direct connections. And the forwarder is Python; a native forwarder would cost less than 19 percent, so the hop's true floor is lower than measured.
 
+## E2: attribution
+
+*30 November 2026. `wp/e2/db.php` is the shim, `wp/e2/bed-probe` the probe plugin, `wp/e2/test.py` the test. The test drives six flows through the shim with capture on, reads the participants the shim put on each statement, measures the stack walk, and compares page times with and without the shim.*
+
+The rule tested is the stack rule from E4: the participants of a statement are every plugin and theme with a frame on the call stack, innermost first, and core only when there is none. The shim finds them with one `debug_backtrace` per query and matches file paths against the plugins and themes directories.
+
+| Flow | Participants the shim recorded | Expected |
+|---|---|---|
+| the probe plugin writes its own table with its own SQL | bed-probe | bed-probe |
+| the probe calls the core user function, core writes the users table | bed-probe | bed-probe, not core |
+| the probe calls the core option function | bed-probe | bed-probe |
+| the probe's hook inside the Store API checkout writes | bed-probe, woocommerce | both, innermost first |
+| the probe's shortcode rendered by the Storefront theme | bed-probe, theme:storefront | both |
+| core's own statements on a page view | core | core |
+
+| Measure | Value | Criterion |
+|---|---|---|
+| stack walk per query | 12.3 µs | under 100 µs |
+| stack walk per request | 1.9 ms, median 130 queries per request | |
+| page time with the shim, storefront p50 | 183.8 ms against 183.1 ms direct, 0.4 percent | |
+| page time with the shim, Store API p50 | 122.6 ms against 117.7 ms, 4 percent | |
+
+**Verdict: go.** Attribution through core's API lands on the plugin, as gap 1 of the design requires. The checkout hook case shows why the stack rule is needed: the statement is WooCommerce's, issued from the probe's callback, and both names are on it. A grant check that requires every participant on the stack to hold the grant refuses it unless the probe holds a grant on WooCommerce's table, which is the confused-deputy case closed. The theme-calls-plugin case puts the theme on the stack too, so a theme that renders a plugin's shortcode needs the plugin's grants, which is the right answer and a surprise worth noting for themes with many shortcodes.
+
+Two defects of the shim found on the way, both in the test's own code and not in the design. The tag first went in front of the statement, and WordPress classifies a statement by its first word, so inserts lost their insert id and the checkout broke. The tag is now a trailing comment. And the drop-in loads before the plugin directory constants exist, so the paths come from the content directory constant.
+

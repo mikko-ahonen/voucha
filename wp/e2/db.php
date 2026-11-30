@@ -8,43 +8,129 @@
  * The design's rule is that a grant check passes only if every participant on the stack holds it; the
  * innermost is the primary for shapes and counts.
  *
- * Tags travel as a leading comment: /* bed p=<innermost> s=<a,b,c> r=<request id> d=<depth> *\/
+ * With BED_RULES=1 the broker rules of the design's section 6 are applied here (E4), and with BED_SPAN=1 the
+ * shim opens a span at a request's first write and ends it at shutdown: commit on a response below 400, rollback
+ * otherwise (the request-scoped transaction the design lists as an option).
+ *
+ * Tags travel as a trailing comment: /* bed p=<innermost> s=<a,b,c> r=<request id> d=<depth> *\/
  * Cost is measured per query (microseconds of the stack walk) and written at shutdown to BED_COST_LOG.
  */
 require_once ABSPATH . WPINC . '/class-wpdb.php';
 
 class Bed_Attribution_DB extends wpdb {
     public static $request_id;
-    public static $queries = 0;
+    public static $bed_queries = 0;
     public static $walk_us = 0.0;
-    public static $depth = 0;           // what the raw statements through this connection imply
+    public static $depth = 0;           // what the raw statements through this connection imply (E2 count)
     private static $plugins_dir;
     private static $themes_dir;
+
+    // --- E4: the broker rules in the drop-in (BED_RULES=1) and the request span (BED_SPAN=1) ---------------
+    public static $levels = [];         // open levels: each ['owner' => stack as string, 'sp' => savepoint name or null]
+    public static $refused = 0;
+    public static $span_failed = false; // a refused statement or an error inside the span: roll back at the end
+    private static $sp_seq = 0;
+
+    private static function rules() { return (bool) getenv( 'BED_RULES' ); }
+    private static function span_mode() { return (bool) getenv( 'BED_SPAN' ); }
+    private static function kind( $query ) {
+        $u = strtoupper( ltrim( substr( $query, 0, 24 ) ) );
+        foreach ( [ 'START TRANSACTION' => 'start', 'BEGIN' => 'start', 'COMMIT' => 'commit', 'ROLLBACK' => 'rollback',
+                    'SAVEPOINT' => 'savepoint', 'RELEASE' => 'release',
+                    'CREATE' => 'ddl', 'ALTER' => 'ddl', 'DROP' => 'ddl', 'TRUNCATE' => 'ddl', 'RENAME' => 'ddl',
+                    'INSERT' => 'write', 'UPDATE' => 'write', 'DELETE' => 'write', 'REPLACE' => 'write' ] as $k => $v ) {
+            if ( str_starts_with( $u, $k ) ) return $v;
+        }
+        return 'other';
+    }
+    private static function refuse( $why, $query ) {
+        self::$refused++;
+        self::$span_failed = true;
+        if ( $log = getenv( 'BED_RULES_LOG' ) ) file_put_contents( $log, self::$request_id . "\trefused\t$why\t" . substr( str_replace( "\n", ' ', $query ), 0, 120 ) . "\n", FILE_APPEND | LOCK_EX );
+    }
+    private static function note( $what ) {
+        if ( $log = getenv( 'BED_RULES_LOG' ) ) file_put_contents( $log, self::$request_id . "\t$what\n", FILE_APPEND | LOCK_EX );
+    }
+
+    /** Apply the rules to one statement. Returns the statement to run, or null to refuse it. */
+    private function apply_rules( $query, $stack ) {
+        $kind = self::kind( $query );
+        $owner = implode( ',', $stack );
+        $open = count( self::$levels ) > 0;
+        // the request span: opened by the shim at the first write, owned by nobody on the stack
+        if ( self::span_mode() && ! $open && ( $kind === 'write' || $kind === 'start' ) ) {
+            parent::query( 'START TRANSACTION' );
+            self::$levels[] = [ 'owner' => '<request>', 'sp' => null ];
+            self::note( 'span opened' );
+            $open = true;
+            if ( $kind === 'start' ) { $kind = 'start'; }   // falls through: the participant's own start becomes a savepoint
+        }
+        if ( ! self::rules() ) return $query;
+        switch ( $kind ) {
+            case 'start':
+                if ( ! $open ) { self::$levels[] = [ 'owner' => $owner, 'sp' => null ]; return $query; }       // rule 1
+                $sp = 'bed_' . ( ++self::$sp_seq );                                                           // rule 2
+                self::$levels[] = [ 'owner' => $owner, 'sp' => $sp ];
+                return "SAVEPOINT $sp";
+            case 'commit': case 'rollback':
+                if ( ! $open ) return $query;                                                                  // autocommit: a no-op for MySQL
+                $top = self::$levels[ count( self::$levels ) - 1 ];
+                if ( $top['owner'] !== $owner ) { self::refuse( "$kind from $owner, level owned by {$top['owner']}", $query ); return null; }  // rule 4
+                array_pop( self::$levels );
+                if ( $top['sp'] === null ) return $query;                                                      // rule 3 at depth one
+                return ( $kind === 'commit' ? 'RELEASE SAVEPOINT ' : 'ROLLBACK TO SAVEPOINT ' ) . $top['sp'];   // rule 3 above depth one
+            case 'ddl':
+                if ( $open ) { self::refuse( "DDL inside a span from $owner", $query ); return null; }           // rule 5 (MariaDB)
+                return $query;
+            case 'savepoint': case 'release':
+                return $query;   // a participant's own savepoints pass through; MySQL scopes them to the transaction
+            default:
+                return $query;
+        }
+    }
+
+    /** Rule 7, and the request span's end: commit when the request ended well, roll back otherwise. */
+    public static function end_request() {
+        global $wpdb;
+        if ( ! self::$levels ) return;
+        $status = function_exists( 'http_response_code' ) ? http_response_code() : false;
+        $ok = ! self::$span_failed && ( $status === false || $status < 400 ) && error_get_last() === null;
+        $wpdb->query( $ok ? 'COMMIT' : 'ROLLBACK' );
+        self::note( ( $ok ? 'span committed' : 'span rolled back' ) . ' at request end, status ' . var_export( $status, true ) . ', levels left open ' . count( self::$levels ) );
+        self::$levels = [];
+        if ( ! $ok && function_exists( 'wp_cache_flush_runtime' ) ) { wp_cache_flush_runtime(); }   // E7: no value from a rolled-back write survives
+        if ( function_exists( 'bed_cache_end_request' ) ) bed_cache_end_request( $ok );               // E7: the persistent cache's write-behind
+    }
 
     public function query( $query ) {
         $t = hrtime( true );
         $stack = self::participants();
         self::$walk_us += ( hrtime( true ) - $t ) / 1000;
-        self::$queries++;
+        self::$bed_queries++;
         $u = strtoupper( ltrim( substr( $query, 0, 40 ) ) );
         if ( str_starts_with( $u, 'START TRANSACTION' ) || str_starts_with( $u, 'BEGIN' ) ) { self::$depth++; }
         elseif ( str_starts_with( $u, 'COMMIT' ) || str_starts_with( $u, 'ROLLBACK' ) ) { self::$depth = max( 0, self::$depth - 1 ); }
-        $tag = '/* bed p=' . $stack[0] . ' s=' . implode( ',', $stack ) . ' r=' . self::$request_id . ' d=' . self::$depth . ' */ ';
-        $tq = $tag . $query;
+        if ( ( self::rules() || self::span_mode() ) && ! str_contains( $query, '/* bed ' ) ) {
+            $query = $this->apply_rules( $query, $stack );
+            if ( $query === null ) { $this->last_error = 'bed: statement refused by the broker rules'; return false; }
+        }
+        // the tag goes at the end: wpdb::query classifies the statement by its first word (insert_id, rows_affected)
+        $tag = ' /* bed p=' . $stack[0] . ' s=' . implode( ',', $stack ) . ' r=' . self::$request_id . ' d=' . self::$depth . ' */';
+        $tq = $query . $tag;
         $q0 = hrtime( true );
         $r = parent::query( $tq );
+        if ( $r === false && self::$levels && self::rules() ) { self::$span_failed = true; self::note( 'error inside the span: ' . substr( $this->last_error, 0, 100 ) ); }
         if ( getenv( 'BED_CAPTURE' ) ) {
             $ms = ( hrtime( true ) - $q0 ) / 1e6;
             file_put_contents( getenv( 'BED_CAPTURE' ), self::$request_id . "\t" . implode( ',', $stack ) . "\t" . sprintf( '%.2f', $ms ) . "\t" . str_replace( [ "\r", "\n" ], ' ', $query ) . "\n", FILE_APPEND | LOCK_EX );
         }
         return $r;
     }
-
     /** The distinct participants on the stack, innermost first; "core" when no plugin or theme frame is there. */
     public static function participants() {
-        if ( ! self::$plugins_dir ) {
-            self::$plugins_dir = wp_normalize_path( WP_PLUGIN_DIR ) . '/';
-            self::$themes_dir  = wp_normalize_path( get_theme_root() ) . '/';
+        if ( ! self::$plugins_dir ) {   // WP_CONTENT_DIR is set before the drop-in loads; the plugin and theme constants are not
+            self::$plugins_dir = str_replace( '\\', '/', WP_CONTENT_DIR ) . '/plugins/';
+            self::$themes_dir  = str_replace( '\\', '/', WP_CONTENT_DIR ) . '/themes/';
         }
         $out = [];
         foreach ( debug_backtrace( DEBUG_BACKTRACE_IGNORE_ARGS ) as $f ) {
@@ -67,7 +153,8 @@ class Bed_Attribution_DB extends wpdb {
 Bed_Attribution_DB::$request_id = substr( bin2hex( random_bytes( 6 ) ), 0, 12 );
 $wpdb = new Bed_Attribution_DB( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
 register_shutdown_function( function () {
+    Bed_Attribution_DB::end_request();
     if ( $log = getenv( 'BED_COST_LOG' ) ) {
-        file_put_contents( $log, Bed_Attribution_DB::$request_id . "\t" . Bed_Attribution_DB::$queries . "\t" . sprintf( '%.1f', Bed_Attribution_DB::$walk_us ) . "\t" . ( $_SERVER['REQUEST_URI'] ?? '-' ) . "\n", FILE_APPEND | LOCK_EX );
+        file_put_contents( $log, Bed_Attribution_DB::$request_id . "\t" . Bed_Attribution_DB::$bed_queries . "\t" . sprintf( '%.1f', Bed_Attribution_DB::$walk_us ) . "\t" . ( $_SERVER['REQUEST_URI'] ?? '-' ) . "\n", FILE_APPEND | LOCK_EX );
     }
 } );
