@@ -206,7 +206,16 @@ boundary and a VM check see it as they see everything. The measurement says the 
 vendored libraries plus one formula evaluator, three of which can be configured away, so it is a small leak
 that nonetheless only one family of mechanisms has to care about.
 
-**And one objection survives every mechanism on the list.** Of the cross-participant hook calls, 1.1
+**The objection that survived every mechanism has now been tested once, and it held.** I9 brackets every
+hook a plugin listens on with a serialise and unserialise, so its callbacks see copies exactly as they
+would across a boundary, without any boundary being built. Against Contact Form 7 with 51 hooks bracketed,
+the oracle passed identically and the pages were byte for byte apart from a cache plugin's timestamp. One
+value could not be copied, `WP_REST_Server`, because it holds closures, and the answer there is a mediated
+handle rather than a copy. So the boundary options are not semantically blocked for a small plugin, and the
+choice between them is deployability rather than cost or correctness. The same test against WooCommerce's
+hooks is the next measurement, since that is where it would fail if it fails.
+
+**The original statement of the objection, kept because it is still the risk:** Of the cross-participant hook calls, 1.1
 percent carry objects, and WordPress passes the post, the query and the cart by reference. A filter that
 mutates one in place and expects the caller to see it breaks across any boundary that copies, silently.
 Cheapness does not help, and neither does ownership of the stack. That is the thing to measure before

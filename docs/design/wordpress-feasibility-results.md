@@ -1278,3 +1278,42 @@ larger, and the catalogue gets a second index.
 record, so 88 distinct libraries is a floor rather than a count. Detecting those needs namespace roots and
 known file signatures rather than a manifest, which is more work and would only make the collision figure
 worse.
+
+## I9: the risk every boundary shares, tested without building one (30 November 2026)
+
+Every surviving isolation option is a boundary, and every boundary copies values rather than sharing them.
+They therefore share one risk, which I2 named and nothing had tested: WordPress passes the post, the query
+and the cart by reference, so a callback that mutates an object in place and expects the caller to see it
+breaks across any boundary that copies, silently and without an error.
+
+That risk can be tested without building a boundary. `wp/i9/copy-boundary.php` brackets every hook a chosen
+participant listens on with a serialise and unserialise, at the front and the back of the dispatch, so the
+callbacks see copies exactly as they would across a process or a runtime. Nothing crosses a socket, so what
+is measured is the semantics alone.
+
+Run against Contact Form 7, with 51 of its hooks bracketed:
+
+| | baseline | with the copy |
+|---|---|---|
+| traffic oracle | 39 requests, 0 failures, 1 order | 39 requests, 0 failures, 1 order |
+| the home page | 67,171 bytes | 67,171 bytes, 6 of them different |
+| the shop page | 92,404 bytes | 92,404 bytes, 6 of them different |
+| copies made in one admin request | | 3,694 |
+| values that could not be copied | | 0 on those hooks |
+
+The six differing bytes are a timestamp inside LiteSpeed Cache's HTML comment, `20:57:26` against
+`20:58:12`. Everything else is byte for byte.
+
+**So the objection did not materialise, for this plugin.** The semantics of a copying boundary survived a
+full traffic round including a checkout, which is the thing I had been treating as the blocker for
+quarantine and for wasm alike.
+
+**One value could not be copied, and it is instructive.** `WP_REST_Server`, handed to `rest_api_init`,
+eight times. A REST server holds route handlers, which are closures, and closures have no serialisation. So
+a quarantined plugin that registers REST routes needs that object mediated rather than copied, which is the
+same answer as for `wpdb`: a handle to a thing on the other side, not a copy of it.
+
+**What this does not settle.** One plugin, 51 hooks, one traffic round. The plugins whose hooks are richest
+in objects and references are the large ones, WooCommerce above all, and they are not quarantine candidates
+but they are where this test would fail if it fails. Running it against WooCommerce's hooks is the next
+measurement, and it is now an afternoon's work rather than a project, because the instrument exists.
