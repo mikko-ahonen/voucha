@@ -60,6 +60,15 @@ unit: the cost scales with the number of isolated plugins and with their hook tr
 page time overhead reported at the median and the 95th percentile. A correctness failure is a finding about
 WordPress's semantics; a cost failure is a finding about the design.
 
+*Run on 30 November 2026, and passed for the smallest cases.* Classic Editor and Duplicate Post each in a
+worker of their own: the oracle identical at 39 requests with no failures and one order, the pages identical
+apart from LiteSpeed's and Akismet's own timestamps, and page time moving by 0.1 to 0.7 percent. Seven
+crossings a request for the first plugin and twenty-two for the second, none failing, with no function the
+host could not supply. Building it found two requirements the arithmetic had missed: the worker must fork
+per request or plugin state leaks between requests, and the handshake must carry the WordPress globals the
+plugin reads, because Classic Editor compares `$wp_version` before it registers anything. The numbers and
+the caveats are in `wordpress-feasibility-results.md`.
+
 ### I4. One runtime per plugin, with explicit imports
 
 The capability route. WordPress Playground compiles PHP to wasm and runs it as an instance, which is the only

@@ -1364,3 +1364,60 @@ shared-memory caches, a telemetry socket, a faster maths engine. That is a real 
 as a plugin refusing to load. The decision not to build on php-wasm still rests on the ownership argument
 and on the architectural one, that Playground compiles PHP to run a whole WordPress rather than one plugin
 inside a larger site, and splitting a request across instances is not something it does.
+
+## I3: quarantine built and measured (30 November 2026)
+
+The experiment the isolation plan listed and nobody had run. One plugin in a PHP worker of its own, the
+rest of the site unchanged, the oracle over both, and the pages compared byte for byte.
+
+The pieces are in `wp/i3/`. `shimgen.php` generates the guest's shim from what the plugin actually calls,
+so the function list is read rather than guessed. `guest.php` is the worker: it holds the plugin, its
+vendored libraries and the shim, and does not load WordPress. `bed-quarantine.php` is the host side: it
+removes the plugin from the active list so WordPress never loads it in process, asks the worker which hooks
+it registered on, installs a proxy for each, and answers the worker's calls into WordPress while it waits.
+
+| | classic-editor | duplicate-post |
+|---|---|---|
+| functions the shim forwards | 46, of which 4 pure | 57, of which 8 pure |
+| WordPress globals the plugin reads | 6 | 9 |
+| traffic oracle, in process | 39 requests, 0 failures, 1 order | the same |
+| traffic oracle, quarantined | 39 requests, 0 failures, 1 order | the same |
+| median page time, in process | 0.697 s | 0.692 s |
+| median page time, quarantined | 0.698 s | 0.688 s |
+| dispatches out, per request | 1 | 1 |
+| calls back in, per request | 6 | 21 |
+| cost of the crossings, per request | 1.5 ms | 5.2 ms |
+| failures, and functions the host could not supply | 0 and 0 | 0 and 0 |
+
+Over 53 requests of the second run: 89 dispatches out and 2,104 calls back, none of them failing.
+
+The pages are identical apart from two plugins' own timestamps. The home and shop pages differ in six
+bytes, which is LiteSpeed Cache's HTML comment. The post page differs in one byte of length, which is
+Akismet's `ak_js` field holding `132` in one run and `45` in the other; `cmp` reports 13,648 differing
+bytes because the length change shifts everything after it, which is an artefact of comparing shifted
+files rather than a difference in the page.
+
+**So the gate passes for the smallest cases**, at a tenth to seven tenths of a percent of page time, and
+the crossing cost is dominated by my framing rather than by the kernel: a JSON envelope around a base64 of
+a PHP serialisation, read with `fgets`, costs about 0.2 ms a crossing where a bare socket round trip is 5 to
+20 microseconds. There is an order of magnitude of slack in that number if it ever matters.
+
+**Building it found two things the arithmetic had not.**
+
+A long-lived worker carries one request's plugin state into the next. The first request reported one hook
+registration and the second reported five, because the first request's dispatches had added more. The
+worker now loads the plugin once in a parent and forks per connection, which is the pre-fork model and
+also pays the 1.63 second load cost once rather than per request.
+
+And the plugin reads WordPress globals directly. Classic Editor compares `$wp_version` before deciding what
+to register, and in a guest that variable is simply absent, so `version_compare` received null and the
+plugin registered the wrong hooks. This is the door measured earlier at 6,774 uses of the `global` keyword
+against 1,011 of `$GLOBALS`, arriving exactly where that measurement said it would. The handshake now
+carries the globals the plugin reads, scanned out of its code: six for Classic Editor, nine for Duplicate
+Post.
+
+**What this does not show.** Both plugins are admin-facing, so the front-end pages barely exercise them;
+one dispatch a request is the floor rather than the typical case. A plugin that works on the pages being
+served, Contact Form 7 with its 155 forwarded functions, is the next specimen. The globals are copied one
+way at the handshake, so a plugin that writes a global the host should see is unhandled and undetected. And
+everything here is one request at a time.
