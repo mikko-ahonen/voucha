@@ -97,3 +97,35 @@ application point; a report of coverage against it; a differential verdict per s
 the residue is accepted. Changing the language changes the parser and the catalogue, not the method. That
 is the claim the WordPress work is meant to validate, and it is the reason to build the catalogue as a
 thing rather than as a folder of fixes.
+
+## 8. Selling the missing recipe
+
+When the audit says a finding has no recipe, that is where the work stops being estimable, and it is also
+where the demand signal is loudest. So the report offers to have one made. The button is the order, the
+order is the priority list, and nothing gets built that nobody asked for.
+
+The economics are unusually good because a recipe is non-rival. The first buyer funds it and every later
+site gets it at no cost, so the catalogue's value rises with use while its cost does not. WordPress plugin
+usage follows a power law, so a few hundred recipes reach most sites and the long tail is bought on demand
+rather than guessed at in advance.
+
+**The unit is the construct, not the plugin.** On the bed's 27 plugins, the findings are 26 distinct
+constructs across 73 plugin-and-construct pairs, which is 2.8 plugins per construct. One recipe for
+`utf8_encode` settles it in seven plugins at once. One for an implicitly nullable parameter, seven again.
+Nine of the 26 appear in a single plugin, and those are the per-plugin recipes: a plugin's own schema, its
+encrypted column, its direct use of the connection handle. So the catalogue is keyed on constructs, with
+per-plugin recipes as the exception rather than the shape.
+
+**What is sold is the gate, not the patch.** A transformation written by an agent and accepted on trust is
+worse than no transformation, because it changes a stranger's shop quietly. A recipe is deliverable when it
+carries three things: fixtures that state the before and the after, a pass on the buyer's own site through
+the differential verdict of section 9 of `wordpress.md`, and the rollback already in place. The agent
+produces a candidate and the evidence; the operator accepts it and the reason is recorded, which is the
+same division as the residue acceptance of the migration engine. The gate is the product and the
+transformation is its contents.
+
+**The licence is settled and worth stating.** WordPress plugins are GPL, so a transformation derived from
+one is GPL too, and the recipe is published rather than owned. What is sold is the work of producing it,
+the verdict on the buyer's site and the responsibility for the change, which is how most commerce in this
+ecosystem already works. A recipe whose fix belongs upstream should go upstream, and then we stop shipping
+it. The catalogue shrinking is a good outcome, not a loss.
