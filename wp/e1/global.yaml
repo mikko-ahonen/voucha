@@ -1,0 +1,11 @@
+# ShardingSphere-Proxy 5.5.3 as a pass-through MySQL-protocol proxy in front of the bed's MariaDB (E1).
+authority:
+  users:
+    - user: wp@%
+      password: wp
+  privilege:
+    type: ALL_PERMITTED
+props:
+  proxy-frontend-database-protocol-type: MySQL
+  sql-show: false
+  proxy-default-port: 3308

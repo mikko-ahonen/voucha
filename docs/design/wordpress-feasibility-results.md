@@ -16,3 +16,46 @@ The host has no docker, no root and no PHP, so the bed is built from tarballs by
 
 Installed: WordPress 7.0 with Storefront, WooCommerce 11.3.1, Contact Form 7 6.2.6, Yoast SEO 28.9, Elementor 4.4.2, WPForms Lite 2.0.5.2, Akismet 5.7.2, Paid Memberships Pro 3.2.2, and the sample products (18). One round of `traffic.py` is 39 requests and one order, and all 39 pass on the bare bed.
 
+## E4, part one: the transaction protocol on the model
+
+*30 November 2026. Model `wp/e4/WCTransaction.tla`, run by `wp/e4/tlc.sh` with TLC. Three participants, WooCommerce as the owner, nesting depth three, six statements per request.*
+
+The model has WooCommerce 11.4's transaction manager as read from the class on trunk: a depth counter, START TRANSACTION at depth zero, a named savepoint above it, release or rollback-to on close, COMMIT or ROLLBACK at depth one, and no check of who calls close. Under it is the connection with MySQL's rules: a START TRANSACTION inside a transaction commits it, COMMIT and ROLLBACK end the whole transaction, DDL commits. The extensions may write, use the manager, or issue raw START TRANSACTION, COMMIT, ROLLBACK and DDL. The properties are P1, a write made inside the span is durable only by the owner's commit through the manager; P1b, nobody but the owner ends the span; P3, no transaction is open when the request ends.
+
+| Configuration | P1 | P1b | P3 | States |
+|---|---|---|---|---|
+| manager alone (`NoBroker.cfg`) | fails in 4 steps | fails in 3 steps | fails in 3 steps | |
+| with the broker rules (`Broker.cfg`) | holds | holds | holds | 38,391 distinct, 127,934 generated, 1 s |
+
+The three counterexamples without the broker, each the shortest TLC found:
+
+- **P1.** WooCommerce opens the span and writes. An extension issues DDL, or a raw START TRANSACTION. The write is durable with the span still believed open. This is the implicit commit the class docblock warns about.
+- **P1b.** WooCommerce opens the span. An extension calls the manager's commit without having opened a level. The manager closes level one, which is WooCommerce's, and the span is gone. The manager checks depth, not the caller. This case needs no raw SQL and is the one the design did not list.
+- **P3.** An extension issues a raw START TRANSACTION outside any span and never ends it. The request ends with the transaction open.
+
+The broker rules as modelled: a START TRANSACTION inside a span becomes a savepoint; a COMMIT or ROLLBACK is accepted only from the owner of the current level, and above depth one it releases or rolls back to that level's savepoint; DDL inside a span is refused; whatever is open at the request's end is rolled back. With them the three properties hold over every behaviour of the bounded model.
+
+One rule of the design changed while writing the model. Rule 4 said a commit from "any other participant" is refused, and the model shows the manager's own commit path must be covered too: the extension's unbalanced call reaches the connection as a COMMIT from WooCommerce's code with the extension on the stack. The broker can refuse it only if attribution sees every participant on the stack, not the innermost frame alone. The attribution rule of section 5 therefore becomes a stack rule, and E2 tests it in that form.
+
+## E1: proxy overhead
+
+*30 November 2026. `wp/e1/run.sh` (ShardingSphere-Proxy 5.5.3 as a pass-through, MySQL Connector/J 9.1 behind it) and `wp/e1/run-passthrough.sh` (a byte-forwarding proxy in Python, no parsing). Three alternations of direct and proxied traffic, three rounds each, 351 requests per condition for ShardingSphere and 234 for the forwarder. `wp/e1/analyze.py` gives the table.*
+
+Statements per request on the bare bed, from MariaDB's Questions counter: shop page 186, product page 207, Store API cart 109, admin dashboard 124, and 3,870 for one round of 22 requests with a checkout.
+
+| Proxy | Group | n | direct p50 ms | proxied p50 ms | over | direct p95 ms | proxied p95 ms | over |
+|---|---|---|---|---|---|---|---|---|
+| ShardingSphere | all | 351 | 249.5 | 513.9 | 106% | 505.2 | 969.2 | 92% |
+| ShardingSphere | storefront | 135 | 180.4 | 351.2 | 95% | 285.1 | 554.3 | 94% |
+| ShardingSphere | store api | 45 | 118.4 | 211.0 | 78% | 707.1 | 969.2 | 37% |
+| ShardingSphere | admin | 162 | 312.1 | 575.9 | 85% | 508.5 | 1186.7 | 133% |
+| byte forwarder | all | 234 | 245.5 | 291.3 | 19% | 542.6 | 647.0 | 19% |
+| byte forwarder | storefront | 90 | 174.9 | 211.1 | 21% | 285.7 | 326.3 | 14% |
+| byte forwarder | admin | 108 | 311.8 | 359.1 | 15% | 552.3 | 658.7 | 19% |
+
+**Verdict: no-go for the proxy as the plan defined it.** ShardingSphere-Proxy doubles the median page time, five times the 20 percent criterion. The hop alone, through a Python forwarder with no parsing, costs 19 percent at the median, which is the criterion itself. With about 190 statements per page, the forwarder adds about 0.24 ms per statement and ShardingSphere about 1.4 ms. ShardingSphere caches parsed statements, so its cost is in routing, rewriting, execution through JDBC and result conversion, not in parsing. A purpose-built proxy that forwards bytes and parses each shape once could sit near the forwarder's number, but not below it without a cheaper hop, and nothing off the shelf gets there.
+
+**Decision, by the plan's rule.** Enforcement moves into the `db.php` drop-in for stage 1. The drop-in sees every statement before it leaves PHP, so the transaction rules, the grants and the capture are implemented there, and E2 to E7 run in that form. The proxy stays an option for the migration engine's capture on a site that cannot take a drop-in, where overhead matters less than coverage. The design's section 5 must change from "no PHP code changes beyond the shim" to "the shim is the broker's enforcement point, and the proxy is optional".
+
+Two cautions on the numbers. The bed serves one request at a time from PHP's built-in server, so the proxy's connection pooling bought nothing here, and under concurrent load a pooled proxy would look better relative to direct connections. And the forwarder is Python; a native forwarder would cost less than 19 percent, so the hop's true floor is lower than measured.
+

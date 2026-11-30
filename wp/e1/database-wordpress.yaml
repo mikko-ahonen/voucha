@@ -1,0 +1,15 @@
+databaseName: wordpress
+dataSources:
+  ds_0:
+    url: jdbc:mysql://127.0.0.1:3307/wordpress?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=utf8&serverTimezone=UTC
+    username: wp
+    password: wp
+    connectionTimeoutMilliseconds: 30000
+    idleTimeoutMilliseconds: 60000
+    maxLifetimeMilliseconds: 1800000
+    maxPoolSize: 50
+    minPoolSize: 1
+rules:
+- !SINGLE
+  tables:
+    - "*.*"

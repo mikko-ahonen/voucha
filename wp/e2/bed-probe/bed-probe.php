@@ -1,0 +1,54 @@
+<?php
+/**
+ * Plugin Name: Bed Probe
+ * Description: Test plugin for the attribution experiments: writes through its own SQL, through core's user
+ * functions, inside a WooCommerce checkout hook, and from a shortcode rendered by the theme. Also a hostile
+ * mode for E4 (raw transaction statements inside the checkout span) and a cache probe for E7.
+ */
+defined( 'ABSPATH' ) || exit;
+
+register_activation_hook( __FILE__, function () {
+    global $wpdb;
+    $wpdb->query( "CREATE TABLE IF NOT EXISTS {$wpdb->prefix}bed_probe (id BIGINT AUTO_INCREMENT PRIMARY KEY, note VARCHAR(190), created DATETIME) ENGINE=InnoDB" );
+} );
+
+function bed_probe_note( $note ) {
+    global $wpdb;
+    $wpdb->insert( $wpdb->prefix . 'bed_probe', [ 'note' => $note, 'created' => current_time( 'mysql' ) ] );
+    return $wpdb->insert_id;
+}
+
+add_action( 'rest_api_init', function () {
+    $r = function ( $path, $cb ) { register_rest_route( 'bed/v1', $path, [ 'methods' => 'GET', 'callback' => $cb, 'permission_callback' => '__return_true' ] ); };
+    $r( '/own-write', function () { return [ 'id' => bed_probe_note( 'own-write' ) ]; } );
+    $r( '/core-user', function () {
+        $id = wp_insert_user( [ 'user_login' => 'probe' . wp_rand( 1000, 999999 ), 'user_pass' => wp_generate_password(), 'role' => 'subscriber' ] );
+        return [ 'user' => $id ];
+    } );
+    $r( '/option', function () { update_option( 'bed_probe_opt', (string) time(), false ); return [ 'ok' => true ]; } );
+    $r( '/hostile', function () {        // E4: arm one hostile statement for the next checkout
+        $what = sanitize_text_field( $_GET['what'] ?? 'none' );
+        update_option( 'bed_probe_hostile', $what, false );
+        return [ 'armed' => $what ];
+    } );
+} );
+
+// inside WooCommerce's checkout: a write under the WooCommerce frame, and the hostile statement if armed
+add_action( 'woocommerce_checkout_create_order', function ( $order ) {
+    global $wpdb;
+    bed_probe_note( 'wc-hook' );
+    $what = get_option( 'bed_probe_hostile', 'none' );
+    if ( $what === 'none' ) return;
+    update_option( 'bed_probe_hostile', 'none', false );
+    bed_probe_note( 'before-hostile-' . $what );
+    switch ( $what ) {
+        case 'start':    $wpdb->query( 'START TRANSACTION' ); break;
+        case 'commit':   $wpdb->query( 'COMMIT' ); break;
+        case 'rollback': $wpdb->query( 'ROLLBACK' ); break;
+        case 'ddl':      $wpdb->query( "CREATE TABLE IF NOT EXISTS {$wpdb->prefix}bed_hostile (id INT)" ); break;
+        case 'throw':    throw new Exception( 'bed probe: hostile exception inside the checkout span' );
+    }
+    bed_probe_note( 'after-hostile-' . $what );
+} );
+
+add_shortcode( 'bed_probe', function () { return 'probe ' . bed_probe_note( 'shortcode' ); } );
