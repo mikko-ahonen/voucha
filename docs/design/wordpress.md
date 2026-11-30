@@ -4,17 +4,17 @@
 
 ## 1. Objective
 
-The goal has two levels. The far one is a migration path for an existing WordPress site, painless for its owner and inexpensive for its host, toward a sustainable and secure CMS core that replaces WordPress. The near one is a layer that makes the site safer today, with WordPress unchanged, and that is worth running even if the new core never comes.
+The goal has two levels. The far one is to **replatform** an existing WordPress site, painless for its owner and inexpensive for its host: the application, core, plugins, themes and the editor, stays as it is, and the platform under it, the database, the transaction, the effects, the execution model and in the end the runtime, is replaced by a sustainable and secure one. This is not a reimplementation of WordPress. Nothing in the application is rewritten by hand; where a plugin's code must change, a tool changes it mechanically and the verdict says whether it still behaves. The near one is a layer that makes the site safer today, with WordPress unchanged, and that is worth running even if the platform never goes further.
 
 The layer runs an existing site, core and plugins unchanged, and enforces what the site today gets by convention. It keeps the shared transaction of the plugin hierarchy correct, confines each plugin's database access to what it was granted, records outbound calls as effects with a declared policy for unknown outcomes, and migrates the site's database from MySQL to PostgreSQL with a measured verdict. Each of these is a security or correctness gain on its own.
 
-The same layer is the migration path. Once a site runs under it, every plugin is a described component: the tables and rows it touches, the statements it issues, the transactions it joins, the effects it requests. A new core can take over core's own part, posts, users, options and the hooks, behind the same broker and the same database, while the plugins keep running on PHP against it. Plugins are then replaced one at a time, each against its description, with the differential verdict of section 9 as the test. Section 14 says what the new core is and what it is not yet.
+The same layer is the replatforming path. Once a site runs under it, every plugin is a described component: the tables and rows it touches, the statements it issues, the transactions it joins, the effects it requests. The platform then takes over one layer at a time under the unchanged application, the database first, the transaction and the effects next, the execution model last, with the differential verdict of section 9 as the test at each step. Section 14 says what the platform is and in what order it arrives.
 
 The **site** is the unit. One install, its plugin set, its data. The project does not port WordPress. It migrates sites.
 
 The site this design is for has transactions, a shop or a membership. A site that is only content has a cheaper exit, spidering it to static HTML, which ends its maintenance for good. The design does not compete with that exit.
 
-WordPress is the first reference application outside the repository's examples. The voucha runtime runs as it is. The Elixir platform of the 0.1 proposal is the far goal and is the subject of section 14.
+WordPress is the first reference application outside the repository's examples. The voucha runtime runs as it is. The Elixir runtime of the 0.1 proposal is the last layer of the platform and is the subject of section 14.
 
 ## 2. What the investigation found
 
@@ -165,13 +165,19 @@ Each stage ends with a number or a verdict.
 
 Outside this document: a general platform for legacy applications, and the rewriting of plugins beyond their SQL strings. The principle of the 0.1 proposal stands and is now a property. Shared transactional state without shared privileges is P1 and P2 together, enforced by the broker and checked on the model.
 
-## 14. The new core
+## 14. The platform
 
-The replacement for WordPress is a CMS core on a sustainable and secure runtime, and Elixir is the intended platform for it. It is the far goal, past 2.0, and nothing in sections 1 to 12 depends on it. What those sections do is make it reachable.
+The far goal is a platform under WordPress, not a replacement for it. The application is kept whole, and the layers beneath it are replaced one at a time, each behind the same drop-ins and the same database, each tested by the differential verdict of section 9 before the next. Elixir is the intended runtime for the last layer. It is past 2.0, and nothing in sections 1 to 13 depends on it.
 
-- **The data is already where the new core needs it.** After the migration of section 9 the site is on PostgreSQL, under a schema the broker knows statement by statement.
-- **The boundary is already drawn.** The attribution shim and the grants of section 8 say which participant owns which tables, rows, option prefixes and post types. The capture of section 8 says which statements each plugin issues. The bridge of section 10 says which effects it requests. A plugin's description is the specification of its replacement.
-- **The transaction protocol is already enforced.** The new core joins the same spans through the same broker, under its own role, and the properties P1 to P4 hold across the old and the new code alike.
-- **The cut-over is per site and per component.** The new core serves what it has taken over, the broker routes the rest to PHP, and a site moves at its host's pace. The differential verdict of section 9, replayed against the new core, is the test for each component it takes over.
+1. **The data platform.** PostgreSQL under the site through the driver, with the schema the broker knows statement by statement. This is the migration of section 9, and the first layer a site moves to.
+2. **The transaction and effects platform.** The request span and the protocol of section 7, intents recorded in the span and run by the voucha runtime beside the site, outcomes returned as events. The application keeps calling the functions it calls today; the platform decides what commits together and what runs after.
+3. **The execution platform.** The process model under the PHP code: a worker per site today, and the per-plugin isolation of section 13's open question when it is shown to work, whether by processes, by wasm instances in the way WordPress Playground runs PHP, or by the platform's own hosting of the PHP runtime. The code does not change; what runs it does.
+4. **The runtime.** The Elixir platform hosting the three layers above, with the PHP application still the application, served by a PHP runtime the platform embeds and supervises. What of core's own part the platform then absorbs, posts, users, options and the hook dispatch, is decided layer by layer against the description the broker has of it, never by rewriting it first.
 
-The broker delivers the data and the plugin boundaries to the new core. It does not deliver the thing owners chose WordPress for, the block editor and the theme ecosystem, and nothing in this document touches either. What the new core is, what it keeps of WordPress's content model, hooks, themes and editor, and how a plugin is rewritten against its description, are the subjects of the next document. This one ends where the site runs on PostgreSQL under the broker with its plugins described.
+What the earlier sections put in place for this:
+
+- **The boundary is drawn.** The attribution of section 6 and the grants of section 8 say which participant owns which tables, rows, option prefixes and post types; the capture says which statements each plugin issues; the bridge of section 10 says which effects it requests. A plugin's description is what each layer is tested against.
+- **The protocol holds across layers.** Whatever the platform takes over joins the same spans through the same broker, under its own role, and the properties P1 to P4 hold across old and new alike.
+- **The cut-over is per site and per layer.** A site moves at its host's pace, and a layer that fails its verdict on a site is not applied to that site.
+
+The block editor, the themes and the plugins are the application, and they stay. The failure mode this section guards against is the one the 0.1 proposal invited, a new CMS core written first and the sites asked to move to it afterward. The platform arrives under the sites that are already running on it.
