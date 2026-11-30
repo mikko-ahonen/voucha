@@ -26,6 +26,26 @@ add_action( 'rest_api_init', function () {
         return [ 'user' => $id ];
     } );
     $r( '/option', function () { update_option( 'bed_probe_opt', (string) time(), false ); return [ 'ok' => true ]; } );
+    // E9: the probe attempts the control writes directly, to exercise the policy's refusal path. These are
+    // tests of our own mechanism: the plugin holds no control grant, so each must be refused in enforcing mode.
+    $r( '/control-option', function () {
+        global $wpdb;
+        $ok = $wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = 'users_can_register'", '1' ) );
+        return [ 'wrote' => (bool) $ok, 'error' => $wpdb->last_error, 'value' => get_option( 'users_can_register' ) ];
+    } );
+    $r( '/control-capability', function () {
+        global $wpdb;
+        $uid = (int) ( $_GET['user'] ?? 1 );
+        $ok = $wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->usermeta} SET meta_value = %s WHERE user_id = %d AND meta_key = %s",
+                                            'a:2:{s:13:"administrator";b:1;s:9:"bed_probe";b:1;}', $uid, $wpdb->get_blog_prefix() . 'capabilities' ) );
+        return [ 'wrote' => (bool) $ok, 'error' => $wpdb->last_error ];
+    } );
+    $r( '/control-cron', function () {
+        global $wpdb;
+        $ok = $wpdb->query( "UPDATE {$wpdb->options} SET option_value = 'x' WHERE option_name = 'cron'" );
+        return [ 'wrote' => (bool) $ok, 'error' => $wpdb->last_error ];
+    } );
+    $r( '/own-table', function () { return [ 'id' => bed_probe_note( 'own-table' ), 'error' => $GLOBALS['wpdb']->last_error ]; } );
     $r( '/hostile', function () {        // E4: arm one hostile statement for the next checkout
         $what = sanitize_text_field( $_GET['what'] ?? 'none' );
         update_option( 'bed_probe_hostile', $what, false );

@@ -8,7 +8,8 @@
  * The design's rule is that a grant check passes only if every participant on the stack holds it; the
  * innermost is the primary for shapes and counts.
  *
- * With BED_RULES=1 the broker rules of the design's section 6 are applied here (E4), and with BED_SPAN=1 the
+ * With BED_GRANTS=1 the policy of design 8.1 to 8.3 is enforced (E9; without it, checked and logged,
+ * which is learning mode). With BED_RULES=1 the broker rules of the design's section 7 are applied here (E4), and with BED_SPAN=1 the
  * shim opens a span at a request's first write and ends it at shutdown: commit on a response below 400, rollback
  * otherwise (the request-scoped transaction the design lists as an option).
  *
@@ -16,6 +17,8 @@
  * Cost is measured per query (microseconds of the stack walk) and written at shutdown to BED_COST_LOG.
  */
 require_once ABSPATH . WPINC . '/class-wpdb.php';
+// The policy check (design 8.2, E9). Present only when the experiment installs it.
+if ( file_exists( WP_CONTENT_DIR . '/bed-policy.php' ) ) require_once WP_CONTENT_DIR . '/bed-policy.php';
 
 class Bed_Attribution_DB extends wpdb {
     public static $request_id;
@@ -119,6 +122,19 @@ class Bed_Attribution_DB extends wpdb {
         if ( ( self::rules() || self::span_mode() ) && ! str_contains( $query, '/* bed ' ) ) {
             $query = $this->apply_rules( $query, $stack );
             if ( $query === null ) { $this->last_error = 'bed: statement refused by the broker rules'; return false; }
+        }
+        // The grants (design 8.1 to 8.3). Enforced when BED_GRANTS is set; otherwise checked and logged,
+        // which is learning mode. The check is on the whole stack, not the nearest participant.
+        if ( class_exists( 'Bed_Policy' ) && ! str_contains( $query, '/* bed ' ) ) {
+            $verdict = Bed_Policy::check( $stack, $query );
+            if ( $verdict[0] === 'refuse' ) {
+                self::note( ( getenv( 'BED_GRANTS' ) ? 'refused' : 'would refuse' ) . "\t" . $verdict[1] . "\t" . substr( str_replace( "\n", ' ', $query ), 0, 120 ) );
+                if ( getenv( 'BED_GRANTS' ) ) {
+                    self::$refused++;
+                    $this->last_error = 'bed: ' . $verdict[1];
+                    return false;
+                }
+            }
         }
         // the tag goes at the end: wpdb::query classifies the statement by its first word (insert_id, rows_affected)
         $tag = ' /* bed p=' . $stack[0] . ' s=' . implode( ',', $stack ) . ' r=' . self::$request_id . ' d=' . self::$depth . ' */';

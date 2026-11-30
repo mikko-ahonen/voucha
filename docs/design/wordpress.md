@@ -104,7 +104,56 @@ The scope confines writes and deletes, and not reads. The ordinary queries on th
 
 Two rows get a rule of their own. Only core, and plugins granted it by name, may write rows of the users table, the `wp_capabilities` and `wp_user_level` keys of user metadata, and the active-plugins option. The rule is on those keys and not on the user metadata table, because WooCommerce, Yoast SEO and the membership plugin all write their own keys there in ordinary use, each under its own prefix (E5), and the prefix scope covers them. A SQL injection in a vulnerable plugin then cannot create an administrator or activate a plugin, which are the two steps of most published takeovers. The rule has a known hole. Membership, profile and registration plugins hold the users grant by name, because their work is writing users, and a privilege escalation inside one of them is not stopped by the broker. The broker stops the writes a plugin was never granted. That covers injection in a plugin's own queries and takeovers through the majority of plugins, which have no business with users.
 
-The broker runs in one of two modes per site. In **learning mode** a statement outside the grant runs and is logged. In **enforcing mode** it is refused. A site starts in learning mode and the operator switches it when the log is empty for a chosen period.
+The broker runs in one of two modes per site. In **learning mode** a statement outside the grant runs and is logged. In **enforcing mode** it is refused. A site starts in learning mode and the operator switches it when the log is empty for a chosen period. Only enforcing mode has the property of 8.3; learning mode is a configuration step, and a site left in it is unprotected.
+
+### 8.1 What the grants protect
+
+The grants exist for one set of writes, and the design names it rather than naming attacks. A **control write** is a write that changes who may act on the site or what code the site runs. There are six:
+
+| Control write | Where it lands |
+|---|---|
+| a user is created, or a user's identity fields change | rows of the users table |
+| a user's role or capabilities change | the `wp_capabilities` and `wp_user_level` keys of user metadata |
+| a plugin or theme is activated or switched | the `active_plugins`, `stylesheet` and `template` options |
+| the site's addresses change | the `siteurl` and `home` options |
+| anyone may register, or the role new users get | the `users_can_register` and `default_role` options |
+
+Everything the site does for a living, posts, orders, metadata, sessions, caches, is outside this set and governed by the ordinary grants and row scopes. The set is small, it is the same on every WordPress site, and in the capture of E9 no plugin wrote any member of it in ordinary use. That is what makes a default possible: no participant holds a control grant unless the operator names it, and the sites that need the product most are the ones whose operator never will.
+
+**A sixth write is not protectable here, and the design says so.** Scheduled code is the `cron` option, and WordPress keeps every schedule on the site in that one row. Three of the bed's plugins write it in ordinary use, because every call to schedule an event rewrites the whole array (E9). A row-level mechanism cannot separate a plugin adding its own schedule from a plugin planting someone else's, so the option is shared between participants and the mechanism makes no claim about it. Protecting it would mean reading the serialised array and requiring that a participant only add and remove hooks it owns, which is a check on a value rather than on a row, and is not in this design.
+
+The claim the design makes is therefore about the mechanism and not about a sample: **in enforcing mode, a statement that performs a control write runs only if every participant on its call stack holds the grant for that write.** The model of E9 checks exactly that sentence over every sequence of statements the architecture admits, and finds it false when any one of the three parts of 8.3 is removed. What follows from that about any particular vulnerability depends on whether the vulnerability's write path goes through a participant, which 8.3 states.
+
+### 8.2 The policy is a file, not a habit
+
+A site's **policy** is a file: for each participant, the tables and row scopes it may write, and the control grants it holds. The capture proposes it, the operator approves it, and the shim reads it. Three consequences follow from its being data rather than a judgment made per statement:
+
+- A participant the policy does not mention has no grants. A plugin installed after the policy was written cannot write anything until the policy says so.
+- The policy is auditable without running the site, and diffable between versions of it.
+- The same file is what the model of section 9 is checked against, so the thing proven and the thing enforced are one artifact.
+
+### 8.3 Complete mediation, and what is outside it
+
+The property of 8.1 holds only if every statement that reaches the site's data passes the check. That is a property of the architecture, and it rests on three parts, two built and one the host must supply.
+
+**One door in the application.** WordPress has a single database object, and the drop-in replaces it. Core, every plugin and every theme in the bed issue every statement through it: a search of core, the admin and nine plugins for a connection opened outside that object found none (E9), and the shim's own capture of 86,377 statements accounts for every statement the site ran. The design does not assume this of code it has not seen. A plugin that opens its own connection is a participant the shim cannot see, and the backstop below is the answer to it.
+
+**Fail closed in the shim.** Four decisions, each the refusing side:
+
+1. A statement the parser cannot read is refused in enforcing mode, not passed through.
+2. A write whose table or row scope the shim cannot determine is refused.
+3. A participant absent from the policy holds no grants.
+4. A control write is refused unless the policy names the participant for that write. Core is named for all six by default; a plugin for none.
+
+**One door to the database.** The site's database user must be reachable only through the broker. On a host, that is a unix socket or address the PHP worker cannot use directly, with the credentials the application holds valid only there. Without it, code running as the site with the site's credentials opens its own connection and the grants say nothing; with it, an unattributed connection is refused at the database and the grants hold for every path. This is the one part of the mechanism the project does not implement, and the design states it as a requirement on the host rather than an assumption about plugins.
+
+**What is outside, stated plainly.** Three classes of compromise the mechanism does not address, and saying so is part of the claim:
+
+- **A session that is already an administrator's.** An authentication bypass anywhere, in core or in a login plugin, gives the attacker core's own grants, and every control write after it is core's by attribution and permitted by policy. The mechanism confines participants, not principals; it has nothing to say about who holds a cookie.
+- **Code execution as the site's user.** A webshell can read the site's files, including its credentials, and write to the filesystem. The database part of that is closed by the single door above, and the filesystem part is not closed at all.
+- **Reads.** The grants confine writes and deletes. Any participant can read any table, so a compromise that only exfiltrates is unaffected (8.0, the row scope paragraph).
+
+The honest summary is that the mechanism removes one step from a chain: a participant that was never granted control cannot take control, however it is made to misbehave. It does not remove the chain.
 
 Grants for large plugins converge on most of the WordPress tables. The value is not in what such a plugin may read. It is in what no plugin may write without a name on the list.
 

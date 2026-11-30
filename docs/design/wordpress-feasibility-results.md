@@ -279,3 +279,37 @@ By the plan's decision rule the outcome is "E1 no-go and the rest go": stage 1 w
 
 What the bed could not do, and a real site must: the shape count and the grant surface on real traffic, the collation and coercion cases on real data, write statements replayed, and overhead under concurrent load, where a pooled proxy would fare better than it did here against one request at a time.
 
+## E9: the policy, by design rather than by sample
+
+*30 November 2026. The question is not how many known attacks the mechanism stops. It is whether any sequence of statements, from any participant, through any door the architecture leaves open, can land a control write that the policy never granted. Two artifacts: `wp/e9/Mediation.tla`, checked with TLC, and the policy enforced in the shim (`wp/e9/policy.php`, `wp/e9/policy.py`, `wp/e9/test.py`) on the bed.*
+
+### The model
+
+The model has the three parts of design 8.3 as switches, so each can be removed and the property rechecked. The property is the sentence of 8.1: every control write the database performed carries a call stack whose every participant the policy granted that write.
+
+| Configuration | Result | Witness |
+|---|---|---|
+| all three parts in force | holds, 1,194 distinct states | |
+| learning mode instead of enforcing | fails in 2 steps | a control write with the stack `<<other>>`, from a participant with no control grant |
+| attribution by the nearest participant instead of the stack | fails in 3 steps | the stack `<<memb, other>>`: the named membership plugin's code issues the control write while an unnamed plugin is on the stack, having called its function |
+| no backstop at the database | fails in 3 steps | a control write with the stack `<<unknown>>`, from a connection the shim did not make |
+
+The second row is the one that matters most, because it says the stack rule of E2 is necessary and not a nicety: with attribution by the nearest participant, any plugin named for a control write becomes a deputy for every plugin that can reach its functions. The third row is the part the project does not implement and the host must supply.
+
+### The policy enforced
+
+`wp/e9/policy.py` builds the policy from the capture: per participant the tables it wrote and the row scopes it named, control grants to core and to nobody else, and an empty grant for any participant the capture never saw writing. `wp/e9/policy.php` is the check, 150 lines, and it is the whole of what is enforced.
+
+| Question | Result |
+|---|---|
+| does ordinary traffic survive enforcing mode | 39 requests, no failures, one order, and not one statement refused |
+| a control option (`users_can_register`) written directly by a plugin | refused |
+| a capability key (`wp_capabilities`) written directly by a plugin | refused |
+| a user created by a plugin through core's own `wp_insert_user` | refused, with core issuing the statement and the plugin on the stack |
+| the plugin's own table | written, as it must be |
+| the `cron` option | written: not protected, see below |
+
+**Three defects the experiment found, two mine and one the design's.** The insert parser read the `ON DUPLICATE KEY` clause as a value tuple, so a column name arrived as a row name and ordinary option writes were refused. Row scopes taken from a capture cannot cover the transient options, whose names carry hashes and ids, so the policy now shares them between participants: they are cache by definition and no control name is a transient. And the design's own control set was wrong. WordPress keeps every schedule on the site in the single `cron` option, which three of the bed's plugins write in ordinary use, so scheduled code is not protectable at row granularity and the design now says so instead of claiming it.
+
+**What the claim is now.** Five control writes are protected by the mechanism: a user created or changed, a role or capability changed, a plugin or theme activated, the site's addresses changed, and registration or the default role changed. The sixth, scheduled code, is not. The protection holds for any statement from any participant, including statements core issues on a plugin's behalf, and it holds because the policy is a file and the check is complete, not because a list of attacks was tried. What it does not cover is in 8.3: a session that is already an administrator's, code execution as the site's user, and reads.
+
