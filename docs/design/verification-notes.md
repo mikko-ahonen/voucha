@@ -315,3 +315,15 @@ clothing, and it is not closed by any of the three rules above.
 Findings 1 to 3 are each a sentence about the runtime that the generator can derive from tables it
 already has. Finding 4 needs the counting history the paper's section 9.3 describes. The two memory
 failures need a bigger heap than 14 GB, which the host has.
+
+**What the old ledger is.** `tmp/apa/sepa4s-FBTA/ledger.tsv` keeps the 32 verdicts the queue of 23
+November reached before it was stopped on 30 November: 10 pass, 16 disabled by the shape, 6 fail. They
+are the record of the rule as it was, and they are not comparable with the results of the fixed rule,
+which strengthens the invariant and so has to re-establish the passes as well as the failures. The
+rerun is `tmp/apa-queue-16.sh` on `tmp/apa/sepa4t-FBTA`, gated on the initial-state and implication
+checks before any transition runs.
+
+**An operational note.** The queue scripts used to wait for a free solver with a process-name match.
+Any command whose own command line mentioned the solver satisfied the match, so a queue could wait
+forever while the host sat idle; the same trap makes a `pkill` pattern kill the shell that runs it.
+`tmp/apa-run.sh` now writes `tmp/apa/solver.pid` for the duration of a run and the queues wait on that.
