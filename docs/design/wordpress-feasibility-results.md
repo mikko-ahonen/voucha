@@ -1235,3 +1235,46 @@ VM by an extension, see it exactly as they see everything else, because the comp
 and the VM runs the result inside the same sandbox with the same imports and the same policy. So the
 leakiest part of the cheapest mechanism is free in the stronger one, and the measurement says the leak is
 27 sites in five libraries, three of which can be configured not to do it.
+
+### Which libraries belong to WordPress and which the plugins bring
+
+A vendored library belongs to the runtime that uses it, so for isolation it travels with its plugin. That
+turns out to matter for a reason that has nothing to do with security. `wp/i8/libraries.php` reads
+WordPress's own bundled directories and the plugins' Composer records.
+
+**WordPress ships ten libraries of its own**, the largest being php-ai-client at 146 files, sodium_compat
+at 108, SimplePie at 82 and Requests at 65, then ID3, IXR, Text_Diff, PHPMailer, pomo and the abilities
+API. Those are shared by every participant through WordPress, so a quarantined plugin that calls into them
+is calling shared code, which has to be copied in or crossed like anything else.
+
+**Seven of the thirty plugins carry a Composer record**, declaring 99 package entries over 88 distinct
+libraries. Ten of those libraries are brought by more than one plugin, and in every one of the ten at least
+one copy sits in a plain `vendor/` directory rather than a prefixed one, so the class names are contested
+and load order decides the winner:
+
+| library | plugins | versions |
+|---|---|---|
+| guzzlehttp/guzzle, promises, psr7, psr/http-message, getallheaders | UpdraftPlus, W3 Total Cache | two each |
+| automattic/jetpack-autoloader | Elementor, Really Simple SSL, WooCommerce | three |
+| symfony/polyfill-mbstring | Contact Form 7, UpdraftPlus | two |
+| team-updraft/common-libs, lib-onboarding-wizard | UpdraftPlus, WP-Optimize | two |
+| psr/log | UpdraftPlus, WP-Optimize | one, so no contest |
+
+Eight libraries at differing versions on one ordinary site, with the winner decided by whichever plugin
+loaded first. The Jetpack autoloader is the exception that proves the pain: it exists because Automattic
+had to build a runtime version-picker to survive this.
+
+**So isolation solves a problem that is not security, and the problem is a daily one.** Two plugins in two
+runtimes each get their own Guzzle, and the collision stops existing. That is a plainer argument for
+quarantine than confinement is, it is measurable on any site before anything is built, and it is the kind
+of thing a consultant has already been bitten by.
+
+**It also raises the leverage of a recipe.** A construct found inside `guzzlehttp/guzzle` is a finding about
+Guzzle at a version, not about the plugin, so one recipe covers every plugin that ships it. The earlier
+figure of 2.8 plugins per construct was measured per plugin; keyed on library versions the multiplier is
+larger, and the catalogue gets a second index.
+
+**The undercount is worth stating.** Twenty-three of the thirty plugins vendor code without a Composer
+record, so 88 distinct libraries is a floor rather than a count. Detecting those needs namespace roots and
+known file signatures rather than a manifest, which is more work and would only make the collision figure
+worse.
