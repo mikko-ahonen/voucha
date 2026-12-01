@@ -1,0 +1,90 @@
+{
+ "name": "bed: a purchase and a comment",
+ "note": "A session for our own bed, written to test the replay machinery on a site whose answers we know. A found site gets its own file, recorded by a person driving the site's real forms once. Every nonce and identifier here is captured from a response rather than written down, because WordPress ties them to the visitor who asked. Two values come from the runner: {{run_id}} is fresh each run and {{now}} is the clock. The comment carries the run id because WordPress refuses a comment it has already seen.",
+ "steps": [
+  {
+   "name": "open the cart, which is where the Store API hands out its nonce",
+   "method": "GET",
+   "path": "/wp-json/wc/store/v1/cart",
+   "capture": {
+    "nonce": {
+     "header": "Nonce"
+    },
+    "cart_token": {
+     "header": "Cart-Token"
+    }
+   }
+  },
+  {
+   "name": "the first simple product, by id, so the choice is the same on both databases",
+   "method": "GET",
+   "path": "/wp-json/wc/store/v1/products?per_page=3&orderby=id&order=asc&type=simple",
+   "capture": {
+    "product": {
+     "body": "\\[\\{\"id\":(\\d+)"
+    }
+   }
+  },
+  {
+   "name": "add two of it to the cart",
+   "method": "POST",
+   "path": "/wp-json/wc/store/v1/cart/add-item",
+   "content_type": "application/json",
+   "headers": {
+    "Nonce": "{{nonce}}",
+    "Cart-Token": "{{cart_token}}"
+   },
+   "body": "{\"id\": {{product}}, \"quantity\": 2}",
+   "expect": 201
+  },
+  {
+   "name": "check out, paying cash on delivery",
+   "method": "POST",
+   "path": "/wp-json/wc/store/v1/checkout",
+   "content_type": "application/json",
+   "headers": {
+    "Nonce": "{{nonce}}",
+    "Cart-Token": "{{cart_token}}"
+   },
+   "body": "{\"billing_address\": {\"first_name\": \"Bed\", \"last_name\": \"Buyer\", \"address_1\": \"1 Main St\", \"city\": \"Springfield\", \"state\": \"CA\", \"postcode\": \"90210\", \"country\": \"US\", \"email\": \"buyer@example.com\", \"phone\": \"5551234\"}, \"shipping_address\": {\"first_name\": \"Bed\", \"last_name\": \"Buyer\", \"address_1\": \"1 Main St\", \"city\": \"Springfield\", \"state\": \"CA\", \"postcode\": \"90210\", \"country\": \"US\"}, \"payment_method\": \"cod\"}",
+   "expect": 200,
+   "capture": {
+    "order": {
+     "body": "\"order_id\":(\\d+)"
+    }
+   }
+  },
+  {
+   "name": "the cart again, which the checkout should have emptied",
+   "method": "GET",
+   "path": "/wp-json/wc/store/v1/cart",
+   "headers": {
+    "Cart-Token": "{{cart_token}}"
+   }
+  },
+  {
+   "name": "a post with its comment form, for the identifier the form carries",
+   "method": "GET",
+   "path": "/hello-world/",
+   "capture": {
+    "post_id": {
+     "body": "name=[\"']comment_post_ID[\"'] value=[\"'](\\d+)"
+    }
+   }
+  },
+  {
+   "name": "post a comment on it, and keep the redirect rather than following it",
+   "method": "POST",
+   "path": "/wp-comments-post.php",
+   "content_type": "application/x-www-form-urlencoded",
+   "body": "comment=A+comment+from+the+write+oracle%2C+run+{{run_id}}.&author=Bed+Oracle&email=oracle%40example.com&url=&submit=Post+Comment&comment_post_ID={{post_id}}&comment_parent=0",
+   "expect": 302,
+   "follow": false,
+   "capture": {
+    "redirect": {
+     "header": "Location"
+    }
+   }
+  }
+ ]
+}

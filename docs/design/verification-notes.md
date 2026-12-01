@@ -521,3 +521,71 @@ spaced passes finds them. `oracle.py accept --because "..."` records the differe
 reason stored beside the mask, which is the same handling the migration already gives residue. `verify`
 reports how many bytes each page had masked and flags any page whose masked share grew, so a mask that
 hides too much is visible rather than silent.
+
+## What it took to make a recorded oracle mean anything
+
+The read oracle of `wp/v3/oracle.py` went from 2 of 21 pages matching their own recording to 21 of 21. The
+distance between those two numbers is four mechanisms, each of which was found by the comparison failing.
+
+**A session is part of the request.** Masks derived inside one session did not match a body fetched in
+another, because WordPress ties a nonce to the visitor. Each pass now arrives with a cookie jar of its own,
+which is the right semantics: the comparison this oracle exists for is one run on MySQL and another on
+PostgreSQL, and that is two visitors.
+
+**Three fetches inside one second never see a clock move.** W3 Total Cache appends `Served from: 127.0.0.1
+@ 2026-12-01 03:27:52 by W3 Total Cache` to every page and LiteSpeed Cache appends its own stamp. Passes are
+now spaced, four seconds by default.
+
+**An anchor must not contain the thing it anchors.** Two timestamps six seconds apart agree on every digit
+but the last, so a mask derived from a pair kept `03:27:5` inside its anchor and matched only during that
+ten seconds. The moving region is now taken across all samples at once, and each anchor is cut back past
+any run of the characters a changing value is made of, digits, hexadecimal, colons, dots, dashes and
+underscores. The mask that results reads `Served\ from:\ 127\.0\.0\.1\ @\ 2026-12-01\ ` then the masked
+span then `\ by\ W3\ Total\ Cache`, and it holds until midnight.
+
+**A page cache is a prerequisite, not a detail.** A cache plugin makes one URL return two legitimate
+bodies, the generated page on a miss and the stored page on a hit. On this bed those differ by 24,174
+bytes. Every phase now warms the page before the fetch it measures, which also records the page a visitor
+is actually given, and that is the page the migration has to keep producing.
+
+### A page two caches are fighting over cannot be evidence
+
+`category/uncategorized/` kept differing after all four mechanisms were in place, and three identical
+fetches returned two different orderings of the post list while the database returned the same ten
+identifiers in the same order every time. The bed runs LiteSpeed Cache and W3 Total Cache at once, both
+page-cache the same URL, and which stored copy answers varies. The database is not involved.
+
+Accepting the difference was the wrong move and the tool said so. `accept --because` added a mask that hid
+7,681 bytes, the page still differed because there are more than two stored copies, and `verify` reported
+the masked share growing from 118 bytes to 7,681. A page that is inconsistent does not become evidence by
+hiding more of it.
+
+So `record` now fetches each page four times and marks one that disagrees with itself as not evidence.
+`verify` reports those separately and does not count them as failures, which states coverage honestly
+instead of padding it with a page that proves nothing. The check is a sample and not a proof: a URL with
+several stored copies can return the same one four times and a different one later, which is what happened
+on the run that passed 21 of 21.
+
+This is a finding for the audit rather than for the oracle. A site running more than one page-cache plugin
+serves nondeterministic pages, so no migration can be verified against it until one of them is turned off.
+That belongs in the traffic light as a condition to report, and the bed carries five.
+
+### The write half
+
+`wp/v3/writes.py` replays a session and compares the row delta, the count of rows in every table before and
+after. Deltas rather than rows, so a site whose tables already differ in size can still be checked, and a
+write that went to the wrong table shows up where identical pages would hide it.
+
+Three things a replayed session needs, each found by a step failing. A value captured from a response, by
+header or by a pattern in the body, because a nonce belongs to the visitor who asked: the Store API hands
+its nonce out in a header, and a comment form carries its post identifier in the HTML. A step that keeps a
+redirect instead of following it, because a form that redirects on success and re-renders on failure answers
+200 either way once redirects are followed. And a value that is fresh on every run, because WordPress
+answers 409 to a comment whose text it has already had from that author, so a session with fixed text
+passes once and fails afterwards.
+
+The same session on both databases: seven steps, each answering what the session says it should, an order
+created and a comment accepted on each. Nine of the ten tables that changed changed by the same amount.
+The tenth is `wp_actionscheduler_logs`, up 7 on PostgreSQL and 0 on MySQL, because the PostgreSQL copy
+carries a backlog of scheduled actions the MySQL side has already run. That is a difference in what the two
+databases had queued when the session started, not in what the session did.

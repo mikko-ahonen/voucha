@@ -25,7 +25,12 @@ masked, and a page whose masked share grows is a page whose comparison has stopp
 """
 import argparse, hashlib, http.cookiejar, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 
-ANCHOR = 24          # bytes of literal text kept on each side of a change, as the mask's anchor
+ANCHOR = 48          # bytes of literal text kept on each side of a change, as the mask's anchor
+# The characters a changing value is made of. An anchor is cut back past any run of them, so that a digit
+# which happened to agree across the samples ends up inside the mask instead of holding the anchor to one
+# moment: a clock read twice in a minute agrees on its hour, and a unix time read twice agrees on its first
+# seven digits. Hexadecimal is included because a nonce is made of it.
+TOKEN = b'0123456789abcdefABCDEF:.-_+'
 MASK = b'<<bed-masked>>'
 
 
@@ -43,6 +48,8 @@ def main():
     l.add_argument('--surface', required=True)
     l.add_argument('--out', required=True)
     l.add_argument('--passes', type=int, default=3, help='how many times to fetch each page')
+    l.add_argument('--warm', type=int, default=2,
+                   help='fetches to discard before the measured one, so the page cache is serving')
     l.add_argument('--spacing', type=float, default=2.0,
                    help='seconds between passes; a page that prints the clock only moves if they are apart')
 
@@ -50,14 +57,22 @@ def main():
     r.add_argument('--surface', required=True)
     r.add_argument('--masks', required=True)
     r.add_argument('--out', required=True)
+    r.add_argument('--warm', type=int, default=2,
+                   help='fetches to discard before the measured one, so the page cache is serving')
+    r.add_argument('--samples', type=int, default=4,
+                   help='times to fetch each page while deciding whether the site answers it consistently')
 
     v = sub.add_parser('verify')
+    v.add_argument('--warm', type=int, default=2,
+                   help='fetches to discard before the measured one, so the page cache is serving')
     v.add_argument('--baseline', required=True)
     v.add_argument('--masks', required=True)
     v.add_argument('--base', default=None, help='a different host, if the site moved')
     v.add_argument('--show', type=int, default=3, help='how many differing pages to print in full')
 
     k = sub.add_parser('accept')
+    k.add_argument('--warm', type=int, default=2,
+                   help='fetches to discard before the measured one, so the page cache is serving')
     k.add_argument('--baseline', required=True)
     k.add_argument('--masks', required=True)
     k.add_argument('--because', required=True, help='why this difference is legitimate; it is recorded')
@@ -74,6 +89,22 @@ def opener():
     o = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
     o.addheaders = [('User-Agent', 'bed-oracle/1'), ('Accept-Encoding', 'identity')]
     return o
+
+
+def warm_get(url, warm, timeout=180):
+    """Fetch a page, after fetching it enough times to be served from the site's own page cache.
+
+    A cache plugin makes one URL return two legitimate bodies: the generated page on a miss and the stored
+    page on a hit, and on our bed those differ by 24,174 bytes. No comparison between two databases means
+    anything while that is true. Warming first settles the question in favour of the cached page, which is
+    also the page the site's visitors are given and therefore the page the migration has to keep producing.
+
+    Each fetch uses a session of its own, so a cache that varies by cookie is warmed for the visitor the
+    measured fetch will be.
+    """
+    for _ in range(max(0, warm)):
+        get(opener(), url, timeout)
+    return get(opener(), url, timeout)
 
 
 def get(op, url, timeout=180):
@@ -182,15 +213,12 @@ def learn(a):
         for i in range(a.passes):
             if i and a.spacing:
                 time.sleep(a.spacing)
-            st, body = get(opener(), url)
+            st, body = warm_get(url, a.warm)
             if st == 200:
                 bodies.append(body)
         if len(bodies) < 2:
             continue
-        pats = []
-        for other in bodies[1:]:
-            pats += patterns(bodies[0], other)
-        pats = dedupe(pats)
+        pats = dedupe(patterns(*bodies))
         if pats:
             masks[p['url']] = [{'pattern': pat.decode('latin-1'), 'why': 'derived: the page differs from itself'}
                                for pat in pats]
@@ -203,35 +231,42 @@ def learn(a):
     return 0
 
 
-def patterns(a_body, b_body):
-    """One pattern per differing line, anchored on the text that did not change around it."""
+def patterns(*bodies):
+    """One pattern per differing line, anchored on text that held still across every sample.
+
+    Every sample is compared at once rather than in pairs. Two timestamps six seconds apart agree on all
+    but their last digit, so a pair puts most of the clock inside the anchor and the mask then matches only
+    during that same ten seconds. Taking the common prefix across all the samples leaves less of the clock
+    in the anchor, and trimming to a word boundary takes out the rest.
+    """
     out = []
-    a_lines, b_lines = a_body.split(b'\n'), b_body.split(b'\n')
-    if len(a_lines) != len(b_lines):
+    split = [b.split(b'\n') for b in bodies]
+    if len({len(x) for x in split}) != 1:
         # A page whose line count moves cannot be lined up this way. Anchor on the whole-body difference
         # instead, which gives one coarse mask rather than several precise ones.
-        pre, suf = common_ends(a_body, b_body)
+        pre, suf = common_ends(*bodies)
         if pre or suf:
-            out.append(anchor_pattern(a_body, pre, suf))
+            out.append(anchor_pattern(bodies[0], pre, suf))
         return [p for p in out if p]
-    for la, lb in zip(a_lines, b_lines):
-        if la == lb:
+    for versions in zip(*split):
+        if len(set(versions)) == 1:
             continue
-        pre, suf = common_ends(la, lb)
-        p = anchor_pattern(la, pre, suf)
+        pre, suf = common_ends(*versions)
+        p = anchor_pattern(versions[0], pre, suf)
         if p:
             out.append(p)
     return out
 
 
-def common_ends(x, y):
-    """How many bytes the two share at the start and at the end."""
-    n = min(len(x), len(y))
+def common_ends(*xs):
+    """How many bytes every sample shares at the start, and how many at the end."""
+    n = min(len(x) for x in xs)
+    first = xs[0]
     pre = 0
-    while pre < n and x[pre] == y[pre]:
+    while pre < n and all(x[pre] == first[pre] for x in xs):
         pre += 1
     suf = 0
-    while suf < n - pre and x[len(x) - 1 - suf] == y[len(y) - 1 - suf]:
+    while suf < n - pre and all(x[len(x) - 1 - suf] == first[len(first) - 1 - suf] for x in xs):
         suf += 1
     return pre, suf
 
@@ -240,14 +275,18 @@ def anchor_pattern(line, pre, suf):
     """A regular expression that matches the moving part and only where its neighbours appear.
 
     The anchors are literal text, so a mask built from one page's nonce does not match a different page's
-    content. Without an anchor on at least one side the pattern is dropped: a mask that matches anywhere
-    would hide the fault it is supposed to let through.
+    content. Each anchor is cut back past any run of the characters a changing value is made of, so a digit
+    that happened to agree across the samples falls inside the mask rather than pinning the anchor to one
+    moment. Without an anchor on at least one side the pattern is dropped, because a mask that matches
+    anywhere would hide the fault it exists to let through.
     """
-    left = re.escape(line[max(0, pre - ANCHOR):pre])
-    right = re.escape(line[len(line) - suf:len(line) - suf + ANCHOR])
-    if not left and not right:
+    left = line[max(0, pre - ANCHOR):pre]
+    right = line[len(line) - suf:len(line) - suf + ANCHOR]
+    left = left.rstrip(TOKEN)
+    right = right.lstrip(TOKEN)
+    if len(left) < 4 and len(right) < 4:
         return None
-    return left + rb'.{0,4096}?' + right
+    return re.escape(left) + rb'.{0,4096}?' + re.escape(right)
 
 
 def dedupe(pats):
@@ -281,12 +320,12 @@ def compiled(masks, url):
     return out
 
 
-def differences(baseline, masks, base):
+def differences(baseline, masks, base, warm=2):
     """Every page whose masked bytes no longer match what was recorded."""
     op_base = base or baseline['base']
     out = []
     for url, want in baseline['pages'].items():
-        st, body = get(opener(), url_for(op_base, url, baseline['base']))
+        st, body = warm_get(url_for(op_base, url, baseline['base']), warm)
         masked, hidden = apply_masks(body, compiled(masks, url))
         out.append((url, want, st, masked, hidden))
     return out
@@ -302,7 +341,7 @@ def accept(a):
     """
     baseline, masks = read(a.baseline), read(a.masks)
     added = 0
-    for url, want, st, masked, hidden in differences(baseline, masks, a.base):
+    for url, want, st, masked, hidden in differences(baseline, masks, a.base, a.warm):
         if st != want['status']:
             print(f"  STATUS  {want['status']} -> {st}  {url}  (not accepted: a status change is not a mask)")
             continue
@@ -325,22 +364,40 @@ def accept(a):
 
 def record(a):
     surface, masks = read(a.surface), read(a.masks)
-    op = opener()
     base = surface['base']
     out = {}
     for p in surface['pages']:
         if p['status'] != 200:
             continue
-        st, body = get(op, url_for(base, p['url'], None))
-        masked, hidden = apply_masks(body, compiled(masks, p['url']))
-        out[p['url']] = {'status': st, 'bytes': len(body), 'hidden': hidden,
+        pats = compiled(masks, p['url'])
+        st, body = warm_get(url_for(base, p['url'], None), a.warm)
+        masked, hidden = apply_masks(body, pats)
+        # A page is only evidence if it agrees with itself. One fetched again here and still different
+        # after its masks is a page the site answers inconsistently, and no comparison between two
+        # databases can learn anything from it. Naming it costs one page of coverage; keeping it would
+        # cost the meaning of the whole run. The check is a sample and not a proof: a URL with several
+        # stored copies in several caches can return the same one four times and a different one later.
+        stable = True
+        for _ in range(max(0, a.samples - 1)):
+            st2, again = warm_get(url_for(base, p['url'], None), a.warm)
+            masked2, _ = apply_masks(again, pats)
+            if st2 != st or masked2 != masked:
+                stable = False
+                break
+        out[p['url']] = {'status': st, 'bytes': len(body), 'hidden': hidden, 'stable': stable,
                          'sha': hashlib.sha256(masked).hexdigest(),
                          'body': masked.decode('latin-1')}
-        print(f"  {st} {len(body):8d}B  {hidden:6d}B masked  {p['url'][:80]}")
+        print(f"  {st} {len(body):8d}B  {hidden:6d}B masked  "
+              f"{'' if stable else 'UNSTABLE '}{p['url'][:70]}")
     write(a.out, {'base': base, 'pages': out})
     total = sum(v['bytes'] for v in out.values()) or 1
-    print(f"\n{len(out)} pages recorded, {sum(v['hidden'] for v in out.values()) * 100.0 / total:.2f}% "
-          f"of all bytes under a mask")
+    unstable = [u for u, v in out.items() if not v['stable']]
+    print(f"\n{len(out)} pages recorded, {len(out) - len(unstable)} of them evidence, "
+          f"{sum(v['hidden'] for v in out.values()) * 100.0 / total:.2f}% of all bytes under a mask")
+    if unstable:
+        print(f"{len(unstable)} the site answers inconsistently, so they are recorded and not compared:")
+        for u in unstable:
+            print(f"  {u}")
     print(f"written to {a.out}")
     return 0
 
@@ -348,10 +405,13 @@ def record(a):
 def verify(a):
     baseline, masks = read(a.baseline), read(a.masks)
     base = a.base.rstrip('/') if a.base else baseline['base']
-    same = differ = gone = 0
+    same = differ = gone = skipped = 0
     shown = 0
     growth = []
-    for url, want, st, masked, hidden in differences(baseline, masks, base):
+    for url, want, st, masked, hidden in differences(baseline, masks, base, a.warm):
+        if not want.get('stable', True):
+            skipped += 1
+            continue
         if st != want['status']:
             gone += 1
             print(f"  STATUS  {want['status']} -> {st}  {url}")
@@ -372,7 +432,8 @@ def verify(a):
             print(f"            recorded: {a_body[pre:pre + 120]!r}")
             print(f"            now:      {masked[pre:pre + 120]!r}")
 
-    print(f"\n{same} identical, {differ} different, {gone} answered a different status")
+    print(f"\n{same} identical, {differ} different, {gone} answered a different status"
+          + (f", {skipped} not compared because the site answers them inconsistently" if skipped else ""))
     if growth:
         print(f"{len(growth)} pages had more bytes masked than when recorded, so their comparison is "
               f"weaker than it was:")

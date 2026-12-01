@@ -129,15 +129,43 @@ has been running since 2019.
 
 On our own bed we wrote the oracle, because we knew the site had a shop, a contact form and a checkout. On
 a found site we do not know what the pages are for, so the oracle has to be recorded instead of written. It
-has two parts. A crawl of every URL reachable from the home page and the sitemap gives the read surface. A
-recorded session, driven once by a person through whatever the site's own forms are, gives the writes.
+has two parts, and `wp/v3/oracle.py` and `wp/v3/writes.py` implement them.
 
-The comparison needs a list of what changes legitimately between two identical requests. On our bed that
-list is timestamps, nonces and session identifiers. A found site will have more, and the list is derived by
-replaying the recording twice against MySQL and recording every byte that differs.
+The read surface comes from a crawl of the home page, the site's own links and its sitemap. The links come
+first, because a menu is the site saying which pages it thinks matter, and the sitemap is sampled with a
+stride rather than read from the front: a WordPress sitemap lists posts in order, so its first twenty
+entries are twenty copies of one template. Files under `wp-content` and `wp-includes` are left out, because
+they sit on disk and say nothing about the database.
 
-The gate: the crawl and the recorded session replay twice against MySQL with no difference outside the
-derived volatile list.
+The comparison needs a list of what changes legitimately between two identical requests. That list is
+derived by fetching each page three times and masking what moved, anchored on the literal text either side
+of the change. Two details decide whether the masks work. The passes have to be separated in time, because
+three fetches inside one second never see a clock move, and the moving region has to be taken across all
+three samples at once with each anchor cut back to a word boundary, because two timestamps seconds apart
+agree on every digit but the last and an anchor that keeps those digits stops matching in the next minute.
+
+Page caching is a prerequisite rather than a detail. A cache plugin makes one URL return two legitimate
+bodies, the generated page on a miss and the stored page on a hit, and on our own bed those differ by
+24,174 bytes. Every phase therefore warms the page before the fetch it measures, so the recorded page is
+the cached one, which is also the page the site's visitors are given and the one the migration has to keep
+producing. Our bed carries five cache plugins, so a found site will carry one.
+
+What no amount of spacing reaches needs a person. A page that prints the hour and the minute holds still
+for a minute, and one that prints a cache's age holds still until the cache turns over. `oracle.py accept
+--because "..."` records such a difference as legitimate and stores the reason beside the mask, which is
+the handling the migration already gives residue. `verify` reports how many bytes each page had masked and
+names any page whose masked share grew, so a mask that hides too much is visible rather than silent.
+
+The writes are a session: the steps a person drove through the site's own forms once, in a file. Replaying
+it needs more than the recorded bytes, because WordPress ties a nonce to the visitor who asked for the
+page, so a step may capture a value from a response header or from a pattern in the body and a later step
+may put that value in its path, headers or body. The measurement is the row delta, the count of rows in
+every table before the session and after it. Comparing deltas rather than rows lets a site whose tables
+already differ in size still be checked, and it catches a write that went to the wrong table, which
+identical pages would hide.
+
+The gate: the crawl replays against the recording with no difference outside the masks, and the session
+replays with every step answering what the session says it should and the same row delta on both databases.
 
 **V4. Run the audit, and then find out whether it was right.**
 
