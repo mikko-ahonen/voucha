@@ -28,6 +28,12 @@ behaves as if a NOT NULL integer defaulted to 0, a string to the empty string, a
 date. An INSERT that omits the column succeeds. So does one that sends NULL. Declared at CREATE TABLE
 time by `not_null_defaults`, and repaired per statement by `null_to_implicit_default`.
 
+**An impossible date is stored as the zero date.** `2020-12-41 14:15:27` is accepted in non-strict mode
+and written as `0000-00-00 00:00:00` with a warning. PostgreSQL answers "date/time field value out of
+range" and the statement fails. Repaired in the driver rather than the translator: PostgreSQL quotes the
+value it refused, so only a literal already rejected as a date is replaced and a post title that reads
+like an impossible date is left alone.
+
 **A value too long is truncated, not refused.** MySQL in non-strict mode writes the first 255 bytes and
 warns. PostgreSQL answers "value too long for type character varying(20)" and the statement fails.
 
@@ -182,6 +188,11 @@ site set to hold comments into one that approved them, with no error and no fail
 why the PostgreSQL driver declares `is_mysql = true`: the checks are the behaviour a plugin was written
 against, and they run before the statement rather than after it fails.
 
+**`wp_insert_post` validates no date and expects the database to fix it.** It takes `post_date_gmt`
+from the caller and writes it, and core's own test asserts that an impossible day comes back as the zero
+date. On PostgreSQL the insert failed, `wp_insert_post` returned "Could not insert post into the
+database", and the post was never written.
+
 **`is_blog_installed()` runs DESCRIBE over every core table and dies if one exists while the options table
 does not.** So a unit that fails halfway through creating its schema leaves every later install aborting
 before it starts. Two of core's units reported zero tests for an hour and read as a parity that had not
@@ -300,6 +311,9 @@ literal is now left alone.
 **Error text carries newlines.** PostgreSQL puts `DETAIL:` on its own line, which split one record of the
 driver's error log across two and left a duplicate-key error reading as having no statement at all. Every
 separator is flattened in every field now, tabs included.
+
+**A date out of range is an error, and the error quotes the value.** That is what makes the repair for
+MySQL's non-strict date behaviour safe rather than a guess.
 
 **The escaper throws on two values MySQL accepts**: a NUL byte, which a text column cannot hold, and a byte
 sequence that is not valid UTF-8.

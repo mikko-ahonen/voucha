@@ -360,6 +360,30 @@ class Bed_PG_DB extends Bed_Attribution_DB {
             }
         }
 
+        // MySQL's non-strict mode stores the zero date where an insert sent a date it cannot read, and
+        // WordPress counts on that too: wp_insert_post takes a post_date_gmt from the caller, checks
+        // nothing, and expects the database to answer 0000-00-00 for a day that does not exist.
+        // PostgreSQL refuses the statement, so wp_insert_post reported "Could not insert post into the
+        // database" and the post was never written.
+        //
+        // The error quotes the value it refused, which is what makes the repair safe: only a literal
+        // PostgreSQL has already rejected as a date is replaced, so a post title that happens to read
+        // like an impossible date is left alone. A text column cannot raise this error.
+        if ( false === $res && preg_match( '/date\/time field value out of range: "([^"]*)"/', (string) $err, $dm ) ) {
+            $fixed = str_replace( "'" . str_replace( "'", "''", $dm[1] ) . "'", "'0001-01-01 00:00:00'", $pg_sql );
+            if ( $fixed !== $pg_sql ) {
+                if ( $guard ) @pg_query( $this->pg, 'ROLLBACK TO SAVEPOINT bed_stmt' );
+                $again = @pg_query( $this->pg, $fixed );
+                if ( $again !== false ) {
+                    $this->note( 'ZERODATE', "the impossible date {$dm[1]} stored as the zero date, as MySQL stores it" );
+                    $res = $again; $pg_sql = $fixed;
+                } else {
+                    $this->note( 'ZERODATEFAIL', trim( str_replace( [ "\r", "\n", "\t" ], ' ', pg_last_error( $this->pg ) ) ) );
+                    if ( $guard ) @pg_query( $this->pg, 'ROLLBACK TO SAVEPOINT bed_stmt' );
+                }
+            }
+        }
+
         if ( false === $res ) {
             self::$pg_errors++;
             $this->last_error = $err !== '' ? $err : pg_last_error( $this->pg );

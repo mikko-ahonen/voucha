@@ -1385,3 +1385,54 @@ PostgreSQL schema: `text` may have been `tinytext` at 255 bytes or `longtext` at
 guessing the small one would reject values MySQL accepts. Closing this needs the declared MySQL type
 carried forward — a comment on the column at CREATE TABLE time, which `dump-schema.py` could then read
 back into the schema map. That is a change to the DDL path and the dump together, and it is not made here.
+
+## Parity, third measurement
+
+The full 120 units on both engines, with the affected-rows guard and the query filter in and the tie-break
+switch off.
+
+| | MariaDB | PostgreSQL |
+|---|---|---|
+| morning | 42 | 632 |
+| after the first batch | 42 | 186 |
+| after the ORDER BY, INSERT IGNORE and implicit defaults | 42 | 175 |
+| after the affected-rows guard and the query filter | 42 | 139 |
+
+Nine units moved and none died. `rest-api` 23 to 6, `option` 3 to 0, `comment` 4 to 1, `comment.php` 2 to
+1, `taxonomy` 1 to 0, `theme` 1 to 0, `admin` 40 to 39, `db.php` 37 to 36, and `post` 3 to 4. Test counts
+are unchanged in every unit, which is how a death would show.
+
+The gap is 97. Sixty-seven of it is `db.php` and `db`, which cannot close: twelve tests reflect on a `wpdb`
+private property that subclassing makes invisible, three read `@@SESSION.sql_mode`, and `Tests_DB_Charset`
+constructs its own `wpdb` and tests mysqli. That leaves 30 reachable, against 107 this morning.
+
+### The one unit that went the wrong way
+
+`post` gained a failure, and it was not a regression. Two of its four are `wp_insert_post` with an
+impossible date, and they had been failing before today's changes; the fourth test in the unit is the
+tie-break one, which the switch fixes.
+
+MySQL's non-strict mode stores `2020-12-41 14:15:27` as the zero date and warns. PostgreSQL answers
+"date/time field value out of range" and refuses the statement, so `wp_insert_post` returned "Could not
+insert post into the database" and the post was never written. Core's test asserts the MySQL behaviour:
+`post_date` keeps the valid date it was given and `post_date_gmt` comes back as `0000-00-00 00:00:00`.
+
+The repair is in the driver and not the translator, which is the point worth keeping. PostgreSQL's error
+quotes the value it refused:
+
+```
+ERROR:  date/time field value out of range: "2020-12-41 14:15:27"
+```
+
+So the driver replaces that literal and retries. Only a value PostgreSQL has already rejected as a date is
+touched, which means a post title that reads like an impossible date is left alone — and a text column
+cannot raise this error at all. Rewriting date-shaped literals in the translator would have had no such
+guarantee.
+
+The probe, before and after:
+
+```
+MariaDB      return=4         post_date='2020-12-28 11:26:35'  post_date_gmt='0000-00-00 00:00:00'
+PostgreSQL   WP_Error         date/time field value out of range: "2020-12-41 14:15:27"
+PostgreSQL   return=4         post_date='2020-12-28 11:26:35'  post_date_gmt='0000-00-00 00:00:00'
+```
