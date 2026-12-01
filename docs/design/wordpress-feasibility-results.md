@@ -1442,3 +1442,63 @@ one dispatch a request is the floor rather than the typical case. A plugin that 
 served, Contact Form 7 with its 155 forwarded functions, is the next specimen. The globals are copied one
 way at the handshake, so a plugin that writes a global the host should see is unhandled and undetected. And
 everything here is one request at a time.
+
+### I3 against a plugin that works on the page
+
+Classic Editor and Duplicate Post are admin plugins, so one dispatch a request was the floor rather than
+the case. Contact Form 7 renders a form on the page and registers REST routes, and it has 147 functions to
+forward against their 46 and 57. Running the same gate against it produced the numbers I wanted and three
+more faults, each of which only appears when the thing is built.
+
+| | classic-editor | duplicate-post | contact-form-7 |
+|---|---|---|---|
+| functions forwarded | 46 | 57 | 147, of which 33 pure |
+| hook registrations proxied | 1 | 1 | 19 |
+| dispatches out, per request | 1 | 1 | 67 to 125 |
+| calls back in, per request | 6 | 21 | 178 to 312 |
+| cost of the crossings | 1.5 ms | 5.2 ms | 27 to 40 ms |
+| page time, in process | 0.697 s | 0.692 s | 0.685 s |
+| page time, quarantined | 0.698 s | 0.688 s | 0.727 s |
+| oracle | passes | passes | **two failures** |
+| pages | identical but timestamps | identical but timestamps | **156 bytes different** |
+
+Over 53 requests of the Contact Form 7 run: 35,805 dispatches out and 43,978 calls back, at about 0.09
+milliseconds a crossing. That is a real cost this time: 40 milliseconds against a noise floor of 20, so
+roughly six percent of a page that is already slow.
+
+**And the run is not correct, so that cost is an overestimate.** The inline configuration Contact Form 7
+emits appears twice in the quarantined page, and the `cached` key it normally carries is missing. A
+callback is running more than once.
+
+**The four faults, in the order they appeared.**
+
+*A long-lived worker carries plugin state between requests.* The first request reported one hook
+registration and the second five. Fixed by loading the plugin in a parent and forking per connection,
+which also pays the 1.63 second load once.
+
+*The plugin reads WordPress globals, and a guest has no symbol table of WordPress's.* Classic Editor
+compares `$wp_version` before registering anything, got null, and registered the wrong hooks. Fixed by
+scanning the globals each plugin reads and carrying them at the handshake: six for Classic Editor, nine for
+Duplicate Post, five for Contact Form 7.
+
+*The protocol must be re-entrant in both directions.* WordPress's dispatch is re-entrant: a plugin's
+callback fires a hook, the host runs everyone listening, and one of those is another callback of the same
+plugin, which arrives at the guest while its own call is still outstanding. A request-and-answer protocol
+deadlocks there, and did: every page stalled for exactly the five-second socket timeout whatever the
+crossing count, which is why the first Contact Form 7 run showed fifteen seconds a page. Fixed by having
+the guest serve dispatches while it waits.
+
+*Re-entrancy then needs identity on the dispatch, which it does not yet have.* The guard that stops a loop
+keys on the hook's name, so a callback reached twice by two different routes runs twice. That is the
+duplicated inline configuration, and it is unfixed. The guard needs to name the dispatch, not the hook.
+
+*And the host needs the guest's constants when it serves on the guest's behalf.* `register_block_type`
+threw `Undefined constant "WPCF7_VERSION"` in the host, because the plugin defines that constant and the
+plugin is not loaded there. The dependency is not one-way: the host executing a function for the guest can
+need things that exist only in the guest. Unfixed.
+
+**What this adds up to.** Quarantine is buildable and the cost for a plugin that does front-end work is
+about six percent of page time at this framing, with an order of magnitude of slack in the framing itself.
+Correctness is not there: two of five faults are open, and both are in the protocol rather than in the
+idea. The arithmetic of I8 and I9 predicted none of the five, which is the argument for building a thing
+before costing it.

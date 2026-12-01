@@ -14,7 +14,7 @@ ini_set( 'display_errors', 'stderr' );
 final class Bed_Guest {
     public static $sock = null;
     public static $hooks = [];          // hook => priority => [callbacks]
-    public static $calls = 0, $pure_calls = 0, $hook_runs = 0, $failed = 0;
+    public static $calls = 0, $pure_calls = 0, $hook_runs = 0, $failed = 0, $nested = 0;
     public static $current = [];        // hooks being dispatched, to keep a loop from forming
 
     public static function log( $m ) { fwrite( STDERR, "guest: $m\n" ); }
@@ -30,16 +30,36 @@ final class Bed_Guest {
         return json_decode( $line, true );
     }
 
-    /** A WordPress function the shim does not implement: ask the host. */
+    /**
+     * A WordPress function the shim does not implement: ask the host. While waiting for the answer the
+     * guest must keep serving, because WordPress's dispatch is re-entrant. The plugin's callback fires a
+     * hook, the host runs everyone listening on it, and one of those listeners is another of this plugin's
+     * callbacks, which arrives here as a dispatch while this call is still outstanding. A plain
+     * request-and-answer protocol deadlocks there, and it did: every page stalled for exactly the socket
+     * timeout of fifteen seconds, whatever the crossing count.
+     */
     public static function call( string $fn, array $args, string $kind = 'state' ) {
         self::$calls++;
         if ( $kind === 'pure' ) self::$pure_calls++;
         $payload = @base64_encode( @serialize( $args ) );
         if ( $payload === false ) { self::$failed++; return null; }
         self::send( [ 't' => 'call', 'fn' => $fn, 'args' => $payload, 'skip' => array_keys( self::$current ) ] );
-        $r = self::recv();
-        if ( ! is_array( $r ) || ( $r['t'] ?? '' ) !== 'ret' ) { self::$failed++; return null; }
-        return $r['v'] === null ? null : @unserialize( base64_decode( $r['v'] ) );
+        while ( true ) {
+            $r = self::recv();
+            if ( ! is_array( $r ) ) { self::$failed++; return null; }
+            if ( ( $r['t'] ?? '' ) === 'ret' ) {
+                return $r['v'] === null ? null : @unserialize( base64_decode( $r['v'] ) );
+            }
+            if ( ( $r['t'] ?? '' ) === 'hook' ) {
+                self::$nested++;
+                $a = @unserialize( base64_decode( $r['args'] ) );
+                $v = self::dispatch( $r['hook'], is_array( $a ) ? $a : [ $a ] );
+                self::send( [ 't' => 'ret', 'v' => base64_encode( @serialize( $v ) ) ] );
+                continue;
+            }
+            self::$failed++;
+            return null;
+        }
     }
 
     /** Run this plugin's own callbacks for a hook the host dispatched. */
@@ -161,7 +181,8 @@ while ( true ) {
             case 'stats':
                 Bed_Guest::send( [ 't' => 'ret', 'v' => base64_encode( serialize( [
                     'calls' => Bed_Guest::$calls, 'pure' => Bed_Guest::$pure_calls,
-                    'hook_runs' => Bed_Guest::$hook_runs, 'failed' => Bed_Guest::$failed ] ) ) ] );
+                    'hook_runs' => Bed_Guest::$hook_runs, 'failed' => Bed_Guest::$failed,
+                    'nested' => Bed_Guest::$nested ] ) ) ] );
                 break;
             case 'bye': break 2;
         }

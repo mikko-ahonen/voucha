@@ -14,6 +14,7 @@ defined( 'ABSPATH' ) || exit;
 
 final class Bed_Quarantine {
     public static $slug = '';
+    public static $main = '';        // the plugin's entry file, which is not always <slug>.php
     public static $sock = null;
     public static $dispatches = 0, $calls_in = 0, $failed = 0;
     public static $us_dispatch = 0.0, $us_calls = 0.0;
@@ -32,7 +33,7 @@ final class Bed_Quarantine {
         $path = self::sockpath();
         for ( $attempt = 0; $attempt < 2; $attempt++ ) {
             $s = @stream_socket_client( "unix://$path", $errno, $errstr, 2 );
-            if ( $s ) { stream_set_timeout( $s, 15 ); self::$sock = $s; return true; }
+            if ( $s ) { stream_set_timeout( $s, 5 ); self::$sock = $s; return true; }
             if ( $attempt === 0 ) {
                 @unlink( $path );
                 $php = getenv( 'BED_Q_PHP' ) ?: PHP_BINARY;
@@ -59,7 +60,13 @@ final class Bed_Quarantine {
     private static function pump() {
         while ( true ) {
             $line = fgets( self::$sock );
-            if ( $line === false ) { self::$failed++; return null; }
+            if ( $line === false ) {
+                self::$failed++;
+                $info = stream_get_meta_data( self::$sock );
+                self::log( ! empty( $info['timed_out'] ) ? 'the worker stopped answering: the protocol stalled'
+                                                         : 'the worker closed the connection' );
+                return null;
+            }
             $m = json_decode( $line, true );
             if ( ! is_array( $m ) ) { self::$failed++; return null; }
             if ( ( $m['t'] ?? '' ) === 'ret' ) {
@@ -136,7 +143,14 @@ final class Bed_Quarantine {
                 $globals[ $name ] = $ser === false ? null : base64_encode( $ser );
             }
         }
-        self::send( [ 't' => 'load', 'main' => self::$slug . '.php', 'globals' => $globals, 'constants' => [
+        if ( ! self::$main ) {
+            $active = (array) get_option( 'active_plugins', [] );
+            foreach ( $active as $p ) {
+                if ( str_starts_with( (string) $p, self::$slug . '/' ) ) { self::$main = basename( (string) $p ); break; }
+            }
+        }
+        if ( ! self::$main ) { self::log( 'cannot find the entry file of ' . self::$slug ); return; }
+        self::send( [ 't' => 'load', 'main' => self::$main, 'globals' => $globals, 'constants' => [
             'ABSPATH' => ABSPATH, 'WP_CONTENT_DIR' => WP_CONTENT_DIR, 'WPINC' => WPINC,
             'WP_PLUGIN_DIR' => WP_CONTENT_DIR . '/plugins', 'WP_DEBUG' => (bool) WP_DEBUG,
         ] ] );
@@ -148,15 +162,22 @@ final class Bed_Quarantine {
                 return Bed_Quarantine::proxy( $hook, $args );
             }, $prio, $n );
         }
-        self::log( sprintf( 'quarantined %s: %d hook registrations proxied', self::$slug, count( $hooks ) ) );
+        self::log( sprintf( 'quarantined %s (%s): %d hook registrations proxied', self::$slug, self::$main, count( $hooks ) ) );
     }
 }
 
-// WordPress must not load the plugin in this process
+// WordPress must not load the plugin in this process. The same list names its entry file, which is where
+// that name has to come from: Contact Form 7's slug is contact-form-7 and its file is
+// wp-contact-form-7.php, so assuming one from the other loads nothing and says nothing about why.
 add_filter( 'option_active_plugins', function ( $plugins ) {
     $slug = (string) getenv( 'BED_QUARANTINE' );
     if ( ! $slug || ! is_array( $plugins ) ) return $plugins;
-    return array_values( array_filter( $plugins, fn( $p ) => ! str_starts_with( (string) $p, $slug . '/' ) ) );
+    $keep = [];
+    foreach ( $plugins as $p ) {
+        if ( str_starts_with( (string) $p, $slug . '/' ) ) { Bed_Quarantine::$main = basename( (string) $p ); continue; }
+        $keep[] = $p;
+    }
+    return $keep;
 }, 1 );
 
 add_action( 'muplugins_loaded', [ 'Bed_Quarantine', 'start' ], 1 );
