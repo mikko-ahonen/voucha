@@ -241,6 +241,7 @@ class Bed_PG_Translator {
                              '$1::text ', $out );
         $out = self::text_arithmetic( $out, $res );
         $out = self::date_arithmetic( $out, $res );
+        $out = self::distinct_with_group_by( $out, $res );
         if ( self::$repair_group_by ) $out = self::group_by_select( $out, $res );
         if ( self::$tiebreak ) $out = self::order_tiebreak( $out, $res );
         $out = self::alias_case( $out );
@@ -1231,6 +1232,42 @@ class Bed_PG_Translator {
 
 
     /**
+     * Drop a DISTINCT that a GROUP BY has already made redundant.
+     *
+     * WordPress writes both: get_terms() asks for SELECT DISTINCT over a grouped, aggregated query.
+     * MySQL takes it. PostgreSQL takes it too, but then requires every ORDER BY expression to appear in
+     * the select list, which the GROUP BY repair's min() wrappers do not -- so the two rules cannot both
+     * be satisfied without nesting, and nesting is what broke.
+     *
+     * Where every grouping term appears in the select list, the grouped rows are already unique and the
+     * DISTINCT asks for nothing. That is a proof, not a guess, and it is the case WordPress produces:
+     * GROUP BY t.term_id with t.term_id selected. Anything else is left alone.
+     */
+    private static function distinct_with_group_by( string $pg, array &$res ): string {
+        if ( ! preg_match( '/^(\s*SELECT\s+)DISTINCT\s+/i', $pg, $dm ) ) return $pg;
+        $gb = self::top_level( $pg, 'GROUP' );
+        if ( $gb === false ) return $pg;
+        $gend = strlen( $pg );
+        foreach ( [ 'HAVING', 'ORDER', 'LIMIT', 'OFFSET', 'WINDOW' ] as $kw ) {
+            $at = self::top_level( $pg, $kw, $gb );
+            if ( $at !== false && $at < $gend ) $gend = $at;
+        }
+        $terms = substr( $pg, $gb, $gend - $gb );
+        if ( ! preg_match( '/^\s*GROUP\s+BY\s+/i', $terms, $gm ) ) return $pg;
+        $select_end = self::top_level( $pg, 'FROM' );
+        if ( $select_end === false || $select_end < strlen( $dm[0] ) ) return $pg;
+        $list = substr( $pg, strlen( $dm[0] ), $select_end - strlen( $dm[0] ) );
+        foreach ( self::split_commas( substr( $terms, strlen( $gm[0] ) ) ) as $g ) {
+            $g = trim( $g );
+            if ( $g === '' ) continue;
+            // The grouping term has to appear in the select list as written, qualifier and all.
+            if ( ! preg_match( '/(?<![\w$.])' . preg_quote( $g, '/' ) . '(?![\w$])/i', $list ) ) return $pg;
+        }
+        $res['DISTINCT dropped: the grouping already makes the rows unique'] = 1;
+        return $dm[1] . substr( $pg, strlen( $dm[0] ) );
+    }
+
+    /**
      * A grouped query that selects a column the grouping does not name. MySQL returns the value from one
      * row of the group, chosen by nothing in particular; PostgreSQL refuses the query. The column is
      * aggregated with min(), which is one row of the group and is at least the same row for the same data.
@@ -2135,6 +2172,16 @@ class Bed_PG_Translator {
      * sort columns, the outer selects the original list and sorts.
      */
     private static function wrap_distinct_order_by( string $pg, array $toks, array &$res ): string {
+        // Not when the statement groups. The wrap puts the sort expression in an inner select list and
+        // moves the ORDER BY outside, and the GROUP BY repair that runs later reads only the outermost
+        // SELECT -- so the inner one kept its ungrouped columns and PostgreSQL refused the whole thing:
+        // "column tt.term_taxonomy_id must appear in the GROUP BY clause". One statement failing that way
+        // made wp_get_object_terms return nothing and took two of the term unit's tests with it.
+        //
+        // A grouped query needs no wrap anyway. distinct_with_group_by() drops the DISTINCT where the
+        // grouping already proves the rows unique, and group_by_order() aggregates the sort expression in
+        // place, which is what the wrap was for.
+        if ( self::top_level( $pg, 'GROUP' ) !== false ) return $pg;
         $names = array_map( fn( $t ) => $t->get_name(), $toks );
         if ( ( $names[0] ?? '' ) !== 'SELECT_SYMBOL' ) return $pg;
         $hasDistinct = ( $names[1] ?? '' ) === 'DISTINCT_SYMBOL';

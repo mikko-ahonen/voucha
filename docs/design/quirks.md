@@ -56,6 +56,12 @@ returns `t` and `f`, which satisfy neither. Converted in `Bed_PG_DB::bool_fields
 **An integer stands for a truth value.** `WHERE post_type = 'post' AND 0` is valid MySQL. PostgreSQL
 requires a boolean. Handled in `boolean_operand`.
 
+**DISTINCT and GROUP BY together are accepted.** `get_terms()` writes both. PostgreSQL accepts them too,
+but then requires every ORDER BY expression to appear in the select list, which the aggregates a GROUP BY
+repair introduces do not. Where every grouping term appears in the select list the grouped rows are already
+unique and the DISTINCT asks for nothing, so it is dropped -- a proof rather than a guess, and the case
+WordPress produces.
+
 **GROUP BY is loose.** A column in the select list or the ORDER BY that the grouping does not name takes
 its value from one row of the group, chosen by the engine. PostgreSQL refuses the query. Repaired by
 `group_by_select` and `group_by_order`, which wrap the ungrouped column in `min()`.

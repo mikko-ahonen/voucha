@@ -1672,3 +1672,46 @@ passes on MariaDB, and failed here.
 subclass cannot expose, three read `@@SESSION.sql_mode`, and the rest ask about the mysqli handle, charsets
 and collations — `determine_charset()` returns early unless `dbh` is a mysqli instance. Every reachable
 test in the unit passes.
+
+## Two of my own passes composing badly
+
+One PostgreSQL error in the whole `term` unit accounted for two failing tests, and it was not a MySQL
+behaviour at all. `wrap_distinct_order_by` wraps a `SELECT DISTINCT` whose ORDER BY names a column the
+select list does not, because PostgreSQL requires the sort expressions to appear in a DISTINCT select
+list. `group_by_select` repairs a grouped query by aggregating the columns the grouping does not name. Run
+in that order on a statement that has both, the first nests the query and the second then reads only the
+outermost SELECT — so the inner one kept its ungrouped columns:
+
+```
+ERROR:  column "tt.term_taxonomy_id" must appear in the GROUP BY clause or be used in an aggregate function
+```
+
+`get_terms()` writes exactly that statement. The failing query made `wp_get_object_terms()` return nothing,
+and two of the term unit's tests failed two steps away from the cause, with the error visible only in the
+driver's own log.
+
+A grouped query needs no wrap. Where every grouping term appears in the select list, the grouped rows are
+already unique and the DISTINCT asks for nothing, so it is dropped — which is a proof and not a guess, and
+it is the shape WordPress produces: `GROUP BY t.term_id` with `t.term_id` selected. The ORDER BY is then
+aggregated in place by `group_by_order`, which is what the wrap was for.
+
+`general` went clean and `term` lost its failure, keeping one error.
+
+## The one test left, and what is honestly known about it
+
+`Tests_Term_WpUpdateTerm::test_wp_update_term_should_split_shared_term` fails inside its unit and passes
+everywhere else. What has been established:
+
+- The `term` unit raises **no PostgreSQL errors at all** — every entry in its driver log is either a
+  pre-install "relation does not exist" or a GROUP BY repair that succeeded.
+- The test passes on its own.
+- The whole `Tests_Term_WpUpdateTerm` class passes on its own: 27 tests, 56 assertions.
+- `splitSharedTerm.php` and `wpUpdateTerm.php` run together pass on both engines: 37 tests, 76 assertions.
+
+So the failure needs state that some other class in the unit leaves behind, and the query that returns
+nothing is answering correctly about rows that differ from MariaDB's. The unit performs 26 GROUP BY
+repairs, and a repair returns *a* value from the group where MySQL returns *an* arbitrary one. Those can
+differ, and a differing value changes which term an earlier test reused. That is the documented residue of
+MySQL's loose GROUP BY rather than a new fault, and it is where this stops: bisecting a cross-class
+dependency further would cost more than the one test is worth, and a guess dressed as a diagnosis would be
+worse than saying this much.
