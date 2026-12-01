@@ -532,20 +532,31 @@ class Bed_PG_DB extends Bed_Attribution_DB {
      * Append RETURNING <identity> to an insert, so the statement reports the row it made.
      *
      * Only an INSERT, only a table that has an identity column, and only when the caller has not asked
-     * for something back already. The broker's tag is a trailing comment and RETURNING after a comment is
-     * still part of the statement, so the clause goes at the very end and the tag stays where the capture
-     * expects it.
+     * for something back already. The clause goes before the broker's tag, so the tag stays trailing and
+     * everything that strips it from the end still finds it there.
      */
     private function ask_for_the_identity( string $pg_sql ): string {
         if ( ! preg_match( '/^\s*INSERT\s+INTO\s+"?([\w$]+)"?/i', $pg_sql, $m ) ) return $pg_sql;
         if ( preg_match( '/\bRETURNING\b/i', $pg_sql ) ) return $pg_sql;
-        $col = $this->identity_column( strtolower( $m[1] ) );
+        $col = $this->identity_column( $m[1] );
         if ( ! $col ) return $pg_sql;
-        return rtrim( $pg_sql ) . ' RETURNING "' . $col . '"';
+        // A statement that ends with a semicolon needs it taken off first, or the clause lands after the
+        // end of the statement and PostgreSQL refuses the whole thing. WordPress writes none, but a
+        // plugin writing its own SQL may, and the cost of getting it wrong is the insert, not the id.
+        // The broker's tag is a trailing comment, so the semicolon to look for is the one before it.
+        $tag = '';
+        if ( preg_match( '{\s*/\*\s*bed\s.*?\*/\s*$}s', $pg_sql, $tm ) ) {
+            $tag = $tm[0];
+            $pg_sql = substr( $pg_sql, 0, strlen( $pg_sql ) - strlen( $tag ) );
+        }
+        return rtrim( rtrim( $pg_sql ), ';' ) . ' RETURNING "' . $col . '"' . $tag;
     }
 
     /** The table's identity column, asked of the catalogue once and remembered. */
     private function identity_column( $table ) {
+        // Lower-cased here rather than at each caller, so the two of them cannot disagree and cache the
+        // same table under two keys with different answers. PostgreSQL folds an unquoted name anyway.
+        $table = strtolower( $table );
         if ( array_key_exists( $table, $this->identity ) ) return $this->identity[ $table ];
         $r = @pg_query_params( $this->pg,
             "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' "

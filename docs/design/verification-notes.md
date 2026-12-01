@@ -1503,8 +1503,10 @@ canonical redirect four tests were checking never happened. Nothing errored at a
 INSERT INTO "wptests_posts" (...) VALUES (...) /* bed ... */ RETURNING "id"
 ```
 
-The clause goes after the broker's tag, which is a comment, so the capture still reads the statement it
-expects. Three cases come out right by themselves. A table with no identity gets no `RETURNING` and reports
+The clause goes before the broker's tag, so the tag stays trailing and everything that strips it from the
+end still finds it there. A statement that already ends with a semicolon has it taken off first: WordPress
+writes none, but a plugin writing its own SQL may, and the cost of getting that wrong is the insert rather
+than the id. Three cases come out right by themselves. A table with no identity gets no `RETURNING` and reports
 zero, which is what MySQL reports for a table with no AUTO_INCREMENT — that case alone would have prevented
 this. An `ON CONFLICT DO NOTHING` that skipped the row returns no row and reports zero, as MySQL's
 `INSERT IGNORE` does. A multi-row insert returns one row per insert and the first is taken, as MySQL takes
