@@ -1551,3 +1551,52 @@ One thing that only the engine could have told us: `CAST('not a date' AS DATETIM
 insert of the same value into a `datetime NOT NULL` column stores the zero date. The column's coercion and
 the function do not agree, and the column is the one that matters here. Reading the manual would have given
 the wrong answer.
+
+## Correction: most of what I called structurally unreachable is not
+
+Three of the measurements above report a figure for the part of the gap that "cannot close from here", and
+put it at 67 or 68 — `db.php` plus `db`, on the grounds that those units test `wpdb` and MySQL rather than
+the data path. That figure is wrong. It was arrived at by reading those two units once, early, and then
+carried forward without being re-read while everything around it changed.
+
+Counting the tests rather than the units, with the tie-break on and the day's fixes in, 73 separate the two
+engines. Of that, 22 is unreachable by any driver:
+
+- **13** reach for a `wpdb` private property by reflection, which a subclass cannot see:
+  `test_prepare_should_respect_the_allow_unsafe_unquoted_parameters_property` over twelve data sets, and
+  `test_wpdb_supposedly_protected_properties`. The SQLite integration plugin fails these too.
+- **9** assert MySQL the product: `@@SESSION.sql_mode` three times, the mysqli handle three times
+  (`test_mysqli_flush_sync`, `test_close`, `test_get_col_info`), and charsets and collations three times.
+
+The other 51 are ordinary findings. Thirty of them are one class, `Tests_DB_dbDelta` — not
+`Tests_DB_Charset`, which is a single test and which the earlier notes named instead.
+
+### dbDelta reads the catalogue as text, and ours does not spell things MySQL's way
+
+This is the most consequential item left, because `dbDelta` is how every plugin upgrades its tables. It
+compares the schema a caller declares against `SHOW FULL COLUMNS` and `SHOW INDEX`, by string, and acts on
+any difference. The test says what it decided:
+
+```
+'Changed type of wptests_dbdelta_test.id from bigint to bigint(20)'
+'Changed type of wptests_dbdelta_test.column_1 from character varying(255) to varchar(255)'
+'Added index wptests_dbdelta_test PRIMARY KEY  (`id`)'
+```
+
+Four differences, each measured:
+
+| | MariaDB | the driver |
+|---|---|---|
+| column type | `bigint(20)`, `varchar(255)` | `bigint`, `character varying(255)` |
+| `Key_name` of a primary key | `PRIMARY` | `wp_posts_pkey` |
+| `Column_name` | `ID` | `id` |
+| `Sub_part` | `191` | NULL |
+
+So dbDelta concludes the schema changed and issues ALTER statements — every time it runs, for every
+plugin, forever. A test failure is how this showed up, but it is a live fault: a plugin's activation and
+upgrade path would rewrite its own tables on every admin page load.
+
+It is the same family as the column-length fault. `wpdb`'s callers read the catalogue to decide what to do,
+so the catalogue answers have to be the ones MySQL gives, not the ones PostgreSQL has. The column-length
+fix already records a declared type in a comment on the column; the type text wants the same treatment
+generalised to every column, and the index answers want the same for a prefix length.
