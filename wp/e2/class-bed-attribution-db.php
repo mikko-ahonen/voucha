@@ -95,7 +95,7 @@ class Bed_Attribution_DB extends wpdb {
         // The status WordPress settled on. Rule 7 commits below 400 and rolls back at or above it, so it
         // needs the status the request actually sent and not whatever the SAPI reports at shutdown.
         add_filter( 'status_header', function ( $header, $code ) { self::$status = (int) $code; return $header; }, 10, 2 );
-        if ( ! self::span_mode() ) return;
+        if ( ! self::span_mode() || getenv( 'BED_STREAM' ) ) return;
         // WordPress flushes every output buffer at shutdown priority 1, before the span has decided
         // whether it is committing. A span that rolls back then has no way left to tell the client,
         // because the page and the headers have already gone. With a span open the broker owns the
@@ -126,7 +126,10 @@ class Bed_Attribution_DB extends wpdb {
             // the span must roll back, and by then WordPress has long since settled on a status and a
             // page. Without a buffer to discard there is no way left to tell the client, and a client
             // told 200 over a rollback has been given the one answer that is never true.
-            if ( ! headers_sent() && self::$ob_level === 0 && php_sapi_name() !== 'cli' ) {
+            // BED_STREAM gives the answer back its streaming, and gives up the ability to correct it:
+            // a span that rolls back then cannot change a status the client already has. It exists so the
+            // cost of holding the answer can be measured against not holding it.
+            if ( ! getenv( 'BED_STREAM' ) && ! headers_sent() && self::$ob_level === 0 && php_sapi_name() !== 'cli' ) {
                 ob_start();
                 self::$ob_level = ob_get_level();
             }
@@ -181,7 +184,8 @@ class Bed_Attribution_DB extends wpdb {
         $fatal = $fatal && in_array( $fatal['type'], [ E_ERROR, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR, E_RECOVERABLE_ERROR ], true );
         $ok = ! self::$span_failed && ( $status === false || $status === null || $status < 400 ) && ! $fatal;
         $wpdb->raw( $ok ? 'COMMIT' : 'ROLLBACK' );
-        self::note( ( $ok ? 'span committed' : 'span rolled back' ) . ' at request end, status ' . var_export( $status, true ) . ', levels closed ' . count( self::$levels ) );
+        self::note( ( $ok ? 'span committed' : 'span rolled back' ) . ' at request end, status ' . var_export( $status, true ) . ', levels closed ' . count( self::$levels )
+            . ', peak memory ' . round( memory_get_peak_usage( true ) / 1048576, 1 ) . ' MB' );
         self::$levels = [];
         $ok ? self::release_answer() : self::answer_honestly( $status );
         if ( ! $ok && function_exists( 'wp_cache_flush_runtime' ) ) { wp_cache_flush_runtime(); }   // E7: no value from a rolled-back write survives

@@ -452,6 +452,35 @@ The wiring for that had to move. It was written into `wp/e2/db.php`, and WordPre
 is simply absent on the other. It now lives in `Bed_Attribution_DB::wire()`, called from the first
 statement, where both drivers inherit it.
 
+### What holding the answer costs
+
+Rule 7 cannot decide until the request ends, so the broker holds the response until then. The price is that
+nothing streams. Three configurations over the same three pages, fifteen samples each, medians with the
+spread, from `wp/s8/answer-cost.py`:
+
+| | `/` 64 KB | `/wp-json/` 1.5 MB | a REST write, 0 KB |
+|---|---|---|---|
+| no span, first byte / total | 1267 / 1321 | 1061 / 1110 | 983 / 1031 |
+| span, streaming | 1254 / 1318 | 1051 / 1112 | 983 / 1038 |
+| span, held | 1321 / 1322 | 1122 / 1125 | 1031 / 1032 |
+
+Spread is ±11 to ±45 ms, except one held `/` run at ±253 ms.
+
+Total time does not change: +4, +13 and −6 ms between streaming and held, all inside the spread. What
+changes is where the time sits. A streaming request spends 48 to 64 ms after its first byte, and holding the
+answer moves that in front of the first byte: the gap collapses to 1 to 3 ms and time to first byte rises by
+the same 48 to 71 ms. That trailing gap is not the body going out — a 0 KB response has it too. It is
+WordPress's shutdown actions and the span's own commit, which a streaming request overlaps with delivery and
+a held one does not.
+
+The cost does not scale with the response. 1.5 MB costs the same as nothing, so this is not a copy. Peak
+memory is unchanged either way, 90 to 132 MB on these pages, because WordPress has already built the whole
+response in memory before any of it is written.
+
+`BED_STREAM=1` gives the streaming back and gives up the correction: a span that rolls back then cannot
+change a status the client already holds. It exists so this comparison can be made, not as a setting a
+site should want.
+
 ### Where it stands
 
 Ten deliberate deadlocks: nine spans roll back, nine requests answer 500 with a body that says the work was

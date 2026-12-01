@@ -79,7 +79,22 @@ printf '  %-22s %s\n' "errors:" "$(grep -c PGERROR $LOG 2>/dev/null || echo 0)"
 grep PGERROR $LOG 2>/dev/null | awk -F'\t' '{print $2}' | sed 's/ERROR:  //' | cut -c1-70 \
   | sort | uniq -c | sort -rn | head -8 | sed 's/^/    /'
 
-echo "=== 7. the same two questions on MariaDB, for contrast ==="
+echo "=== 7. what holding the answer costs ==="
+# The broker keeps the response in a buffer while a span is open, because rule 7 cannot decide the answer
+# until the request ends. Nothing streams while it does that, so the cost belongs in the gate.
+answer_cost() {   # $1 = label, rest = the broker's own switches, so this one can turn them off
+  local label="$1"; shift
+  bash /src/wp/bed/serve.sh stop > /dev/null; sleep 1
+  env "$@" BED_WORKERS=$WORKERS BED_PG=1 BED_PG_SCHEMA=$B/run/pg-schema.json \
+    BED_SDI=$B/sqlite-di/sqlite-database-integration BED_RULES_LOG=$RULES \
+    bash /src/wp/bed/serve.sh start > /dev/null
+  python3 /src/wp/s8/answer-cost.py "$label"
+}
+answer_cost "no span"         BED_X=1
+answer_cost "span, streaming" BED_RULES=1 BED_SPAN=1 BED_STREAM=1
+answer_cost "span, held"      BED_RULES=1 BED_SPAN=1
+
+echo "=== 8. the same two questions on MariaDB, for contrast ==="
 bash /src/wp/bed/serve.sh stop > /dev/null; sleep 1
 bash /src/wp/bed/dropin.sh use mysql > /dev/null
 rm -f $OUT/rules-my.log
