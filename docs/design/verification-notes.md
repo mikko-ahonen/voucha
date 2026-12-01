@@ -829,3 +829,41 @@ About two hours of wall clock for both engines. It found a defect the eight stag
 oracle and the recorded oracle had all passed over, and it drew a map of the remaining work that no
 instrument here could have drawn: `query` and `canonical` are seams, `rest-api` matters because the Store
 API runs on it, and 64 units are already clean.
+
+## The two faults fixed, and what the numbers did
+
+**An identifier that arrives with the row.** MySQL's `AUTO_INCREMENT` moves past a value supplied with the
+insert; PostgreSQL's `IDENTITY` does not. WordPress's installer writes
+`INSERT INTO wptests_terms (term_id, name, slug, term_group) VALUES (1, ...)`, so the next ordinary insert
+asked the sequence, was given 1, and collided with that row. `wp/e6/load-pg.py` has always run a `setval`
+per such column after copying a site, which is why a migrated site works and why nothing here had caught
+it: the fault only shows for rows WordPress inserts itself. The driver now runs the same correction, and
+only for an insert that names the identity column, so the ordinary insert costs nothing. After a fresh
+install an insert into the terms table is given 2.
+
+**An integer where a truth value belongs.** `WP_Query` writes `AND 0` to mean a query can match nothing.
+MySQL reads 0 as false; PostgreSQL refuses with `argument of AND must be type boolean`. Each statement in
+the span has its own savepoint, so the refusal was contained and the page carried on with a result it never
+received. Only a bare 0 or 1 standing alone as an operand of `AND` or `OR` is rewritten.
+
+What the suite says after both. `canonical` loses its duplicate key and stays at 86 failures of 1,048, so
+the sequence fault was worth 2 of its 88. `query` moves from 3 errors and 83 failures to 2 and 90: the
+boolean error is gone and the tests reach a fault further on. Its log names that fault precisely, and it is
+a family rather than a case: `function second(timestamp) does not exist`, `function week(...)`,
+`function date_format(...)`, `type "signed" does not exist` for `CAST(x AS SIGNED)`, and `REGEXP` again.
+The audit's list of handled constructs claims YEAR, MONTH, DAY, HOUR and MINUTE; SECOND is absent from both
+the list and the translator.
+
+A rise in S3's error count, 38 to 44, is not from either fix. The boolean rule never fired in that run, and
+the extra six are all one statement: Akismet's duplicate-comment check comparing `comment_approved`, which
+WordPress declares as a varchar, to the integer 1. MySQL coerces and PostgreSQL will not. It appears more
+often because the write oracle posted comments as "Bed Oracle" earlier today, so this is data we added
+exercising a gap that was already there. `varchar = integer` belongs with the date functions on the next
+list, and it is the same family as the `numeric_empty` and `text_arithmetic` rules already in the
+translator.
+
+Two logs were lying, and both the same way. The driver's error log left PostgreSQL's `DETAIL` line after a
+newline, so one record became two lines and a duplicate-key error read as having no statement attached. And
+the harness never truncated that log between runs, so removing an error looked like changing nothing
+because the old error was still in the file. The capture had the identical fault with tabs. Every separator
+is now neutralised in every field.
