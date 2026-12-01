@@ -1,0 +1,334 @@
+# Quirks: what MySQL, WordPress and PostgreSQL actually do
+
+Every entry here cost time to find. Most were found by running something somebody else wrote — WordPress
+core's test suite, a recorded oracle against the bed, a plugin doing its ordinary work — and not by reading
+code. They are collected here because the same quirk bites twice: once in the translator and again in the
+broker, or once on the bed and again in the laboratory.
+
+Each entry says what the software does, why it matters, and where this project deals with it. The
+measurements and the story of how each was found are in `verification-notes.md`; this file is the index.
+
+A note on naming. "MySQL" below means the behaviour of MySQL and MariaDB together, which agree on
+everything here. Where they differ, the entry says which.
+
+## MySQL and MariaDB
+
+**An UPDATE reports the rows it changed, not the rows it matched.** Setting a column to the value it
+already holds counts nothing, because the client library does not ask for `CLIENT_FOUND_ROWS`.
+PostgreSQL's count is rows matched. WordPress branches on the number, so this is not cosmetic: see
+`update_option` below. Handled in `Bed_PG_Translator::update_changed_rows`.
+
+**The zero date is a value.** `0000-00-00 00:00:00` is what MySQL stores for an unset date, and
+WordPress's schema uses it as the default for `post_date_gmt` and six other columns. PostgreSQL cannot
+hold it. It is stored as `0001-01-01` and read back as the zero date, in `Bed_PG_DB::date_fields`, because
+xmlrpc compares a date against the zero string and a plugin writes the string back.
+
+**A NOT NULL column with no default gets one anyway.** In the non-strict mode WordPress runs in, MySQL
+behaves as if a NOT NULL integer defaulted to 0, a string to the empty string, and a date to the zero
+date. An INSERT that omits the column succeeds. So does one that sends NULL. Declared at CREATE TABLE
+time by `not_null_defaults`, and repaired per statement by `null_to_implicit_default`.
+
+**A value too long is truncated, not refused.** MySQL in non-strict mode writes the first 255 bytes and
+warns. PostgreSQL answers "value too long for type character varying(20)" and the statement fails.
+
+**Identifier case does not matter, and the result keeps the case the statement wrote.** `SELECT ID FROM
+wp_posts` and `SELECT id FROM WP_POSTS` are the same query, and the first returns a column named `ID`.
+PostgreSQL folds an unquoted identifier to lower case. WordPress reads result rows by name, so the case
+has to be put back: `Bed_PG_DB::case_map`.
+
+**There is no boolean type, and the operators return strings.** `1 = 1` is the string `'1'`. WordPress
+compares the result with `==` against `1` and with `===` against `'1'` in different places. PostgreSQL
+returns `t` and `f`, which satisfy neither. Converted in `Bed_PG_DB::bool_fields`.
+
+**An integer stands for a truth value.** `WHERE post_type = 'post' AND 0` is valid MySQL. PostgreSQL
+requires a boolean. Handled in `boolean_operand`.
+
+**GROUP BY is loose.** A column in the select list or the ORDER BY that the grouping does not name takes
+its value from one row of the group, chosen by the engine. PostgreSQL refuses the query. Repaired by
+`group_by_select` and `group_by_order`, which wrap the ungrouped column in `min()`.
+
+**A select-list alias may be used in HAVING.** `SELECT COUNT(*) AS n ... HAVING n > 1` works in MySQL.
+PostgreSQL evaluates HAVING before the select list exists. `alias_in_having` substitutes the expression.
+
+**A text column is coerced for arithmetic and for aggregates.** `meta_value + 0` is how WordPress sorts a
+meta value numerically, and `SUM(meta_value)` is how a plugin totals one. PostgreSQL answers "function
+sum(character varying) does not exist". The empty string coerces to something zero-ish in MySQL, so the
+cast treats it as null: `NULLIF(meta_value, '')::numeric`. In `text_arithmetic`.
+
+**A text column compared to a number needs opposite treatment in its two forms.** For equality the number
+is quoted, because the column holds digits and a value MySQL coerces to zero — `spam` in
+`comment_approved` — must not stop the statement. For an ordering comparison the column is read as a
+number instead, because `'9' >= '10'` is true lexically and false as arithmetic. Getting this backwards
+would have been worse than leaving it alone. In `text_compared_to_number`.
+
+**ROUND reads a string through a double.** `ROUND('12.345', 2)` is 12.34 in MariaDB and 12.35 as exact
+numeric, because the double nearest 12.345 sits a shade below it. Only a value exactly on the rounding
+digit differs. The exact answer is given, and the difference is recorded as residue rather than emulated.
+
+**FIELD answers 0 for "not found", and 0 sorts first.** It is how WordPress keeps a list of posts in the
+order it asked for. PostgreSQL's `array_position` answers NULL, and NULL sorts last. The translation is
+`COALESCE(array_position(ARRAY[...]::text[], (x)::text), 0)`, and everything is compared as text because
+the array needs one type while FIELD is handed a bigint column and integer literals.
+
+**WEEK takes a mode.** The second argument says which day starts a week and whether a partial first week
+counts. `EXTRACT(WEEK)` is ISO-8601 only, which is MySQL's mode 3. Any other mode is answered with the ISO
+week and recorded, because refusing would refuse a query WordPress uses for archive links.
+
+**MySQL's own two weekday functions disagree with each other.** `WEEKDAY` is 0 for Monday. `DAYOFWEEK` is
+1 for Sunday. PostgreSQL's `DOW` is 0 for Sunday. Each needs its own arithmetic.
+
+**RAND takes a seed and is then repeatable.** PostgreSQL seeds with `setseed()` in a statement of its own
+and has no way to do it inside an expression. The seed is dropped and recorded: `ORDER BY RAND(5)` is
+still random, but not the same random twice.
+
+**REGEXP ignores case for a non-binary collation.** So `~*` is the honest translation, not `~`. A `NOT`
+already emitted has to be taken back, because PostgreSQL spells the negation in the operator.
+
+**CAST(x AS BINARY) asks for a case-sensitive comparison, not for bytes.** WordPress uses it that way.
+Translating it to `bytea` loses every operator the comparison then needs, so it becomes `text` and the
+case sensitivity moves into the operator: `REGEXP BINARY` becomes `~`, and `LIKE BINARY` stays `LIKE`
+rather than becoming `ILIKE`.
+
+**YEAR and its relatives take a string as readily as a date.** WordPress hands them a text column often
+enough that PostgreSQL answered "function pg_catalog.extract(unknown, text) does not exist". The source is
+cast to `::timestamp`, which costs nothing on a column that is already one.
+
+**X'4142' is a binary string.** The columns it is compared against are `bytea` after the load, so
+`decode()` is the translation. A hex literal compared against a text column is recorded as residue.
+
+**A JOIN may carry its condition in the WHERE clause.** PostgreSQL requires `ON`, `USING`, or the word
+`CROSS`. The join becomes a cross join and the WHERE still restricts it.
+
+**INSERT IGNORE means more than "skip a duplicate".** It also turns some other errors into warnings, a
+value too long among them. `ON CONFLICT DO NOTHING` covers the duplicate and nothing else. The duplicate
+is what WordPress and six plugins use it for — Jetpack, MailPoet, WooCommerce, Wordfence, UpdraftPlus and
+Yoast.
+
+**ON DUPLICATE KEY UPDATE means any unique key.** PostgreSQL needs one named. The right one is the unique
+index whose columns the insert actually supplies: a primary key the statement never writes, an identity,
+can never conflict, so choosing it would turn a duplicate into an error. In `conflict_target`.
+
+**DELETE may name several tables before the FROM.** PostgreSQL has no such form. It becomes one
+data-modifying CTE keyed on `ctid`, in `multi_delete`. It was recorded as untranslatable first, which was
+wrong.
+
+**LIMIT takes its arguments the other way round.** `LIMIT a, b` is `LIMIT b OFFSET a`.
+
+**SQL_CALC_FOUND_ROWS and FOUND_ROWS() are a server-side memory.** The count of the preceding query, taken
+without its window. PostgreSQL has no such memory, so the driver keeps it: the count is taken when the
+query runs and handed back when `FOUND_ROWS()` is asked for. The expression that strips the LIMIT has to
+tolerate the broker's trailing tag, which it did not at first — WooCommerce's shop then reported "Showing
+all 16 results" where MySQL said "1-16 of 17", with no error anywhere.
+
+**Ties in an ORDER BY come back in descending primary-key order.** That is InnoDB reading an index
+backwards, not a promise. PostgreSQL returns the order the rows sit in the heap, which after a fresh
+insert is ascending. Core's suite asserts the MySQL order. Reproduced only when
+`BED_PG_TIEBREAK=1`, because it changes what a site shows.
+
+**SET is both a keyword and a column type.** Mapping the type name `SET` to `text` without checking for a
+value list after it corrupted every `ALTER COLUMN ... SET DEFAULT` the translator emitted. The same holds
+for `ENUM`.
+
+**LIKE escaping differs.** A backslash in a pattern means something different to each engine.
+`test_like_query` fails on ten of its data sets for this reason, and the difference is stated rather than
+closed.
+
+**information_schema names its columns in upper case.** A query over it has to keep that case, which is
+why `information_schema` is a separate pass rather than part of the identifier rule.
+
+**All four TEXT types are one PostgreSQL type.** `tinytext` holds 255 bytes, `longtext` four gigabytes,
+and both become `text`, which is unbounded. So a length cannot be recovered from the PostgreSQL schema.
+This matters because WordPress uses the length to raise its own error before the statement runs: see
+`strip_invalid_text_for_column` below.
+
+**There are no transaction-scoped roles.** MySQL has no way to change the acting role for the duration of
+a transaction and put it back. An isolation design that assumed one would not work, which is why the hook
+policy answers the isolation question instead.
+
+## WordPress core
+
+**`wpdb::prepare` leaves a sentinel in the statement, and `wpdb::query` removes it.** Every literal
+percent sign becomes `{sha256}` so that a later `prepare` cannot read it as a placeholder.
+`wpdb::query` puts them back through the `query` filter at priority 0. A driver that overrides the
+execution and never calls `wpdb::query` never reaches that line, and the sentinel goes to the database.
+`DATE_FORMAT(d, '%H.%i')` arrives as `DATE_FORMAT(d, '{hash}H.{hash}i')`, and so does every `LIKE`
+pattern, and so does the permalink structure, which is nothing but percent signs. That one fault accounted
+for 85 of the 88 failures in core's `canonical` unit. Undone in the broker.
+
+**The filter that removes it is registered lazily.** `wpdb::placeholder_escape()` adds it the first time a
+`prepare` builds a placeholder. Statements before that would pass unfiltered, so the broker also calls
+`remove_placeholder_escape` directly.
+
+**`wpdb::query` applies the `query` filter, and an overriding driver skips it.** Plugins rewrite statements
+through that filter, Query Monitor and the debug bar collect them through it, and core's own transient
+tests read them through it. Skipping it made the site quietly different from the one the plugin was written
+for. The broker applies it once now, asking the subclass whether anything downstream will.
+
+**`$wpdb->queries` is filled by `wpdb::log_query` under SAVEQUERIES, not by the driver.** Same cause, same
+shape: a driver that runs the statement itself has to do the bookkeeping `wpdb::query` would have done.
+
+**`update_option` branches on affected rows, and caches its own sanitised value.** It returns false when
+the count is zero, which is how it tells "nothing to do" from "written", and only then leaves the options
+cache alone. With PostgreSQL's matched-row count every no-op write looked like a write, so `update_option`
+put the value it had just sanitised into the cache: an integer, where the database holds a string.
+
+**Callers compare an option with `===`.** `check_comment` tests `'1' === get_option( 'comment_previously_approved' )`
+and falls through to its default answer of true when that is false. So an integer in the cache turned a
+site set to hold comments into one that approved them, with no error and no failing statement anywhere.
+
+**`strip_invalid_text_for_column` is how WordPress raises its own error for a too-long value.**
+`sanitize_option()` and `wp_handle_comment_submission()` call it, and it reads the column's length out of
+`SHOW FULL COLUMNS`. It returns a non-string unchanged and bails when `$wpdb->is_mysql` is false, which is
+why the PostgreSQL driver declares `is_mysql = true`: the checks are the behaviour a plugin was written
+against, and they run before the statement rather than after it fails.
+
+**`is_blog_installed()` runs DESCRIBE over every core table and dies if one exists while the options table
+does not.** So a unit that fails halfway through creating its schema leaves every later install aborting
+before it starts. Two of core's units reported zero tests for an hour and read as a parity that had not
+been earned. The suite harness now drops and recreates the database for each leg.
+
+**There is exactly one `wp-content/db.php` slot.** Two drivers cannot both be wired, so anything added to
+one file is absent from the other. Shared behaviour belongs in `Bed_Attribution_DB`, and twice it did not:
+a rule added to the MySQL driver was simply missing from the PostgreSQL one.
+
+**The drop-in loads before plugins, but `add_filter` already exists.** A code comment here once claimed the
+opposite and used it to justify not registering hooks. The claim was false; the mistake was editing the
+drop-in source without reinstalling it.
+
+**`wp_ob_end_flush_all` runs on shutdown at priority 1.** The broker removes it, because it owns the output
+buffer while a span is open: a request whose writes were all rolled back must not have already sent a 200
+and a page.
+
+**Reflection on a `wpdb` subclass cannot see the parent's private members.** Twelve of core's `db.php`
+tests reach for `$allow_unsafe_unquoted_parameters` by reflection and fail for any subclass, the SQLite
+integration plugin included. Not a data fault, and worth knowing before someone reports it as one.
+
+**Plugins treat `$wpdb->dbh` as a mysqli handle.** The audit lists this for eight of them. Core's own
+`test_get_col_info` calls `mysqli_num_fields()` on it. Code that does this breaks on any non-mysqli driver,
+and that is a finding rather than a fault to fix.
+
+**`db_server_info()` is parsed, not read.** MailPoet hands it to Doctrine, which requires
+major.minor.patch and dies on anything else. The driver answers `8.0.0` and names the real server in the
+broker's status.
+
+**`dbDelta` restates its ADD KEY and ADD PRIMARY KEY.** PostgreSQL will not take either twice, so
+`ADD PRIMARY KEY` is wrapped in a `DO` block that checks `pg_constraint` and `ADD KEY` becomes
+`CREATE INDEX IF NOT EXISTS`.
+
+**Every core table indexes a varchar(255) column with a prefix length.** `KEY meta_key (meta_key(191))`.
+The rule that strips an inline index matched a column list with no nested parentheses, so the prefix
+length's own parentheses defeated it and PostgreSQL read `KEY` as a column of type `meta_key`. WordPress
+installed five of twelve tables and stopped. This is the fault that justified running core's suite at all:
+the bed could not find it, because the bed's tables come from a MySQL dump and `dbDelta`'s CREATE TABLE
+never ran against the translator.
+
+**`redirect_canonical` returns early when the query is a 404.** So an empty page 2 silently stops a
+canonical redirect, and the test sees the original URL rather than a wrong one. Two of core's `canonical`
+tests fail this way on PostgreSQL. The reason page 2 is empty is still open.
+
+**WordPress reads result rows by column name.** A statement that returns two columns of the same name —
+`count_users` builds one — loses the first. The driver reads rows by position and renames the duplicates,
+which is what MySQL's own client does.
+
+**A plugin issues a statement it expects to fail on nearly every request.** `dbDelta` does, and Elementor's
+table check does. Ending the request over one would lose the visitor's cart, which is why a failed
+statement inside a span is contained by a per-statement savepoint rather than ending the span.
+
+## WordPress's test suite, and PHPUnit
+
+**PHPUnit takes one path argument and ignores the rest.** A six-file run looked like six and was one.
+
+**A directory needs `--test-suffix .php`.** PHPUnit looks for `*Test.php` and WordPress names its files
+without that, so a directory passed on its own reports "No tests executed!" and reads as a unit with
+nothing in it. Seventy-two of core's units were counted clean that way.
+
+**A single file passed on the command line must contain a class named after the file.** A directory need
+not. A scratch probe fails with "Class probe-option could not be found" until it is put in a directory of
+its own.
+
+**The suite reinstalls WordPress before each run.** That is what puts the install through the driver, and
+it is why `tests/db.php` found a defect the stage gates had passed over.
+
+**`admin` is dirty on MariaDB itself**: 14 errors and 23 failures with no driver involved. A test that
+fails on both engines says something about the suite or the host, not about the translation. The only
+number that means anything is the difference between the two engines.
+
+**Some tests assert MySQL the product.** `test_set_sql_mode` and two relatives read `@@SESSION.sql_mode`.
+`Tests_DB_Charset` constructs its own `wpdb` and tests mysqli. `test_mysqli_flush_sync`, `test_close`,
+`test_has_cap` and the collation tests ask about charsets and the handle. These cannot pass against
+another database and are stated rather than closed.
+
+**Core's transient tests read statements through the `query` filter**, by adding their own filter, and not
+through `$wpdb->queries`. Filling the one does not satisfy the other.
+
+**The post factory gives every post in a `create_many` the same `post_date`.** Five posts created in one
+second have no order of their own, and the test then asserts the order MySQL happens to return.
+
+## PostgreSQL
+
+**`pg_affected_rows` counts matched rows.** The counterpart of the MySQL entry above.
+
+**A row comparison between a text column and a numeric expression is an error.** "operator does not exist:
+text = numeric". So the UPDATE guard reads both sides as text, which always resolves because every type
+has a text output form.
+
+**`ROW(...) IS DISTINCT FROM ROW(...)` is null-safe.** The UPDATE guard needs that: setting a column to
+NULL that is already NULL is one of the writes MySQL counts as nothing.
+
+**DISTINCT requires every ORDER BY expression in the select list.** A `SELECT DISTINCT` that sorts by a
+column it does not select is wrapped as a subquery, in `wrap_distinct_order_by`.
+
+**An identity column may not also have a default.** "both default and identity specified". The rule that
+declares MySQL's implicit defaults gave one to the identity column and broke the install; it now excludes
+`GENERATED`, `IDENTITY`, `SERIAL` and `AUTO_INCREMENT`. The clause also has to be stripped before an
+`ALTER COLUMN` is parsed, because it contains the word DEFAULT.
+
+**A sequence does not advance when an insert supplies the identifier.** MySQL moves an AUTO_INCREMENT past
+a value that arrives with the row; PostgreSQL leaves the sequence where it was, and the next insert
+collides. `advance_identity` calls `setval` after an insert that names the identity column.
+
+**A failed statement poisons the transaction.** Everything after it fails with "current transaction is
+aborted" until a rollback. Each statement runs behind a savepoint named `bed_stmt` so a failure undoes
+itself. The guard was at first conditioned on the broker's own span, which meant no other transaction was
+protected; `in_transaction()` now reads `pg_transaction_status` and covers any open transaction, INTRANS
+or INERROR.
+
+**A type modifier must be a simple constant.** The GROUP BY repair wrapped the `10` inside
+`DECIMAL(10, 2)` as `max(10)` and PostgreSQL answered "type modifiers must be simple constants". A numeric
+literal is now left alone.
+
+**Error text carries newlines.** PostgreSQL puts `DETAIL:` on its own line, which split one record of the
+driver's error log across two and left a duplicate-key error reading as having no statement at all. Every
+separator is flattened in every field now, tabs included.
+
+**The escaper throws on two values MySQL accepts**: a NUL byte, which a text column cannot hold, and a byte
+sequence that is not valid UTF-8.
+
+**HashAggregate returns DISTINCT rows in hash order.** MySQL returns them in the order it first saw them,
+out of its temporary table. A DISTINCT with no ORDER BY therefore differs, and there is no key to break the
+tie with, because the statement never asked for an order.
+
+## Plugins
+
+**Elementor runs a bare `CREATE TABLE` that MySQL also errors on.** Twenty-five of the PostgreSQL errors in
+the S3 gate are this one statement. It is parity, not a fault, and counting it as a fault once made the
+gate look worse than it was.
+
+**Akismet compares `comment_approved` to an integer.** Eight statements in the gate, and the reason the
+text-compared-to-number rule has to quote the number for equality rather than cast the column.
+
+**The bed carries three page caches**, which defeat a byte-for-byte oracle: the same request returns a
+different body depending on which cache answered. That is what made a recorded oracle need token-boundary
+anchors rather than a diff.
+
+**Direct calls across plugins are concentrated, not spread.** WooCommerce takes 290 inbound function calls
+from 12 plugins. contact-form-7 takes 5 class uses from 1. classic-editor and duplicate-post take none.
+The first measurement of this credited MailPoet with 8,115 calls and Jetpack with 1,931, both false: the
+counter attributed a vendored name to the plugin that declared it and a core-declared name to whichever
+plugin mentioned it. Ownership has to be unique and non-self, and core has to be scanned first.
+
+## Where to look next
+
+`verification-notes.md` has the measurements and the order these were found in. `wordpress.md` and
+`wordpress-broker-implementation.md` have the design the broker implements. `validation-lab.md` has the
+laboratory the unpatched-version work needs.

@@ -29,6 +29,9 @@ The design rests on five facts about WordPress as it stands in November 2026. Th
 4. **A translation layer under WordPress is the only sanctioned route to another database.** Core decided so in 2007 and has not changed. Text-rewriting layers never finished, because they translate an open set. The 2025 SQLite driver finished, with a complete MySQL parser and a corpus of 70,000 queries, and its pipeline is built for further backends.
 5. **Half the sites run PHP that loses support in January 2027, and that freezes their plugins.** On 28 November 2026, 53 percent of the sites reporting to WordPress.org ran a PHP version unsupported from 1 January, and 31 percent one already unsupported. WordPress refuses to update a plugin whose new version needs a newer PHP, so such a site keeps its last plugin versions and their vulnerabilities. Exploits come through plugins, not PHP. These sites sit on shared hosts, and the host operates them: it patches PHP after its end of life, isolates each site at the operating system level, blocks dangerous PHP functions, and hardens the install as if the web user were already compromised. What the host lacks is confinement inside the database.
 
+The behaviours of MySQL, WordPress and PostgreSQL that the implementation has to match, one entry each
+with the mechanism and where it is handled, are collected in `quirks.md`.
+
 ## 3. Why this is possible now
 
 Ports of WordPress to PostgreSQL have been tried since 2007 and none finished. Nine things are different, and the feasibility experiments of 30 November 2026 (`wordpress-feasibility-results.md`) measured most of them.
