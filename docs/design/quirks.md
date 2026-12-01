@@ -310,6 +310,13 @@ declares MySQL's implicit defaults gave one to the identity column and broke the
 `GENERATED`, `IDENTITY`, `SERIAL` and `AUTO_INCREMENT`. The clause also has to be stripped before an
 `ALTER COLUMN` is parsed, because it contains the word DEFAULT.
 
+**`lastval()` is a property of the session, not of the table.** It returns the last value taken from any
+sequence, so after an insert into a table with no sequence of its own it still answers with whichever table
+used one most recently. Reading `$wpdb->insert_id` from it gave `wp_insert_post` a number belonging to
+another table: three of ten category assignments in core's canonical fixture named object ids that
+belonged to no post, and five of ten posts silently lost their category. `RETURNING` asks the statement
+what it wrote, and nothing else in the session can change that answer.
+
 **A sequence does not advance when an insert supplies the identifier.** MySQL moves an AUTO_INCREMENT past
 a value that arrives with the row; PostgreSQL leaves the sequence where it was, and the next insert
 collides. `advance_identity` calls `setval` after an insert that names the identity column.

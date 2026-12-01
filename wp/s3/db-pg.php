@@ -295,6 +295,7 @@ class Bed_PG_DB extends Bed_Attribution_DB {
             }
             $this->sp_live = ( false !== $sp );
             $this->sp_level = count( self::$levels );
+            $pg_sql = $this->ask_for_the_identity( $pg_sql );
             $res = @pg_query( $this->pg, $pg_sql );
             if ( false === $res ) {
                 // the error text has to be kept: the rollback that follows clears it
@@ -305,6 +306,7 @@ class Bed_PG_DB extends Bed_Attribution_DB {
             }
         } else {
             $this->sp_live = false; $this->sp_level = -1;
+            $pg_sql = $this->ask_for_the_identity( $pg_sql );
             $res = @pg_query( $this->pg, $pg_sql );
             if ( false === $res ) {
                 $err = pg_last_error( $this->pg );
@@ -470,9 +472,27 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         }
         $this->rows_affected = pg_affected_rows( $res );
         if ( str_starts_with( $upper, 'INSERT' ) || str_starts_with( $upper, 'REPLACE' ) ) {
-            // PostgreSQL reports the id per sequence; lastval() is the one this session just used
-            $r = @pg_query( $this->pg, 'SELECT lastval()' );
-            $this->insert_id = $r ? (int) ( pg_fetch_row( $r )[0] ?? 0 ) : 0;
+            // The identity the statement itself returned. This was lastval(), which is the last value
+            // taken from ANY sequence in the session and so belongs to whichever table used one most
+            // recently. An insert into a table with no identity of its own -- term_relationships, which
+            // has a composite key and no sequence -- left the previous table's value standing, and
+            // wp_insert_post then handed that number on as the new post's id.
+            //
+            // The damage was silent and it was data. In core's canonical fixture three of ten category
+            // assignments were written against object ids that belonged to no post, and five of the ten
+            // posts lost their category: the archive's second page was empty, so the canonical redirect
+            // for /category/uncategorized/?paged=2 never happened and four tests failed two steps away
+            // from the cause.
+            //
+            // RETURNING asks the statement what it wrote. Nothing else in the session can affect it. A
+            // table with no identity gets no RETURNING and reports zero, which is what MySQL reports for
+            // a table with no AUTO_INCREMENT; an ON CONFLICT DO NOTHING that skipped the row returns no
+            // row and reports zero, which is what MySQL's INSERT IGNORE reports. A multi-row insert
+            // returns one row per insert and the first is taken, as MySQL takes the first of a batch.
+            $this->insert_id = 0;
+            if ( $res && @pg_num_fields( $res ) > 0 && @pg_num_rows( $res ) > 0 ) {
+                $this->insert_id = (int) ( pg_fetch_row( $res, 0 )[0] ?? 0 );
+            }
             $this->advance_identity( $pg_sql );
         }
         return $this->rows_affected;
@@ -506,6 +526,22 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         if ( @pg_query( $this->pg, $q ) === false ) {
             $this->note( 'IDENTITY', "could not move the sequence for $table.$col: " . trim( pg_last_error( $this->pg ) ) );
         }
+    }
+
+    /**
+     * Append RETURNING <identity> to an insert, so the statement reports the row it made.
+     *
+     * Only an INSERT, only a table that has an identity column, and only when the caller has not asked
+     * for something back already. The broker's tag is a trailing comment and RETURNING after a comment is
+     * still part of the statement, so the clause goes at the very end and the tag stays where the capture
+     * expects it.
+     */
+    private function ask_for_the_identity( string $pg_sql ): string {
+        if ( ! preg_match( '/^\s*INSERT\s+INTO\s+"?([\w$]+)"?/i', $pg_sql, $m ) ) return $pg_sql;
+        if ( preg_match( '/\bRETURNING\b/i', $pg_sql ) ) return $pg_sql;
+        $col = $this->identity_column( strtolower( $m[1] ) );
+        if ( ! $col ) return $pg_sql;
+        return rtrim( $pg_sql ) . ' RETURNING "' . $col . '"';
     }
 
     /** The table's identity column, asked of the catalogue once and remembered. */

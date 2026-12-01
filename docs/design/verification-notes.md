@@ -1455,3 +1455,65 @@ MariaDB      return=4         post_date='2020-12-28 11:26:35'  post_date_gmt='00
 PostgreSQL   WP_Error         date/time field value out of range: "2020-12-41 14:15:27"
 PostgreSQL   return=4         post_date='2020-12-28 11:26:35'  post_date_gmt='0000-00-00 00:00:00'
 ```
+
+## lastval(), and three category assignments pointing at posts that did not exist
+
+The worst fault of the day, found by following two canonical redirect failures back three steps.
+
+`/category/uncategorized/?paged=2` should redirect to `/category/uncategorized/page/2/`. On PostgreSQL it
+did not. The first hypothesis was `redirect_canonical`'s early return on a 404, and a probe built on
+core's own canonical fixture confirmed the 404 but not the reason:
+
+```
+MariaDB      is_404=false  is_category=true   canonical='/category/uncategorized/page/2/'
+PostgreSQL   is_404=true   is_category=false  canonical='/category/uncategorized/?paged=2'
+```
+
+`WP::handle_404()` does not 404 a paged query that found posts. So the question was why page 2 found none,
+and counting the fixture answered it:
+
+| | MariaDB | PostgreSQL |
+|---|---|---|
+| published posts | 10 | 10 |
+| posts of any kind | 20 | 20 |
+| rows in term_relationships for the category | 10 | **8** |
+| the category's `count` column | 10 | **5** |
+
+The rows themselves say what happened. MariaDB holds ten assignments, each naming a published post.
+PostgreSQL holds eight, and three of them name object ids that belong to no post at all:
+
+```
+MariaDB      obj=1  123  149  358  587  588  612  613  614  615      all post/publish
+PostgreSQL   obj=10  12  31  588  612  613  614  615                 10, 12 and 31 name nothing
+```
+
+The cause is one function. The driver read `$wpdb->insert_id` from `SELECT lastval()`, and `lastval()` is
+the last value taken from **any** sequence in the session. An insert into a table with no identity of its
+own leaves the previous table's value standing — and `wp_term_relationships` has a composite key and no
+sequence. So `wp_insert_post` was handed a number belonging to some other table and passed it on as the
+new post's id.
+
+Everything downstream used that number. The category assignment went to the wrong object, the post kept no
+category, five of ten posts fell out of the archive, the archive's second page was empty, and the
+canonical redirect four tests were checking never happened. Nothing errored at any point.
+
+`RETURNING` asks the statement what it wrote, and nothing else in the session can affect the answer:
+
+```sql
+INSERT INTO "wptests_posts" (...) VALUES (...) /* bed ... */ RETURNING "id"
+```
+
+The clause goes after the broker's tag, which is a comment, so the capture still reads the statement it
+expects. Three cases come out right by themselves. A table with no identity gets no `RETURNING` and reports
+zero, which is what MySQL reports for a table with no AUTO_INCREMENT — that case alone would have prevented
+this. An `ON CONFLICT DO NOTHING` that skipped the row returns no row and reports zero, as MySQL's
+`INSERT IGNORE` does. A multi-row insert returns one row per insert and the first is taken, as MySQL takes
+the first of a batch.
+
+After the fix every number matches: 10, 20, 10, 10, 10, and the eight object ids become the ten real ones.
+
+Two things worth keeping from how this was found. The failing tests were four canonical redirects, which
+have nothing to do with sequences; the chain from symptom to cause ran through `handle_404`, a term count
+and a join before reaching the driver. And the bug was in a line with a comment explaining why it was
+right — "lastval() is the one this session just used" — which was true of the session and false of the
+table.
