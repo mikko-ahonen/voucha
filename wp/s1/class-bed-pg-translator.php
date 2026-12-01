@@ -216,6 +216,7 @@ class Bed_PG_Translator {
         $out = self::ddl( $out, $res );
         $out = self::alter_column( $out, $res );
         $out = self::alter_add( $out, $res );
+        $out = self::alias_in_having( $out, $res );
         $out = self::unmask_strings( $out, $lits );
         if ( $is_tables ) $out = self::information_schema( $out );
         return [ $out, $res ];
@@ -536,6 +537,70 @@ class Bed_PG_Translator {
             return 'CREATE INDEX IF NOT EXISTS "' . strtolower( $m[2] ) . '" ON "' . $m[1] . '" ' . $cols;
         }
         return $pg;
+    }
+
+    /**
+     * A select-list alias used in HAVING, which MySQL allows and PostgreSQL does not.
+     *
+     * PostgreSQL takes an alias in GROUP BY and in ORDER BY, where it is unambiguous, and refuses it in
+     * HAVING and WHERE, where the expression has not been computed yet. MySQL takes it everywhere, and
+     * WordPress relies on that when it looks for shared terms:
+     *
+     *   SELECT tt.term_id, t.*, count(*) AS term_tt_count FROM ... GROUP BY t.term_id HAVING term_tt_count > 1
+     *
+     * The alias is replaced by the expression it names, in parentheses, which is what MySQL computes. Only
+     * the HAVING clause is touched: an alias in ORDER BY is already legal and rewriting it would turn a
+     * reference to a computed column into a second computation.
+     */
+    private static function alias_in_having( string $pg, array &$res ): string {
+        // top_level answers false when the keyword is absent, not null. Checking for null let a false
+        // through, and "false < $end" is true because false is zero, so the clause's end collapsed to the
+        // start of the statement and the substitution silently did nothing.
+        $hpos = self::top_level( $pg, 'HAVING' );
+        if ( $hpos === false ) return $pg;
+        $spos = self::top_level( $pg, 'SELECT' );
+        $fpos = self::top_level( $pg, 'FROM' );
+        if ( $spos === false || $fpos === false || $fpos <= $spos ) return $pg;
+
+        $list = substr( $pg, $spos + 6, $fpos - $spos - 6 );
+        $aliases = [];
+        foreach ( self::split_commas( $list ) as $item ) {
+            if ( preg_match( '/^(.*\S)\s+AS\s+"?([\w$]+)"?\s*$/is', $item, $m ) ) {
+                $aliases[ $m[2] ] = trim( $m[1] );
+            }
+        }
+        if ( ! $aliases ) return $pg;
+
+        // The clause runs to the next thing that can follow it, or to the end.
+        $end = strlen( $pg );
+        foreach ( [ 'ORDER', 'LIMIT', 'OFFSET', 'FETCH', 'WINDOW' ] as $kw ) {
+            $at = self::top_level( $pg, $kw, $hpos + 6 );
+            if ( $at !== false && $at < $end ) $end = $at;
+        }
+        $clause = substr( $pg, $hpos, $end - $hpos );
+        $before = $clause;
+        foreach ( $aliases as $alias => $expr ) {
+            $clause = preg_replace( '/"?\b' . preg_quote( $alias, '/' ) . '\b"?/', '(' . $expr . ')', $clause );
+        }
+        if ( $clause === $before ) return $pg;
+        $res['a select-list alias used in HAVING, replaced by what it names'] = 1;
+        return substr( $pg, 0, $hpos ) . $clause . substr( $pg, $end );
+    }
+
+    /** Split a comma-separated list on the commas that belong to it, not to a nested call. */
+    private static function split_commas( string $s ): array {
+        $out = []; $cur = ''; $depth = 0; $q = false;
+        for ( $i = 0; $i < strlen( $s ); $i++ ) {
+            $c = $s[ $i ];
+            if ( $q ) { $cur .= $c; if ( $c === "\x27" ) $q = false; continue; }
+            if ( $c === "\x27" ) { $q = true; $cur .= $c; continue; }
+            if ( $c === '(' ) $depth++;
+            if ( $c === ')' ) $depth--;
+            if ( $c === ',' && $depth === 0 ) { $out[] = $cur; $cur = ''; continue; }
+            $cur .= $c;
+        }
+        if ( trim( $cur ) !== '' ) $out[] = $cur;
+        return $out;
     }
 
     private static function cast_types( string $pg, array &$res ): string {

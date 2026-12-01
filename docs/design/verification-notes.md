@@ -1110,3 +1110,50 @@ it would run against expected MySQL text.
 
 So the error count in that unit is worth driving down, because each error is a statement a plugin's own
 dbDelta would hit on activation, and the test count there is not.
+
+## A select-list alias in HAVING, and what it was hiding
+
+MySQL takes an output alias anywhere. PostgreSQL takes one in `GROUP BY` and `ORDER BY`, where it is
+unambiguous, and refuses it in `HAVING` and `WHERE`, where the expression has not been computed yet.
+WordPress relies on the looser rule when it looks for shared terms:
+
+```sql
+SELECT tt.term_id, t.*, count(*) AS term_tt_count FROM ... GROUP BY t.term_id HAVING term_tt_count > 1
+```
+
+The alias is replaced by the expression it names, in parentheses. Only the `HAVING` clause is touched: an
+alias in `ORDER BY` is already legal and rewriting it would turn a reference to a computed column into a
+second computation.
+
+`term` goes from 18 behind MariaDB to 12, and the ten `column "term_tt_count" does not exist` errors are
+gone. What replaced them is ten of `column "tt.term_id" must appear in the GROUP BY clause`, which is the
+next thing in the same statement.
+
+### Why the loose GROUP BY repair does not help here, yet
+
+The driver already retries a statement PostgreSQL rejects for grouping, with `group_by_select` aggregating
+the ungrouped columns. It did not run once in this unit, and the reason is in its own second line: it
+returns the statement untouched when the select list holds a `*`, because a wildcard cannot be aggregated
+column by column. This statement selects `t.*`.
+
+That bail is more conservative than it needs to be. PostgreSQL allows every column of a table when the
+`GROUP BY` holds that table's primary key, which is why `t.*` is not the problem here at all: the only
+offender is `tt.term_id`, a column of the other table. Aggregating that one with `min()` would preserve the
+groups and match what MySQL does, which is to pick an arbitrary row. Doing it needs the alias resolved to
+its table and the table's primary key read from the schema map, and the `FROM` clause here has a `JOIN` in
+it, so the resolution written for the multi-table `DELETE` does not reach.
+
+A second fault sits behind that one. One of the failing statements is the output of the repair itself:
+
+```sql
+SELECT "term_id", ... FROM (SELECT DISTINCT t.term_id, tt.term_taxonomy_id, ..., COUNT(p.post_type) AS count,
+  t.name AS "bed_sort_0" FROM ...)
+```
+
+That is the `DISTINCT` with an outside `ORDER BY` rewrite, and its inner query breaks the grouping rule in
+turn. A repair whose output needs repairing is worth fixing before the repair is made cleverer.
+
+Neither is started. Both are written down with the mechanism, which is what the next session needs.
+
+S3 unchanged through all of today: 39 requests, no failures, one order, nothing untranslated, 36
+PostgreSQL errors.
