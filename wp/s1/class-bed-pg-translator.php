@@ -197,12 +197,7 @@ class Bed_PG_Translator {
         $out = self::numeric_empty( $out, $res );
         $out = self::boolean_operand( $out, $res );
         $out = self::cast_types( $out, $res );
-        // MySQL deletes from several tables in one statement, naming them before the FROM. PostgreSQL has
-        // no such form and there is no rewriting that preserves it, so the statement is recorded as
-        // residue and left to fail rather than turned into a delete from one table, which would leave the
-        // other half of the rows behind without saying so.
-        if ( preg_match( '/^\s*DELETE\s+(?!FROM\b)(?!LOW_PRIORITY\b)(?!QUICK\b)(?!IGNORE\b)[\w"$.]+\s*,/i', $out ) )
-            $res['a DELETE naming more than one table: PostgreSQL has no multi-table delete'] = 1;
+        $out = self::multi_delete( $out, $res );
         $out = self::text_compared_to_number( $out, $res );
         // MySQL compares a formatted date to a number by coercing the string, which is how WordPress's
         // date_query asks for an hour range: DATE_FORMAT(d, '%H.%i') >= 9.000000. to_char returns text, so
@@ -212,7 +207,7 @@ class Bed_PG_Translator {
         // And the other direction. A meta query asks for a number that looks like a string:
         // CAST(meta_value AS DECIMAL(10,2)) LIKE '%.3%'. MySQL turns the decimal back into characters for
         // the comparison and PostgreSQL has no operator for a pattern against a number.
-        $out = preg_replace( '/(CAST\s*\((?:[^()]|\([^()]*\))*AS\s+numeric(?:\s*\([^()]*\))?\s*\))\s*(?=I?LIKE\b)/i',
+        $out = preg_replace( '/(CAST\s*\((?:[^()]|\([^()]*\))*AS\s+numeric(?:\s*\([^()]*\))?\s*\))\s*(?=(?:NOT\s+)?I?LIKE\b)/i',
                              '$1::text ', $out );
         $out = self::text_arithmetic( $out, $res );
         $out = self::date_arithmetic( $out, $res );
@@ -404,6 +399,68 @@ class Bed_PG_Translator {
      * left alone. SIGNED and UNSIGNED both become bigint: PostgreSQL has no unsigned integer, and a
      * column that held one is bigint after the load for the same reason.
      */
+    /**
+     * MySQL's multi-table DELETE, as one statement PostgreSQL will take.
+     *
+     * MySQL names the tables to delete from before the FROM and works out which rows match before it
+     * deletes any of them. WordPress uses it to expire transients, where both rows live in the options
+     * table under two aliases:
+     *
+     *   DELETE a, b FROM wp_options a, wp_options b
+     *   WHERE a.option_name LIKE '_transient_%' AND b.option_name = CONCAT('_transient_timeout_', ...)
+     *
+     * PostgreSQL has no such form. Two separate deletes would not do: the first changes what the second
+     * matches, and the pair is not one statement, so a failure between them leaves half the work done.
+     * A data-modifying CTE is both, because every branch of one statement reads the same snapshot, which
+     * is what MySQL does when it decides the row set before deleting:
+     *
+     *   WITH bed_doomed AS (SELECT a.ctid AS bed_c0, b.ctid AS bed_c1 FROM wp_options a, wp_options b WHERE ...),
+     *        bed_del_0 AS (DELETE FROM wp_options WHERE ctid IN (SELECT bed_c0 FROM bed_doomed))
+     *   DELETE FROM wp_options WHERE ctid IN (SELECT bed_c1 FROM bed_doomed)
+     *
+     * ctid is the row's physical address, which is stable for the length of a statement and needs no
+     * knowledge of the table's keys. The one thing lost is the count: MySQL reports the rows removed from
+     * every table and the statement above reports only the last branch's. WordPress ignores it here, and
+     * the alternative is a form PostgreSQL does not have.
+     *
+     * A FROM clause this cannot read, anything with an explicit JOIN among it, is left alone and recorded.
+     * Deleting from one table and leaving the rest would be worse than a statement that fails.
+     */
+    private static function multi_delete( string $pg, array &$res ): string {
+        if ( ! preg_match( '/^\s*DELETE\s+((?:[\w"$]+\s*,\s*)+[\w"$]+)\s+FROM\s+/i', $pg, $m ) ) return $pg;
+        $give_up = static function () use ( &$res, $pg ) {
+            $res['a DELETE naming more than one table, in a form this cannot rewrite'] = 1;
+            return $pg;
+        };
+        $aliases = array_map( static fn( $a ) => strtolower( trim( $a, " \t\"" ) ), explode( ',', $m[1] ) );
+        $rest = substr( $pg, strlen( $m[0] ) );
+        $wpos = self::top_level( $rest, 'WHERE' );
+        $from = $wpos === null ? $rest : substr( $rest, 0, $wpos );
+        $tail = $wpos === null ? '' : ' ' . substr( $rest, $wpos );
+        if ( preg_match( '/\bJOIN\b/i', $from ) ) return $give_up();
+
+        $table_of = [];
+        foreach ( explode( ',', $from ) as $ref ) {
+            if ( ! preg_match( '/^\s*"?([\w$]+)"?\s+(?:AS\s+)?"?([\w$]+)"?\s*$/i', $ref, $r ) ) return $give_up();
+            $table_of[ strtolower( $r[2] ) ] = $r[1];
+        }
+        $selects = [];
+        foreach ( $aliases as $i => $a ) {
+            if ( ! isset( $table_of[ $a ] ) ) return $give_up();
+            $selects[] = '"' . $a . '".ctid AS bed_c' . $i;
+        }
+
+        $sql = 'WITH bed_doomed AS (SELECT ' . implode( ', ', $selects ) . ' FROM ' . trim( $from ) . $tail . ')';
+        $last = count( $aliases ) - 1;
+        foreach ( $aliases as $i => $a ) {
+            $del = 'DELETE FROM "' . $table_of[ $a ] . '" WHERE ctid IN (SELECT bed_c' . $i . ' FROM bed_doomed)';
+            if ( $i === $last ) { $sql .= ' ' . $del; break; }
+            $sql .= ', bed_del_' . $i . ' AS (' . $del . ')';
+        }
+        $res['a multi-table DELETE rewritten as one data-modifying CTE'] = 1;
+        return $sql;
+    }
+
     private static function cast_types( string $pg, array &$res ): string {
         $out = preg_replace( '/\bAS\s+(?:SIGNED|UNSIGNED)(?:\s+INTEGER)?\s*\)/i', 'AS bigint)', $pg );
         $out = preg_replace( '/\bAS\s+CHAR(?:\s*\(\s*\d+\s*\))?\s*\)/i', 'AS text)', $out );
@@ -432,9 +489,15 @@ class Bed_PG_Translator {
      * The two kinds of comparison need opposite treatment and getting that backwards is worse than not
      * translating at all. For equality the number becomes a string, because the column holds the digits
      * and a value MySQL would coerce to zero, "spam" in comment_approved, must not stop the statement.
-     * For an ordering comparison the string is cast instead, because quoting would compare lexically and
-     * '9' >= '10' is true that way and false as arithmetic. The cast is unguarded on purpose: a column
-     * holding something that is not a number will stop the statement rather than order a page wrongly.
+     * For an ordering comparison the string is read as a number instead, because quoting would compare
+     * lexically and '9' >= '10' is true that way and false as arithmetic.
+     *
+     * That reading has to be the one MySQL does, which is the leading numeric prefix or zero when there is
+     * none. A plain cast looked simpler and was wrong: WordPress compares option_value against a timeout
+     * while the same column holds a transient's payload, and PostgreSQL evaluates the cast on rows the
+     * other conditions would have excluded, so "invalid input syntax for numeric" stopped a statement
+     * MySQL runs without complaint. substring with no capturing group returns the whole match, and
+     * COALESCE supplies the zero.
      */
     private static function text_compared_to_number( string $pg, array &$res ): string {
         $col_re = '[A-Za-z_][\w$]*(?:\.[A-Za-z_][\w$]*)?|"[^"]+"(?:\."[^"]+")?';
@@ -448,8 +511,9 @@ class Bed_PG_Translator {
                     $res['a text column compared to a number: the number is quoted'] = 1;
                     return $m[1] . ' ' . $m[2] . " '" . $m[3] . "'";
                 }
-                $res['a text column ordered against a number: the column is cast to numeric'] = 1;
-                return 'NULLIF(' . $m[1] . ", '')::numeric " . $m[2] . ' ' . $m[3];
+                $res['a text column ordered against a number: read as MySQL reads it'] = 1;
+                return 'COALESCE(substring(' . $m[1] . " from '^\\s*-?[0-9]+(?:\\.[0-9]+)?')::numeric, 0) "
+                    . $m[2] . ' ' . $m[3];
             },
             $pg );
         return $out;
@@ -770,6 +834,16 @@ class Bed_PG_Translator {
                     $args = self::split_args( $inner );
                     if ( count( $args ) > 1 ) $res['WEEK with a mode: answered as the ISO week, which is mode 3'] = 1;
                     $parts[] = 'EXTRACT(WEEK FROM ' . self::emit( $args[0] ?? $inner, $res ) . ')::int'; break;
+                case ( str_ends_with( $name, '_SYMBOL' ) || $name === 'IDENTIFIER' )
+                      && ( strcasecmp( $val, 'WEEKDAY' ) === 0 || strcasecmp( $val, 'DAYOFWEEK' ) === 0 )
+                      && ( $toks[ $i + 1 ] ?? null ) && $toks[ $i + 1 ]->get_name() === 'OPEN_PAR_SYMBOL':
+                    // The two disagree about which day the week starts on, and so do MySQL's own two
+                    // functions. PostgreSQL's DOW is 0 for Sunday. MySQL's WEEKDAY is 0 for Monday and its
+                    // DAYOFWEEK is 1 for Sunday, so each needs its own arithmetic.
+                    [ $inner, $j ] = self::take_parens( $toks, $i + 1 );
+                    $dow = 'EXTRACT(DOW FROM ' . self::emit( $inner, $res ) . ')::int';
+                    $parts[] = strcasecmp( $val, 'WEEKDAY' ) === 0 ? '((' . $dow . ' + 6) % 7)' : '(' . $dow . ' + 1)';
+                    $i = $j; break;
                 case $name === 'DATE_FORMAT_SYMBOL' || ( $name === 'IDENTIFIER' && strcasecmp( $val, 'DATE_FORMAT' ) === 0 ):
                     if ( ! ( $toks[ $i + 1 ] ?? null ) || $toks[ $i + 1 ]->get_name() !== 'OPEN_PAR_SYMBOL' ) {
                         $parts[] = $val; break;

@@ -929,3 +929,75 @@ rows behind and say nothing.
 S3's gate is unchanged through all of it: 39 requests, no failures, one order, 50 of 50 spans committed,
 nothing untranslated. Its PostgreSQL error count fell from 44 to 36, which is the eight Akismet statements
 comparing `comment_approved` to an integer.
+
+## The multi-table DELETE, translated rather than refused
+
+It was recorded as residue an hour ago on the grounds that no rewriting preserves it. That was wrong, and
+the form WordPress actually uses shows why. `delete_expired_transients()` in `wp-includes/option.php`
+writes:
+
+```sql
+DELETE a, b FROM wp_options a, wp_options b
+WHERE a.option_name LIKE '\_transient\_%'
+  AND a.option_name NOT LIKE '\_transient\_timeout\_%'
+  AND b.option_name = CONCAT('_transient_timeout_', SUBSTRING(a.option_name, 12))
+  AND b.option_value < 1796116166
+```
+
+One table under two aliases, joined by a comma, deleting the transient and its timeout together. MySQL
+decides which rows match before it deletes any of them.
+
+Two separate deletes do not reproduce that. The first changes what the second matches, and the pair is not
+one statement, so a failure between them leaves half the work done. A data-modifying CTE is both at once,
+because every branch of one statement reads the same snapshot:
+
+```sql
+WITH bed_doomed AS (SELECT "a".ctid AS bed_c0, "b".ctid AS bed_c1
+                    FROM wp_options a, wp_options b WHERE ...),
+     bed_del_0 AS (DELETE FROM "wp_options" WHERE ctid IN (SELECT bed_c0 FROM bed_doomed))
+DELETE FROM "wp_options" WHERE ctid IN (SELECT bed_c1 FROM bed_doomed)
+```
+
+`ctid` is the row's physical address. It is stable for the length of a statement and needs no knowledge of
+the table's keys, which is what lets this work on a table the schema map has never seen. What is lost is
+the count: MySQL reports the rows removed from every table and this reports the last branch's.
+`delete_expired_transients` ignores it.
+
+Tested on rows rather than by reading: five options, one expired transient with its timeout, one unexpired
+pair, one unrelated row. After the statement the expired pair is gone and the other three remain. A FROM
+clause with an explicit JOIN in it is still left alone and recorded, because the alias-to-table resolution
+this needs is only written for the comma form.
+
+### The unguarded cast was wrong, and this is what caught it
+
+The first attempt at the translation failed with `invalid input syntax for type numeric: "payload-a"`. The
+cause was the rule written an hour earlier for a text column ordered against a number, which cast the
+column with `NULLIF(col, '')::numeric`. WordPress compares `option_value` against a timeout while the same
+column holds a transient's payload, and PostgreSQL evaluates the cast on rows the other conditions would
+have excluded. A comment at the time said the unguarded cast was deliberate, so that a column holding
+something that is not a number would stop the statement rather than order a page wrongly. That reasoning
+was wrong: it stopped a statement MySQL runs without complaint.
+
+The reading has to be the one MySQL does, which is the leading numeric prefix, or zero when there is none:
+
+```sql
+COALESCE(substring(col from '^\s*-?[0-9]+(?:\.[0-9]+)?')::numeric, 0)
+```
+
+Checked against MySQL on six values: `100` is 100, `payload-a` is 0, ` 42abc` is 42, `-7.5x` is -7.5, the
+empty string is 0.
+
+### Two more, and where the units stand
+
+`NOT ILIKE` after a numeric cast needed the same `::text` as `ILIKE`; the rule's lookahead had no room for
+the `NOT`. And `WEEKDAY` and `DAYOFWEEK`, which disagree with PostgreSQL's `DOW` and with each other:
+PostgreSQL counts Sunday as 0, MySQL's `WEEKDAY` counts Monday as 0 and its `DAYOFWEEK` counts Sunday as 1.
+Each needs its own arithmetic, and both were checked against MariaDB on a Monday and a Sunday.
+
+| unit | at the start of the day | now | MariaDB |
+|---|---|---|---|
+| query | 3e 83f | 0e 10f | 0e 0f |
+| canonical | 0e 88f | 0e 3f | 0e 1f |
+| option | 0e 4f | 0e 4f | 0e 0f |
+
+S3 unchanged: 39 requests, no failures, one order, 50 of 50 spans committed, nothing untranslated.
