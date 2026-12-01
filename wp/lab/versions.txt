@@ -1,0 +1,50 @@
+# Every version the laboratory image is built from. One line, one thing, no "latest".
+#
+# This file is the point of building an image at all. The bed's own wp/bed/download.sh asks for
+# wordpress.org's "latest.zip" and each plugin's "latest-stable.zip", so two builds a week apart are two
+# different sites and a comparison between them measures the plugin authors' release schedule. Section 1 of
+# Anthropic's guidance also rules out fetching during a run, and these are the things that were being
+# fetched.
+#
+# The versions are the ones the bed was carrying on 2026-12-01, read out of the installed code, so every
+# measurement already recorded in docs/design/ refers to this list.
+#
+# Format: "<kind> <name> <version-or-url>". The Dockerfile reads it; nothing here is duplicated there.
+
+component php         https://dl.static-php.dev/static-php-cli/bulk/php-8.3.32-cli-linux-x86_64.tar.gz
+component mariadb     http://downloads.mariadb.org/rest-api/mariadb/11.4.14/mariadb-11.4.14-linux-systemd-x86_64.tar.gz
+component postgres    https://repo1.maven.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-linux-amd64/16.2.0/embedded-postgres-binaries-linux-amd64-16.2.0.jar
+component wordpress   https://wordpress.org/wordpress-7.1.5.zip
+component wpcli       https://github.com/wp-cli/wp-cli/releases/download/v2.12.0/wp-cli-2.12.0.phar
+component kernel      https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.10/x86_64/vmlinux-6.1.102
+
+theme     storefront  4.6.2
+
+plugin    akismet                  5.7.2
+plugin    all-in-one-wp-migration  7.114
+plugin    autoptimize              3.1.17
+plugin    classic-editor           1.7.0
+plugin    contact-form-7           6.2.6
+plugin    duplicate-post           4.7
+plugin    elementor                4.4.2
+plugin    google-site-kit          1.192.0
+plugin    jetpack                  16.4
+plugin    litespeed-cache          7.9.4
+plugin    loco-translate           2.8.10
+plugin    mailpoet                 5.46.0
+plugin    paid-memberships-pro     3.2.2
+plugin    really-simple-ssl        9.8.5
+plugin    redirection              5.10.1
+plugin    tablepress               3.5
+plugin    updraftplus              1.26.16
+plugin    w3-total-cache           2.11.1
+plugin    woocommerce              11.3.1
+plugin    wordfence                9.1.1
+plugin    wordpress-importer       0.9.7
+plugin    wordpress-seo            28.9
+plugin    wp-fastest-cache         1.5.5
+plugin    wp-mail-smtp             4.10.5
+plugin    wp-optimize              4.7.1
+plugin    wp-super-cache           3.1.5
+plugin    wpforms-lite             2.0.5.2
+plugin    sqlite-database-integration 3.1.3

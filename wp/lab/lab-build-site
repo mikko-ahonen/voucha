@@ -1,0 +1,31 @@
+#!/bin/bash
+# Install the site during the image build, so a run starts a database and serves a page rather than
+# installing WordPress.
+#
+# This is the one build step that starts a server. It has to: wp-cli writes through MariaDB, and the
+# alternative is a guest whose first request pays for the install. The data directory it leaves behind is
+# part of the image, which is why the Dockerfile declares no VOLUME.
+set -eu
+B=/src/tmp/wpbed
+source /src/wp/bed/env.sh
+
+mkdir -p $B/run $B/data
+bash /src/wp/bed/mariadb.sh start
+bash /src/wp/bed/install-wp.sh
+bash /src/wp/bed/dropin.sh use mysql
+
+# Every plugin the image carries, active, because the measurements already recorded were taken with them
+# active and an image that activates seven of thirty is a different site.
+$WP plugin activate --all 2>&1 | tail -3 || true
+$WP plugin deactivate sqlite-database-integration 2>&1 | tail -1 || true
+
+# The PostgreSQL side, so the translation stages have something to compare against without a run doing the
+# loading. The schema dump and the row copy are the same scripts the stage gates use.
+bash /src/wp/bed/postgres.sh start
+python3 /src/wp/s1/dump-schema.py $B/run/pg-schema.json > /dev/null
+python3 /src/wp/e6/load-pg.py 2>&1 | tail -3 || echo "the PostgreSQL copy did not load; S2 will say why"
+
+bash /src/wp/bed/postgres.sh stop || true
+bash /src/wp/bed/mariadb.sh stop || true
+rm -f $B/dl/*.zip $B/dl/*.tar.gz $B/dl/*.jar
+echo "site built: $(du -sh $B | cut -f1) in the bed"

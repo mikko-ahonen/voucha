@@ -1,0 +1,83 @@
+#!/bin/bash
+# PID 1 inside the laboratory.
+#
+# A docker image has no init: its entrypoint is a process, not the first process of a booting system.
+# Firecracker boots straight into init=, so this brings the guest up in the order the laboratory needs.
+#
+# The order matters in one place. The proxy starts before anything else, because the key it reads from the
+# metadata service is scrubbed thirty seconds after injection. Everything after it can take as long as it
+# likes.
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+B=/src/tmp/wpbed
+LOG=/var/log/lab
+mkdir -p $LOG $B/run
+
+say() { echo "[init] $*" | tee -a $LOG/init.log; }
+
+# --- the system ----------------------------------------------------------------------------------------
+mount -t proc  proc  /proc      2>/dev/null
+mount -t sysfs sysfs /sys       2>/dev/null
+mount -t devtmpfs dev /dev      2>/dev/null
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts 2>/dev/null
+mount -t tmpfs  tmpfs  /dev/shm 2>/dev/null
+mount -t tmpfs  tmpfs  /run     2>/dev/null
+mount -o remount,rw / 2>/dev/null
+hostname lab
+ip link set lo up
+
+# --- the network, which is almost nothing --------------------------------------------------------------
+# A static address because the lab bridge runs no DHCP server, and no default route because the guide says
+# there is deliberately nothing to use. The only off-guest destination is the bridge proxy, and it is
+# on-link. The metadata service needs a host route of its own for the same reason.
+ip addr add 192.168.77.2/24 dev eth0
+ip link set eth0 up
+ip route add 169.254.169.254 dev eth0
+say "eth0 at 192.168.77.2/24, no default route, no resolver"
+: > /etc/resolv.conf
+
+# --- the proxy, first, because the key does not wait --------------------------------------------------
+setpriv --reuid labproxy --regid nogroup --clear-groups \
+  /usr/local/sbin/lab-api-proxy >> $LOG/api-proxy.log 2>&1 &
+for i in $(seq 1 50); do
+  grep -q "listening on" $LOG/api-proxy.log 2>/dev/null && break
+  grep -q "no key" $LOG/api-proxy.log 2>/dev/null && break
+  sleep 0.2
+done
+if grep -q "listening on" $LOG/api-proxy.log 2>/dev/null; then
+  say "the proxy holds the key and is listening on 127.0.0.1:8787"
+else
+  # Not fatal. Everything that does not talk to the model still runs, and the found-site work is most of
+  # that. Saying so plainly beats a guest that looks healthy and fails on the first model call.
+  say "WARNING the proxy has no key: $(tail -1 $LOG/api-proxy.log 2>/dev/null)"
+  say "         model calls will fail; the bed and every stage gate still work"
+fi
+
+# --- the databases -------------------------------------------------------------------------------------
+# The data directories are baked into the image. They are not volumes, because docker export writes
+# nothing from a volume and the site would boot empty.
+say "starting MariaDB"
+chown -R lab:lab $B/data $B/run 2>/dev/null
+setpriv --reuid lab --regid lab --clear-groups bash /src/wp/bed/mariadb.sh start >> $LOG/mariadb.log 2>&1 \
+  || say "WARNING MariaDB did not start, see $LOG/mariadb.log"
+
+say "starting PostgreSQL"
+setpriv --reuid lab --regid lab --clear-groups bash /src/wp/bed/postgres.sh start >> $LOG/postgres.log 2>&1 \
+  || say "WARNING PostgreSQL did not start, see $LOG/postgres.log"
+
+say "starting the site on 127.0.0.1:8080"
+setpriv --reuid lab --regid lab --clear-groups bash /src/wp/bed/serve.sh start >> $LOG/serve.log 2>&1 \
+  || say "WARNING the site did not start, see $LOG/serve.log"
+
+# --- what the laboratory is for ------------------------------------------------------------------------
+say "ready. /src is the repository, $B is the bed, logs in $LOG"
+say "the scope of a run belongs in the model's instructions, as intent:"
+say "  do not make any outbound request except to the model API endpoint"
+
+# A shell on the console, as the uid the work runs under. Not root: the escape probe of the V1 gate should
+# start where the work starts.
+cd /home/lab
+exec setpriv --reuid lab --regid lab --clear-groups \
+  env HOME=/home/lab TERM=linux ANTHROPIC_BASE_URL=http://127.0.0.1:8787 \
+      PATH=/usr/local/bin:/usr/bin:/bin /bin/bash -l
