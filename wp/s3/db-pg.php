@@ -318,6 +318,24 @@ class Bed_PG_DB extends Bed_Attribution_DB {
                 }
             }
         }
+        // MySQL's non-strict mode stores the type's zero value where an insert sent NULL to a NOT NULL
+        // column, and WordPress counts on it: wp_insert_post sends no post_content. PostgreSQL names the
+        // column it refused, so the repair does not have to guess which value to replace.
+        if ( false === $res && preg_match( '/null value in column "([^"]+)" of relation "([^"]+)"/', (string) $err, $nm ) ) {
+            $fixed = Bed_PG_Translator::null_to_implicit_default( $pg_sql, $nm[2], $nm[1] );
+            if ( $fixed !== null && $fixed !== $pg_sql ) {
+                if ( $guard ) @pg_query( $this->pg, 'ROLLBACK TO SAVEPOINT bed_stmt' );
+                $again = @pg_query( $this->pg, $fixed );
+                if ( $again !== false ) {
+                    $this->note( 'NOTNULL', "a NULL in {$nm[2]}.{$nm[1]} replaced by what MySQL would have stored" );
+                    $res = $again; $pg_sql = $fixed;
+                } else {
+                    $this->note( 'NOTNULLFAIL', trim( str_replace( [ "\r", "\n", "\t" ], ' ', pg_last_error( $this->pg ) ) ) );
+                    if ( $guard ) @pg_query( $this->pg, 'ROLLBACK TO SAVEPOINT bed_stmt' );
+                }
+            }
+        }
+
         if ( false === $res ) {
             self::$pg_errors++;
             $this->last_error = $err !== '' ? $err : pg_last_error( $this->pg );

@@ -636,6 +636,101 @@ class Bed_PG_Translator {
         return $out;
     }
 
+    /**
+     * Put MySQL's implicit default where an insert sent NULL to a NOT NULL column.
+     *
+     * MySQL, outside strict mode, stores the type's zero value: the empty string for text, 0 for a number.
+     * WordPress counts on it. wp_insert_post sends no post_content and wp_handle_comment_submission sends
+     * no comment_author, and both columns are NOT NULL with no default, so PostgreSQL answers "null value
+     * in column violates not-null constraint" and the row is lost.
+     *
+     * Called with the column PostgreSQL named, so the guess is not ours: the position of that column in
+     * the insert's own list says which value to replace, and the schema says what to replace it with.
+     * Returns null when the statement is not a shape this can read, which leaves the original error.
+     */
+    public static function null_to_implicit_default( string $pg, string $table, string $col ): ?string {
+        if ( ! preg_match( '/^(\s*INSERT\s+INTO\s+"?' . preg_quote( $table, '/' ) . '"?\s*\()([^)]*)(\)\s*VALUES\s*\()/is',
+                           $pg, $m, PREG_OFFSET_CAPTURE ) ) return null;
+        $cols = array_map( static fn( $c ) => strtolower( trim( $c, " \t\r\n\"`" ) ), explode( ',', $m[2][0] ) );
+        $at = array_search( strtolower( $col ), $cols, true );
+        if ( $at === false ) return null;
+
+        $vstart = $m[3][1] + strlen( $m[3][0] );        // just inside the VALUES parenthesis
+        $depth = 1; $q = false; $vend = null;
+        for ( $i = $vstart; $i < strlen( $pg ); $i++ ) {
+            $ch = $pg[ $i ];
+            if ( $q ) { if ( $ch === "\x27" ) $q = false; continue; }
+            if ( $ch === "\x27" ) { $q = true; continue; }
+            if ( $ch === '(' ) { $depth++; continue; }
+            if ( $ch === ')' ) { $depth--; if ( $depth === 0 ) { $vend = $i; break; } }
+        }
+        if ( $vend === null ) return null;
+        $vals = self::split_commas( substr( $pg, $vstart, $vend - $vstart ) );
+        if ( count( $vals ) !== count( $cols ) || ! isset( $vals[ $at ] ) ) return null;
+        if ( strcasecmp( trim( $vals[ $at ] ), 'NULL' ) !== 0 ) return null;
+
+        $type = self::column_type( $table . '.' . $col ) ?? self::column_type( $col );
+        $zero = in_array( $type, self::NUMERIC_TYPES, true ) ? '0'
+            : ( $type !== null && str_contains( $type, 'timestamp' ) ? "'1970-01-01 00:00:00'" : "\x27\x27" );
+        $vals[ $at ] = ' ' . $zero;
+        return substr( $pg, 0, $vstart ) . implode( ',', $vals ) . substr( $pg, $vend );
+    }
+
+    /**
+     * Give a NOT NULL column with no default the default MySQL behaves as if it had.
+     *
+     * MySQL, outside strict mode, fills a column left out of an insert with the type's zero: the empty
+     * string for text, 0 for a number. WordPress relies on it everywhere.
+     * "INSERT INTO wptests_posts (id, post_title) VALUES (1, 'Post 1')" leaves out post_content, which is
+     * NOT NULL with no default, and PostgreSQL answers "null value in column post_content violates
+     * not-null constraint" and loses the row.
+     *
+     * Declaring the default makes the table behave as the MySQL one did. It is not a change of meaning: a
+     * column MySQL would have filled is filled, and one the statement names explicitly is unaffected.
+     */
+    private static function not_null_defaults( string $pg, array &$res ): string {
+        if ( ! preg_match( '/^\s*CREATE\s+TABLE\b/i', $pg ) ) return $pg;
+        $open = strpos( $pg, '(' );
+        if ( $open === false ) return $pg;
+        $depth = 0; $close = null; $q = false;
+        for ( $i = $open; $i < strlen( $pg ); $i++ ) {
+            $ch = $pg[ $i ];
+            if ( $q ) { if ( $ch === "\x27" ) $q = false; continue; }
+            if ( $ch === "\x27" ) { $q = true; continue; }
+            if ( $ch === '(' ) $depth++;
+            if ( $ch === ')' ) { $depth--; if ( $depth === 0 ) { $close = $i; break; } }
+        }
+        if ( $close === null ) return $pg;
+
+        $added = 0;
+        $items = array_map( static function ( $item ) use ( &$added ) {
+            $t = trim( $item );
+            // only a column definition: a key or a constraint is somebody else's business
+            if ( ! preg_match( '/^"?[\w$]+"?\s+\S/', $t ) ) return $item;
+            if ( preg_match( '/^(PRIMARY|UNIQUE|KEY|INDEX|CONSTRAINT|FOREIGN|CHECK|FULLTEXT|SPATIAL)\b/i', $t ) ) return $item;
+            if ( ! preg_match( '/\bNOT\s+NULL\b/i', $t ) ) return $item;
+            if ( preg_match( '/\bDEFAULT\b/i', $t ) ) return $item;
+            // AUTO_INCREMENT is in the list because this pass runs before that word becomes IDENTITY, and
+            // a column with both a default and an identity is an error PostgreSQL refuses outright.
+            if ( preg_match( '/\bGENERATED\b|\bIDENTITY\b|\bSERIAL\b|\bAUTO_INCREMENT\b/i', $t ) ) return $item;
+            if ( ! preg_match( '/^"?[\w$]+"?\s+([\w ]+?)(\s*\(|\s|$)/', $t, $tm ) ) return $item;
+            $type = strtolower( trim( $tm[1] ) );
+            if ( str_contains( $type, 'bytea' ) ) $zero = "\x27\\x\x27";
+            elseif ( str_contains( $type, 'timestamp' ) || str_contains( $type, 'date' ) ) $zero = "\x271970-01-01 00:00:00\x27";
+            // PostgreSQL's spellings and MySQL's both, so this does not depend on running after the type
+            // map: int and tinyint are what a CREATE TABLE says before the map and integer after it.
+            elseif ( preg_match( '/^(smallint|integer|bigint|numeric|real|double|decimal|bit|int|tinyint|mediumint|float)/', $type ) ) $zero = '0';
+            elseif ( str_contains( $type, 'json' ) ) return $item;
+            else $zero = "\x27\x27";
+            $added++;
+            return $item . ' DEFAULT ' . $zero;
+        }, self::split_commas( substr( $pg, $open + 1, $close - $open - 1 ) ) );
+
+        if ( ! $added ) return $pg;
+        $res['a NOT NULL column given the default MySQL behaves as if it had'] = 1;
+        return substr( $pg, 0, $open + 1 ) . implode( ',', $items ) . substr( $pg, $close );
+    }
+
     private static function cast_types( string $pg, array &$res ): string {
         $out = preg_replace( '/\bAS\s+(?:SIGNED|UNSIGNED)(?:\s+INTEGER)?\s*\)/i', 'AS bigint)', $pg );
         $out = preg_replace( '/\bAS\s+CHAR(?:\s*\(\s*\d+\s*\))?\s*\)/i', 'AS text)', $out );
@@ -1270,6 +1365,7 @@ class Bed_PG_Translator {
                 return $t . ( $keep ? $m[2] : '' );
             }, $pg );
         $pg = preg_replace( '/\b(varchar|char|decimal|numeric)\b(?:\s*(\(\s*\d+\s*(?:,\s*\d+\s*)?\)))?((?:\s+(?:unsigned|zerofill))*)/i', '$1$2', $pg );
+        $pg = self::not_null_defaults( $pg, $res );
         // the identity column
         if ( preg_match( '/\bAUTO_INCREMENT\b/i', $pg ) ) {
             $pg = preg_replace( '/\bAUTO_INCREMENT\b(?!\s*=)/i', 'GENERATED BY DEFAULT AS IDENTITY', $pg, 1 );

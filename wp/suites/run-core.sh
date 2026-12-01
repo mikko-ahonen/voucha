@@ -88,6 +88,12 @@ run_one() {   # $1 = engine, $2 = "dir:path" or "file:path"
     timeout $TIMEOUT php -d memory_limit=1G vendor/phpunit/phpunit/phpunit \
       -c phpunit.xml.dist $args "$unit" > "$log" 2>&1
   else
+    # A clean database for every PostgreSQL leg. WordPress's is_blog_installed() runs DESCRIBE over each
+    # core table and dies if any of them exists while the options table does not, so one unit that fails
+    # halfway through creating its schema leaves every later install aborting before it starts. That cost
+    # an hour: post and comment reported zero tests and looked like a parity I had not earned.
+    $B/php-bulk/php /src/wp/bed/pgsql.php -d postgres "DROP DATABASE IF EXISTS $PGDB" > /dev/null 2>&1
+    $B/php-bulk/php /src/wp/bed/pgsql.php -d postgres "CREATE DATABASE $PGDB" > /dev/null 2>&1
     cp /src/wp/s3/db-pg.php $W/src/wp-content/db.php
     cp /src/wp/e2/class-bed-attribution-db.php $W/src/wp-content/
     timeout $TIMEOUT env BED_PG=1 BED_PG_DSN="host=127.0.0.1 port=5433 dbname=$PGDB user=postgres" \
