@@ -275,6 +275,32 @@ class Bed_Attribution_DB extends wpdb {
             $query = apply_filters( 'query', $query );
             if ( ! $query ) { $this->insert_id = 0; return false; }
         }
+        // The check wpdb::query makes before it writes: a statement carrying bytes that are not valid in
+        // the column's character set is refused here rather than at the database. WordPress answers its
+        // own error, "Could not perform query because it contains invalid data", and a driver that
+        // overrides the execution skips the check and lets PostgreSQL answer "invalid byte sequence for
+        // encoding UTF8" instead -- a different error, at a later point, after the statement has been
+        // sent. It is the third thing wpdb::query does besides running the statement, after the query
+        // filter and the query log, and the pattern is worth naming: replacing wpdb::query means
+        // inheriting everything it did.
+        //
+        // check_current_query is wpdb's own flag for "the caller has already checked this one", which
+        // wpdb clears after each query, so it is read and cleared the same way here.
+        if ( static::execute_applies_query_filter() === false && method_exists( $this, 'strip_invalid_text_from_query' ) ) {
+            if ( $this->check_current_query && ! $this->check_ascii( $query ) ) {
+                $stripped = $this->strip_invalid_text_from_query( $query );
+                $this->flush();
+                if ( $stripped !== $query ) {
+                    $this->insert_id = 0;
+                    $this->last_query = $query;
+                    if ( function_exists( 'wp_load_translations_early' ) ) wp_load_translations_early();
+                    $this->last_error = __( 'WordPress database error: Could not perform query because it contains invalid data.' );
+                    self::note( 'INVALIDTEXT', 'a statement was refused before it ran: ' . substr( $query, 0, 80 ) );
+                    return false;
+                }
+            }
+            $this->check_current_query = true;
+        }
         $t = hrtime( true );
         $stack = self::participants();
         self::$walk_us += ( hrtime( true ) - $t ) / 1000;

@@ -198,6 +198,7 @@ class Bed_PG_Translator {
         }
         $out = self::emit( $toks, $res );
         $out = self::wrap_distinct_order_by( $out, $toks, $res );
+        $out = self::replace_into( $out, $res );
         $out = self::upsert( $out, $toks, $res );
         // Everything below reads the statement as text, so the string literals are put aside first. A
         // value is not SQL: a plugin's option name "w3-total-cache" contains what looks like arithmetic,
@@ -1979,6 +1980,34 @@ class Bed_PG_Translator {
      * and VALUES(col) in the update list becomes EXCLUDED.col. The conflict target is the table's primary key
      * from the schema dump; without it the statement cannot be translated and is reported.
      */
+    /**
+     * MySQL's REPLACE INTO, as the upsert PostgreSQL has.
+     *
+     * REPLACE deletes any row whose unique key the new row would collide with and inserts the new one.
+     * PostgreSQL has no such statement, so this was left untranslated and failed: $wpdb->replace()
+     * returned false and whatever the caller wanted written was not.
+     *
+     * The rewrite is into ON DUPLICATE KEY UPDATE, which the pass below then turns into ON CONFLICT DO
+     * UPDATE. One difference survives and is worth stating rather than hiding: REPLACE deletes the old
+     * row, so a column the statement does not mention reverts to its default, where DO UPDATE leaves it
+     * as it was. $wpdb->replace() supplies every column it knows about and a plugin's REPLACE usually
+     * writes a whole row, so the two agree in the cases WordPress produces, but they are not the same
+     * statement.
+     */
+    private static function replace_into( string $pg, array &$res ): string {
+        if ( ! preg_match( '/^(\s*)REPLACE(\s+INTO\s+"?[a-z0-9_]+"?\s*\(([^)]*)\))/i', $pg, $m ) ) return $pg;
+        if ( preg_match( '/\bON\s+DUPLICATE\s+KEY\b/i', $pg ) ) return $pg;
+        $cols = [];
+        foreach ( explode( ',', $m[3] ) as $c ) {
+            $c = trim( trim( $c ), '" `' );
+            if ( $c !== '' ) $cols[] = '"' . strtolower( $c ) . '" = VALUES("' . strtolower( $c ) . '")';
+        }
+        if ( ! $cols ) return $pg;
+        $res['REPLACE INTO -> an upsert; a column it does not name keeps its value rather than its default'] = 1;
+        return $m[1] . 'INSERT' . substr( $pg, strlen( $m[1] ) + strlen( 'REPLACE' ) )
+            . ' ON DUPLICATE KEY UPDATE ' . implode( ', ', $cols );
+    }
+
     private static function upsert( string $pg, array $toks, array &$res ): string {
         if ( ! preg_match( '/^(.*?)\s+ON\s+DUPLICATE\s+KEY\s+UPDATE\s+(.*)$/is', $pg, $m ) ) return $pg;
         $head = $m[1]; $set = $m[2];

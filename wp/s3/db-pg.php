@@ -514,7 +514,13 @@ class Bed_PG_DB extends Bed_Attribution_DB {
             // returns one row per insert and the first is taken, as MySQL takes the first of a batch.
             $this->insert_id = 0;
             if ( $res && @pg_num_fields( $res ) > 0 && @pg_num_rows( $res ) > 0 ) {
-                $this->insert_id = (int) ( pg_fetch_row( $res, 0 )[0] ?? 0 );
+                $row = pg_fetch_row( $res, 0 );
+                $this->insert_id = (int) ( $row[0] ?? 0 );
+                // A replace that found a row to replace counts two, as MySQL counts it: one for the row
+                // it removed and one for the row it wrote.
+                if ( isset( $row[1] ) && (int) $row[1] === 1 && str_starts_with( $upper, 'REPLACE' ) ) {
+                    $this->rows_affected = 2;
+                }
             }
             $this->advance_identity( $pg_sql );
         }
@@ -604,7 +610,12 @@ class Bed_PG_DB extends Bed_Attribution_DB {
             $tag = $tm[0];
             $pg_sql = substr( $pg_sql, 0, strlen( $pg_sql ) - strlen( $tag ) );
         }
-        return rtrim( rtrim( $pg_sql ), ';' ) . ' RETURNING "' . $col . '"' . $tag;
+        // For a REPLACE, whether the row was already there. MySQL answers 2 for a replace and 1 for a
+        // plain insert, and WordPress hands that number back from $wpdb->replace(). PostgreSQL's upsert
+        // reports one row either way, so the statement is asked which it did: xmax is non-zero on a row
+        // the statement updated rather than inserted.
+        $also = preg_match( '/^\s*REPLACE\s/i', (string) $this->last_query ) ? ', (xmax <> 0)::int' : '';
+        return rtrim( rtrim( $pg_sql ), ';' ) . ' RETURNING "' . $col . '"' . $also . $tag;
     }
 
     /** The table's identity column, asked of the catalogue once and remembered. */
