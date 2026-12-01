@@ -29,6 +29,12 @@ for u in units:
     if not a or not b:
         absent.append(u)
         continue
+    # Zero tests on both engines means the unit has not run, not that it ran and found nothing. A stale
+    # row from an earlier attempt looks exactly like this, and counting it as a pass would inflate the
+    # number of units that are no worse on PostgreSQL.
+    if a['tests'] == 0 and b['tests'] == 0:
+        absent.append(u)
+        continue
     # A unit with no summary line did not finish. Zero tests on one side and not the other is the loudest
     # signal in the file, because it means the process died rather than the assertions failed.
     if b['tests'] == 0 and a['tests'] > 0:
