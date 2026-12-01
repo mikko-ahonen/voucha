@@ -322,15 +322,21 @@ class Bed_PG_Translator {
             $sql = 'SELECT t.relname AS "Table", CASE WHEN ix.indisunique THEN 0 ELSE 1 END AS "Non_unique", '
                 . "CASE WHEN ix.indisprimary THEN 'PRIMARY' "
                 . "ELSE COALESCE(substring(obj_description(i.oid, 'pg_class') from '^mysql:([^|]*)'), i.relname) END AS \"Key_name\", "
-                . 'a.attnum AS "Seq_in_index", '
+                . 'k.ord AS "Seq_in_index", '
                 . "COALESCE(substring(col_description(t.oid, a.attnum) from 'name:([^|]*)'), a.attname) AS \"Column_name\", "
                 . "'A' AS \"Collation\", 0 AS \"Cardinality\", NULL AS \"Sub_part\", NULL AS \"Packed\", "
                 . "CASE WHEN a.attnotnull THEN '' ELSE 'YES' END AS \"Null\", "
                 . "COALESCE(substring(obj_description(i.oid, 'pg_class') from '[|]type:([A-Z]+)'), 'BTREE') AS \"Index_type\" "
+                // The index's own column order, not the table's. ANY(ix.indkey) with an ORDER BY on
+                // attnum returns the columns in the order the table declares them, so a compound index
+                // on (column_2, column_1) read back as (column_1, column_2) and dbDelta, which compares
+                // the column list as text, added the index again on every run. unnest WITH ORDINALITY
+                // keeps the position, which is also what Seq_in_index is supposed to be.
                 . 'FROM pg_class t JOIN pg_index ix ON t.oid = ix.indrelid JOIN pg_class i ON i.oid = ix.indexrelid '
-                . 'JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) '
+                . 'CROSS JOIN unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) '
+                . 'JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum '
                 . "WHERE t.oid = to_regclass('" . $t . "') "
-                . 'ORDER BY i.relname, a.attnum';
+                . 'ORDER BY i.relname, k.ord';
             if ( $where !== '' ) $sql = 'SELECT * FROM (' . $sql . ') "bed_idx" WHERE ' . $where;
             return [ $sql, $res ];
         }
@@ -637,10 +643,14 @@ class Bed_PG_Translator {
                 . "\"'::regclass AND contype = 'p') THEN ALTER TABLE \"" . $m[1] . '" ADD PRIMARY KEY '
                 . $m[2] . '; END IF; END $$';
         }
-        if ( preg_match( '/^\s*ALTER\s+TABLE\s+"?([\w$]+)"?\s+ADD\s+(?:FULLTEXT|SPATIAL)\s+(?:KEY|INDEX)\s+"?([\w$]+)"?\s*(\([^()]*\))\s*$/i', $pg, $m ) ) {
+        // The same statements an inline key produces, so a full-text index added after the fact reads back
+        // the same way as one declared with the table. It used to be created under its MySQL name with no
+        // record of its kind, so SHOW INDEX reported BTREE and dbDelta added it again on every run.
+        if ( preg_match( '/^\s*ALTER\s+TABLE\s+"?([\w$]+)"?\s+ADD\s+(FULLTEXT|SPATIAL)\s+(?:KEY|INDEX)\s+"?([\w$]+)"?\s*(\([^()]*\))\s*$/i', $pg, $m ) ) {
             $res['a full-text or spatial index made an ordinary one'] = 1;
-            $cols = preg_replace( '/\s*\(\s*\d+\s*\)/', '', $m[3] );
-            return 'CREATE INDEX IF NOT EXISTS "' . strtolower( $m[2] ) . '" ON "' . $m[1] . '" ' . $cols;
+            $cols = preg_replace( '/\s*\(\s*\d+\s*\)/', '', $m[4] );
+            return implode( '; ', self::index_statements( strtolower( $m[1] ), strtolower( $m[3] ), $cols,
+                                                          false, strtoupper( $m[2] ) ) );
         }
         return $pg;
     }
