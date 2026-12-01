@@ -147,6 +147,19 @@ def active_plugins(socket, db):
     return sorted(set(re.findall(r'"([a-z0-9][a-z0-9._-]*)/', r.stdout)))
 
 
+def capture_breadth(seen):
+    """How much of the site the capture actually saw.
+
+    Every verdict that leans on a capture leans on this. A capture of one crawl says what that crawl did,
+    and reporting its size next to the verdict is what lets a reader decide whether absence means anything.
+    """
+    rows = [l.split('\t', 1)[0] for l in seen.split('\n') if l]
+    requests = {r for r in rows if r}
+    ctx = collections.Counter(r.rsplit('/', 1)[-1] for r in requests)
+    return {'statements': len(rows), 'requests': len(requests),
+            'contexts': sorted(ctx.items(), key=lambda kv: -kv[1])}
+
+
 def dropins(content_dir):
     out = {}
     for name in ('db.php', 'object-cache.php', 'advanced-cache.php'):
@@ -240,24 +253,36 @@ def main():
     # injection parser, so a full-text MATCH AGAINST in its files is not a statement the site runs. The
     # capture settles it: every statement in the capture went to the database, so it is SQL by definition.
     observed = bool(a.capture) and os.path.exists(a.capture)
+    breadth, unseen = None, []
     if observed:
         seen = open(a.capture, errors='replace').read()
-        confirmed, unconfirmed = [], []
+        breadth = capture_breadth(seen)
+        confirmed = []
         for who, what, why in blocks:
             label = what.split(':')[0]
             pat = CONFIRM.get(label)
             if pat is None or re.search(pat, seen, re.I):
                 confirmed.append((who, what, why))
             else:
-                unconfirmed.append((who, what + ' (not seen in the capture)',
-                                    why + '; the code holds it but the site was not observed running it'))
-        blocks, work = confirmed, work + unconfirmed
+                # A capture confirms; it cannot acquit. The statement is absent either because the site
+                # never runs it or because nothing the site was asked to do would have run it, and the
+                # capture cannot tell those apart. Our own traffic covered 83 requests and searched for
+                # nothing, so WooCommerce's order search never ran and its full-text query was absent for
+                # a reason that says nothing about the site. Such a finding waits rather than passing.
+                unseen.append((who, what + f' (absent from {breadth["requests"]} captured requests)',
+                               why + '; whether the site ever runs it is still open, because a capture '
+                                     'shows what ran and not what would have'))
+        blocks = confirmed
 
-    if blocks and observed:
-        colour, verdict = 'RED', 'do not convert this site'
-    elif blocks:
-        colour, verdict = 'UNKNOWN', ('a blocker is in the code and the site has not been watched: run the '
-                                      'broker in learning mode, then ask again')
+    if blocks:
+        colour, verdict = ('RED', 'do not convert this site') if observed else (
+            'UNKNOWN', 'a blocker is in the code and the site has not been watched: run the broker in '
+                       'learning mode, then ask again')
+    elif unseen:
+        colour, verdict = 'UNKNOWN', (
+            f"{len(unseen)} blocker(s) are in the code and did not appear in {breadth['requests']} "
+            f"captured requests, which is not the same as not being there: exercise the pages that would "
+            f"run them, or read those {len(unseen)} by hand")
     elif not observed:
         colour, verdict = 'UNKNOWN', ('run the broker in learning mode for a week and ask again: '
                                       f'{len(asks)} finding(s) can only be settled by watching the site')
@@ -267,9 +292,13 @@ def main():
         colour, verdict = 'GREEN', 'convert it'
 
     print(f'WordPress at {a.root}')
-    print(f"{len(scanned['findings'])} participants, {scanned['files']} PHP files, {sch['tables'][0]} tables\n")
-    print(f'  {colour}: {verdict}\n')
+    print(f"{len(scanned['findings'])} participants, {scanned['files']} PHP files, {sch['tables'][0]} tables")
+    if breadth:
+        print(f"capture: {breadth['statements']} statements over {breadth['requests']} requests "
+              f"({', '.join(f'{n} {c}' for c, n in breadth['contexts'])})")
+    print(f'\n  {colour}: {verdict}\n')
     for title, items in (('cannot be carried, and no observation will change that', blocks),
+                         ('in the code, and the capture did not settle it', unseen),
                          ('work to do before the move', work),
                          ('questions only the capture can answer', asks),
                          ('handled, listed so the report is complete', notes)):
@@ -281,7 +310,8 @@ def main():
             print(f"  {'':<24}{why}")
         print()
     if a.json:
-        json.dump({'colour': colour, 'blocks': blocks, 'work': work, 'asks': asks, 'notes': notes,
+        json.dump({'colour': colour, 'blocks': blocks, 'unsettled': unseen, 'work': work, 'asks': asks,
+                   'notes': notes, 'capture': breadth,
                    'schema': {k: (v if k != 'tables' else v[0]) for k, v in sch.items()},
                    'dropins': drop, 'files': scanned['files']}, open(a.json, 'w'), indent=1)
     return 0

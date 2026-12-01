@@ -601,3 +601,31 @@ created and a comment accepted on each. Nine of the ten tables that changed chan
 The tenth is `wp_actionscheduler_logs`, up 7 on PostgreSQL and 0 on MySQL, because the PostgreSQL copy
 carries a backlog of scheduled actions the MySQL side has already run. That is a difference in what the two
 databases had queued when the session started, not in what the session did.
+
+## A capture confirms a blocker; it cannot acquit one
+
+Running the audit with S7's learning-mode capture turned the bed from UNKNOWN to YELLOW, and the promotion
+was wrong. Both RED findings are full-text `MATCH AGAINST`, and the audit demoted them to ordinary work
+because the capture did not contain that statement. The capture holds 30,685 statements over 83 requests,
+in which nothing was searched for: no keyword query of any kind, no statement naming `shop_order` or
+`wc-orders`, and no `MATCH AGAINST` anywhere. WooCommerce's order search never ran, so its full-text query
+was absent for a reason that says nothing about the site.
+
+Absence of evidence was being read as evidence of absence, and the site's owner would have been told
+yellow. The rule is now the one the `CONFIRM` patterns were named for: a capture promotes a static blocker
+to RED when the statement appears, and leaves it open when it does not. Such a finding goes in a section of
+its own, "in the code, and the capture did not settle it", and holds the verdict at UNKNOWN. The audit also
+prints what the capture contains next to the verdict, 30,685 statements over 83 requests across 34 admin,
+30 render, 12 rest, 4 login and 3 cli, so a reader can judge what the answer rests on.
+
+The bed therefore reads UNKNOWN with two unsettled blockers, 16 items of work, and 13 questions the capture
+has not answered. That is the honest reading of one crawl.
+
+One of the two will never be settled by any capture. Wordfence's three hits are in
+`vendor/wordfence/wf-waf/src/lib/parser/sqli.php`, which is an injection parser holding SQL as test data,
+so the statement is in the file and is never sent to a database. WooCommerce's one hit is in
+`src/Internal/DataStores/Orders/OrdersTableSearchQuery.php`, which builds a query. Telling those apart
+needs the scanner to ask whether a literal reaches a database call rather than whether it merely exists,
+and that is not built. Until it is, a site with a security plugin carrying SQL samples cannot reach green
+without someone reading two files, which is the right failure: it costs a person ten minutes and it never
+calls a real blocker handled.
