@@ -1222,3 +1222,23 @@ class in the `db` directory constructs its own `wpdb` and so tests mysqli rather
 driver's `_real_escape`, which escapes for MySQL's lexer because the lexer reads the statement before
 PostgreSQL does. The last change to that escaping emptied a cart. Three failures is not worth re-opening
 it without a reason better than three failures.
+
+## Parity, measured the same way as the morning's run
+
+120 units, 30,482 tests on each engine, same harness.
+
+| | MariaDB | PostgreSQL |
+|---|---|---|
+| morning | 42 | 632 |
+| after the day's fixes | 42 | 186 |
+
+The gap between the two engines is 590 down to 144, and 99 of the 120 units are no worse on PostgreSQL
+than on MariaDB. Sixty-eight of the remaining 144 is the two units that cannot close from here: `db.php`,
+where twelve tests reflect on a `wpdb` private property that a subclass makes invisible and three read
+`@@SESSION.sql_mode`, and `db`, whose charset class constructs its own `wpdb` and so tests mysqli rather
+than the driver. The reachable remainder is about 76.
+
+Where it is, largest first: `rest-api` 22, `comment` 9, `query` 8, `post` 6, `user` 4, `xmlrpc` 4, then
+`admin`, `option` and `post.php` at 3 each and a tail of ones and twos. `admin` is the only unit where
+MariaDB is itself dirty, with 14 errors and 23 failures of its own, so three of its difference is ours and
+the rest is the suite or this host.
