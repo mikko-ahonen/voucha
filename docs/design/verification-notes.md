@@ -350,3 +350,45 @@ The fix is to put the literals aside before any pattern runs: each literal is re
 digits, the rules run on the shape that remains, and the values go back afterwards. The empty string is left
 in place, because one rule is about exactly that. The lesson is the one the design already states for the
 lexer and then quietly broke in the post-passes: a value is not SQL, and only the lexer knows where one ends.
+
+## Direct calls across a quarantine boundary are concentrated, not spread
+
+Hooks cross a quarantine boundary in both directions and shared state crosses through the host. A direct
+call to another plugin's own function does not cross: once a plugin runs in a worker, the functions and
+classes it declares do not exist in the site's process. PHP offers an autoloader for a missing class and
+nothing for a missing function, so a missing class can be proxied and a missing function is a fatal error.
+
+`wp/i3/crosscalls.php` counts those calls on the bed's 30 plugins. Two false-attribution bugs had to be
+fixed before the number meant anything, and both inflated it by more than an order of magnitude:
+
+- A plugin that declares a name itself uses its own copy. Three plugins vendor Doctrine and each means its
+  own. Attributing to "the first owner that is not me" credited MailPoet with 8,115 calls into WooCommerce
+  and Jetpack that are MailPoet calling MailPoet.
+- A name core declares is nobody's to own. Core was not scanned, so `WP_Widget` and its kind were credited
+  to whichever plugin also declared them. This alone put Jetpack at 1,931 inbound calls. Scanning core
+  first drops it to 3.
+
+What survives both fixes, counted inbound, because quarantining a plugin breaks whoever calls into it:
+
+| plugin | inbound function calls | class uses | from plugins |
+|---|---|---|---|
+| woocommerce | 290 | 183 | 12 |
+| mailpoet | 101 | 44 | 11 |
+| updraftplus | 31 | 62 | 14 |
+| google-site-kit | 0 | 81 | 8 |
+| w3-total-cache | 8 | 57 | 13 |
+| contact-form-7 | 0 | 5 | 1 |
+| classic-editor | 0 | 0 | 0 |
+| duplicate-post | 0 | 0 | 0 |
+
+Verified by hand on the largest: `wc_get_product()` is called from MailPoet, Jetpack, Yoast,
+LiteSpeed, Site Kit and Elementor; `WC()` from four plugins. These are real.
+
+The shape matters more than the totals. A handful of plugins are not plugins any more, they are libraries
+the others link against, and those cannot be quarantined without a scheme for proxying their API. Everything
+else is reached only through hooks, and hooks already cross. The three specimens we quarantined sit at the
+easy end by this measure, which is a limit on what their passing runs establish: it says the transport works,
+not that a plugin with inbound callers would survive.
+
+625 class uses still cannot be attributed from source, because several plugins declare the name. 1,882 class
+names on the bed are declared by more than one plugin, 5,036 copies in all.
