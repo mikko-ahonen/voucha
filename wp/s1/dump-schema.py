@@ -6,9 +6,17 @@ aggregate or arithmetic is applied to a text column, which MySQL coerces and Pos
 """
 import collections, json, subprocess, sys
 B = '/src/tmp/wpbed'
+# Which MySQL database the column cases come from. The bed's site is "wordpress"; a test suite or a found
+# site has its own name, and the map is useless if it describes a different database's tables.
+MYDB = sys.argv[2] if len(sys.argv) > 2 else 'wordpress'
+# And which PostgreSQL database the types and the unique indexes come from. These have to be the same
+# database the driver will run against: the conflict target for ON DUPLICATE KEY is read from here, and a
+# map of another database's indexes leaves the statement untranslated rather than wrong, which then
+# arrives at PostgreSQL as a syntax error.
+PGDB = sys.argv[3] if len(sys.argv) > 3 else MYDB
 q = ("SELECT table_name || '.' || column_name, data_type FROM information_schema.columns "
      "WHERE table_schema='public'")
-r = subprocess.run([f'{B}/php-bulk/php', '/src/wp/bed/pgsql.php', q], capture_output=True, text=True)
+r = subprocess.run([f'{B}/php-bulk/php', '/src/wp/bed/pgsql.php', '-d', PGDB, q], capture_output=True, text=True)
 qual = {}; bycol = collections.defaultdict(set)
 for line in r.stdout.strip().split('\n'):
     if not line.strip(): continue
@@ -25,7 +33,7 @@ qk = ("SELECT t.relname, i.relname, array_to_string(array_agg(a.attname ORDER BY
       "JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum=k.attnum "
       "WHERE ix.indisunique AND t.relkind='r' GROUP BY t.relname, i.relname, ix.indisprimary "
       "ORDER BY ix.indisprimary DESC")
-r2 = subprocess.run([f'{B}/php-bulk/php', '/src/wp/bed/pgsql.php', qk], capture_output=True, text=True)
+r2 = subprocess.run([f'{B}/php-bulk/php', '/src/wp/bed/pgsql.php', '-d', PGDB, qk], capture_output=True, text=True)
 uniq = {}
 for line in r2.stdout.strip().split('\n'):
     if not line.strip(): continue
@@ -41,7 +49,7 @@ out.update({k: '|'.join(v) for k, v in uniq.items()})
 # if the key is comment_id, so the driver restores the case from this map.
 mysql = subprocess.run([f'{B}/mariadb/bin/mariadb', f'--socket={B}/run/mariadb.sock', '-uroot', '-N', '-B',
                         'information_schema', '-e',
-                        "SELECT TABLE_NAME, COLUMN_NAME FROM COLUMNS WHERE TABLE_SCHEMA='wordpress'"],
+                        f"SELECT TABLE_NAME, COLUMN_NAME FROM COLUMNS WHERE TABLE_SCHEMA='{MYDB}'"],
                        capture_output=True, text=True)
 cases = 0
 for line in mysql.stdout.strip().split('\n'):

@@ -771,10 +771,20 @@ class Bed_PG_Translator {
             $name = $m[3] ? strtolower( $m[3] ) : $table . '_' . substr( md5( $cols ), 0, 8 ) . '_idx';
             return 'CREATE ' . $uniq . 'INDEX IF NOT EXISTS "' . $name . '" ON "' . $table . '" ' . $cols;
         }
-        // inline keys: UNIQUE stays as a constraint, the rest are indexes PostgreSQL wants separately
-        $pg = preg_replace( '/\bUNIQUE\s+(?:KEY|INDEX)\b(?:\s+"[^"]*"|\s+\w+)?\s*(\([^()]*\))/i', 'UNIQUE $1', $pg );
+        // Inline keys: UNIQUE stays as a constraint, the rest are indexes PostgreSQL wants separately.
+        //
+        // The column list can carry a prefix length, which MySQL writes as a second pair of parentheses:
+        // KEY meta_key (meta_key(191)). An expression that matches only a list without nested parentheses
+        // leaves such a key in place, and PostgreSQL then reads KEY as a column of type meta_key. That is
+        // why WordPress could create five of its twelve tables and no more: every core table with a
+        // prefixed index failed, and so would any plugin that makes its table with one.
+        $list = '\((?:[^()]|\([^()]*\))*\)';
+        $pg = preg_replace_callback( '/\bUNIQUE\s+(?:KEY|INDEX)\b(?:\s+"[^"]*"|\s+\w+)?\s*(' . $list . ')/i',
+            // A prefix length has no meaning in a PostgreSQL constraint: the whole value is indexed.
+            static function ( $m ) { return 'UNIQUE ' . preg_replace( '/\s*\(\s*\d+\s*\)/', '', $m[1] ); },
+            $pg );
         $before = $pg;
-        $pg = preg_replace( '/,\s*(?:FULLTEXT\s+|SPATIAL\s+)?(?:KEY|INDEX)\b(?:\s+"[^"]*"|\s+\w+)?\s*\([^()]*\)/i', '', $pg );
+        $pg = preg_replace( '/,\s*(?:FULLTEXT\s+|SPATIAL\s+)?(?:KEY|INDEX)\b(?:\s+"[^"]*"|\s+\w+)?\s*' . $list . '/i', '', $pg );
         if ( $pg !== $before ) $res['DDL index definitions dropped: PostgreSQL wants a separate CREATE INDEX'] = 1;
         // table options
         $pg = preg_replace( '/\s*\b(ENGINE|DEFAULT\s+CHARSET|CHARACTER\s+SET|COLLATE|ROW_FORMAT)\s*=?\s*[\w$]+/i', '', $pg );
