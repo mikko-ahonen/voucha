@@ -392,3 +392,72 @@ not that a plugin with inbound callers would survive.
 
 625 class uses still cannot be attributed from source, because several plugins declare the name. 1,882 class
 names on the bed are declared by more than one plugin, 5,036 copies in all.
+
+## The request span under concurrency, and the three defects it exposed
+
+Every stage up to this one drove the bed one request at a time, because PHP's built-in server accepts the
+next connection only after the last response. The broker's central decision — one request is one
+transaction — had therefore never met a second request. `PHP_CLI_SERVER_WORKERS` forks the server, and
+`wp/s8/` drives it: a mix of page reads and writes to shared option rows at 1 and at 8 clients, and a
+deliberate deadlock where two requests want the same two rows in opposite orders.
+
+The gate checks the overlap first, because without that every number below is a queue wearing a costume.
+One request holding a second takes 2.19 s; two together take 2.17 s.
+
+### What it cost
+
+| | 1 client | 8 clients |
+|---|---|---|
+| PostgreSQL, reads and writes | 0.8 req/s | 2.6 req/s |
+| PostgreSQL, reads only | — | 1.9 req/s |
+| MariaDB, reads and writes | — | 5.0–5.6 req/s |
+
+Eight clients serve about three times as much as one, on read-only traffic as much as on writes. So at
+this scale the ceiling is the machine and not the locks a span holds: the span's row locks did not show up
+as a throughput limit. The tail did grow, from a 1.3 s p95 to 8.5 s. MariaDB serves about twice what
+PostgreSQL does here, which is a cost of the translation layer rather than of the protocol.
+
+### Three defects, in the order they were found
+
+**A deadlock inside a span was swallowed, and the request answered 200.** Ten pairs produced ten deadlocks.
+PostgreSQL also refused 214 further statements with "current transaction is aborted". Every one of the
+twenty requests answered 200, and the broker logged 107 spans opened, 107 committed, 0 rolled back. The
+cause: `contains_failed_statements()` lets the PostgreSQL driver excuse a failed statement, because its
+per-statement savepoint has already undone it, and WordPress needs that — a plugin issues a statement it
+expects to fail on nearly every request. But a statement the database *killed* is a different event wearing
+the same return value. Its write is gone and the request goes on to use what it thinks it wrote. The driver
+now classifies the error: deadlock, serialization failure, lock timeout, cancelled statement and lost
+connection are withdrawals, and a withdrawal is never contained.
+
+**The savepoint guard's own commands were unchecked, which poisoned every ordinary request.** The guard
+issues `RELEASE SAVEPOINT bed_stmt; SAVEPOINT bed_stmt` with `@` and no test of the result. When that fails
+— PostgreSQL discards every savepoint established after one that is released or rolled back to, so the
+protocol's own savepoints can take the guard's with them — the transaction is aborted with nothing to roll
+back to, and the next statements fail for a reason that has nothing to do with them. This was happening
+twice on every single request, visible only as errors attributed to innocent statements: 214 of the 282
+PostgreSQL errors in the first run were this cascade, all of them on two Wordfence selects. Checking the
+result, recovering to the guard, and failing the span when recovery is impossible removed them: 282 errors
+became 68 on S8, and S3's own error count fell from 54 to 38 with its oracle unchanged.
+
+**A span that rolled back still answered 200, and on MariaDB it always had.** The MariaDB leg was handling
+the data correctly all along — it noticed all ten deadlocks, marked the span failed and rolled all ten back
+— and told every client its work was done. Two things had to change. WordPress flushes every output buffer
+at `shutdown` priority 1, long before rule 7 decides, so the page and the headers are gone by the time the
+broker can act; the broker now holds the answer in a buffer of its own while a span is open and owns the
+flush. And `http_response_code()` changes the value PHP reports without changing the status line this SAPI
+sends, so the status line is now set explicitly and the dead page's headers are dropped with it.
+
+The wiring for that had to move. It was written into `wp/e2/db.php`, and WordPress allows exactly one
+`wp-content/db.php`: the PostgreSQL driver is a different file in that slot, so a hook added to one driver
+is simply absent on the other. It now lives in `Bed_Attribution_DB::wire()`, called from the first
+statement, where both drivers inherit it.
+
+### Where it stands
+
+Ten deliberate deadlocks: nine spans roll back, nine requests answer 500 with a body that says the work was
+not kept, eleven answer 200, and not one request that answered 200 lost a write. S3 and S7 pass unchanged.
+
+What this does not show. Eight clients on one machine, two contended rows, and a deadlock that had to be
+constructed: natural WordPress traffic has not been shown to deadlock at all, and the frequency is the thing
+that decides whether a 500 under contention is acceptable or a reason to change the protocol. A real site
+behind PHP-FPM with real concurrency is still ahead of us.

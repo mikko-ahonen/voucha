@@ -28,9 +28,10 @@ require_once ( file_exists( WP_CONTENT_DIR . '/class-bed-attribution-db.php' )
 
 Bed_Attribution_DB::$request_id = substr( bin2hex( random_bytes( 6 ) ), 0, 12 ) . '/' . bed_request_context();
 $wpdb = new Bed_Attribution_DB( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
-if ( function_exists( 'add_filter' ) ) {
-    add_filter( 'status_header', function ( $header, $code ) { Bed_Attribution_DB::$status = (int) $code; return $header; }, 10, 2 );
-}
+// The broker's hooks are not registered here. WordPress requires this file from require_wp_db(), which
+// runs before wp-includes/plugin.php, so add_filter does not exist yet: a hook registered at this point is
+// a fatal error, and a hook guarded by function_exists is silently never registered. Bed_Attribution_DB
+// wires them from the first statement instead.
 // The drop-in loads before WordPress registers its own shutdown hook, and WooCommerce saves the session on that
 // hook, so the span's end is registered from inside the first shutdown callback: PHP runs it after the ones
 // registered before it, WordPress's included.

@@ -37,6 +37,26 @@ class Bed_Attribution_DB extends wpdb {
     public static $refused = 0;
     public static $span_failed = false; // a refused statement or an error inside the span: roll back at the end
     private static $sp_seq = 0;
+    private static $ob_level = 0;       // the output buffer the span owns, so a rollback can still change the answer
+
+    /**
+     * Does this error mean the database withdrew work the request had already done?
+     *
+     * A statement that fails because it was wrong is contained: it did nothing, the savepoint undoes the
+     * nothing, and the request carries on sound. A statement that fails because the database broke a
+     * deadlock is not. Its write is gone, the request is going on to use what it thinks it wrote, and on
+     * MySQL the whole transaction went with it. The distinction cannot be left to the driver's general
+     * relaxation, because the relaxation exists for the first kind and this is the second.
+     */
+    protected static function withdrawn( $err ) {
+        $e = strtolower( (string) $err );
+        foreach ( [ 'deadlock', 'could not serialize', 'current transaction is aborted',
+                    'lock wait timeout', 'restart transaction', 'canceling statement due to',
+                    'server has gone away', 'lost connection' ] as $sig ) {
+            if ( str_contains( $e, $sig ) ) return true;
+        }
+        return false;
+    }
 
     private static function rules() { return (bool) getenv( 'BED_RULES' ); }
     /** Does this database keep a transaction open across DDL? MySQL does not; PostgreSQL does. */
@@ -58,6 +78,36 @@ class Bed_Attribution_DB extends wpdb {
         self::$refused++;
         if ( $log = getenv( 'BED_RULES_LOG' ) ) file_put_contents( $log, self::$request_id . "\trefused\t$why\t" . substr( str_replace( "\n", ' ', $query ), 0, 120 ) . "\n", FILE_APPEND | LOCK_EX );
     }
+    private static $wired = false;
+
+    /**
+     * Register the hooks the broker needs. Called from the first statement, which is the earliest point
+     * every driver reaches.
+     *
+     * This belongs to the broker and not to a drop-in. WordPress allows one wp-content/db.php, and the
+     * two drivers are two different files in that slot: a hook added to one of them is simply absent on
+     * the other, which is how the output-buffer handover below came to work on MySQL and do nothing on
+     * PostgreSQL. Everything the rules depend on is wired here instead, where both drivers inherit it.
+     */
+    public static function wire() {
+        if ( self::$wired || ! function_exists( 'add_filter' ) ) return;
+        self::$wired = true;
+        // The status WordPress settled on. Rule 7 commits below 400 and rolls back at or above it, so it
+        // needs the status the request actually sent and not whatever the SAPI reports at shutdown.
+        add_filter( 'status_header', function ( $header, $code ) { self::$status = (int) $code; return $header; }, 10, 2 );
+        if ( ! self::span_mode() ) return;
+        // WordPress flushes every output buffer at shutdown priority 1, before the span has decided
+        // whether it is committing. A span that rolls back then has no way left to tell the client,
+        // because the page and the headers have already gone. With a span open the broker owns the
+        // flush and performs it after rule 7 has ruled.
+        $own = function () { remove_action( 'shutdown', 'wp_ob_end_flush_all', 1 ); };
+        add_action( 'init', $own, 0 );
+        add_action( 'rest_api_init', $own, 0 );
+        add_action( 'admin_init', $own, 0 );
+        $own();
+        self::note( 'broker hooks wired' );
+    }
+
     private static function note( $what ) {
         if ( $log = getenv( 'BED_RULES_LOG' ) ) file_put_contents( $log, self::$request_id . "\t$what\n", FILE_APPEND | LOCK_EX );
     }
@@ -72,6 +122,14 @@ class Bed_Attribution_DB extends wpdb {
             $this->raw( 'START TRANSACTION' );
             self::$levels[] = [ 'owner' => '<request>', 'sp' => null ];
             self::note( 'span opened' );
+            // Hold the answer while the span is open. Rule 7 can decide at the end of the request that
+            // the span must roll back, and by then WordPress has long since settled on a status and a
+            // page. Without a buffer to discard there is no way left to tell the client, and a client
+            // told 200 over a rollback has been given the one answer that is never true.
+            if ( ! headers_sent() && self::$ob_level === 0 && php_sapi_name() !== 'cli' ) {
+                ob_start();
+                self::$ob_level = ob_get_level();
+            }
             $open = true;
             if ( $kind === 'start' ) { $kind = 'start'; }   // falls through: the participant's own start becomes a savepoint
         }
@@ -125,11 +183,58 @@ class Bed_Attribution_DB extends wpdb {
         $wpdb->raw( $ok ? 'COMMIT' : 'ROLLBACK' );
         self::note( ( $ok ? 'span committed' : 'span rolled back' ) . ' at request end, status ' . var_export( $status, true ) . ', levels closed ' . count( self::$levels ) );
         self::$levels = [];
+        $ok ? self::release_answer() : self::answer_honestly( $status );
         if ( ! $ok && function_exists( 'wp_cache_flush_runtime' ) ) { wp_cache_flush_runtime(); }   // E7: no value from a rolled-back write survives
         if ( function_exists( 'bed_cache_end_request' ) ) bed_cache_end_request( $ok );               // E7: the persistent cache's write-behind
     }
 
+    /** The span committed: let the page the request built go out as it is. */
+    private static function release_answer() {
+        while ( self::$ob_level && ob_get_level() >= self::$ob_level ) { @ob_end_flush(); }
+        self::$ob_level = 0;
+    }
+
+    /**
+     * The span rolled back, so the answer has to say so.
+     *
+     * A request whose writes were all undone did not do what it was asked, and 200 is a lie the client
+     * cannot detect. Three things can be true here. The client is already being told about a failure, in
+     * which case nothing needs changing. The page is still in the buffer the span opened, in which case
+     * it is discarded and the answer becomes 500. Or the answer has already gone out, which cannot be
+     * repaired and is recorded instead: that residue is the measure of how much of this is reachable.
+     */
+    private static function answer_honestly( $status ) {
+        if ( $status !== false && $status !== null && $status >= 400 ) return;
+        if ( php_sapi_name() === 'cli' ) return;
+        if ( headers_sent( $file, $line ) ) {
+            self::note( "span rolled back after the answer had gone out, at $file:$line" );
+            self::release_answer();
+            return;
+        }
+        $discarded = 0;
+        while ( self::$ob_level && ob_get_level() >= self::$ob_level ) {
+            $discarded += (int) ob_get_length();
+            @ob_end_clean();
+        }
+        self::$ob_level = 0;
+        // http_response_code() is not enough. It changes the value PHP reports and, on the SAPI this bed
+        // serves with, does not change the status line the client receives. The headers the request had
+        // queued belong to a page that is not being sent, so they go too.
+        header_remove();
+        header( ( $_SERVER['SERVER_PROTOCOL'] ?? 'HTTP/1.1' ) . ' 500 Internal Server Error', true, 500 );
+        header( 'Retry-After: 1' );
+        $json = function_exists( 'wp_is_json_request' ) ? wp_is_json_request() : false;
+        header( 'Content-Type: ' . ( $json ? 'application/json' : 'text/plain' ) . '; charset=utf-8' );
+        $why = 'This request was not completed. Nothing it changed was kept. Try again.';
+        echo $json
+            ? wp_json_encode( [ 'code' => 'bed_span_rolled_back', 'message' => $why,
+                                'data' => [ 'status' => 500, 'request' => self::$request_id ] ] )
+            : $why;
+        self::note( "answered 500 over a rolled-back span, discarded $discarded bytes" );
+    }
+
     public function query( $query ) {
+        self::wire();
         $t = hrtime( true );
         $stack = self::participants();
         self::$walk_us += ( hrtime( true ) - $t ) / 1000;
@@ -167,7 +272,9 @@ class Bed_Attribution_DB extends wpdb {
             // the request is sound, so the span may still commit. WordPress needs this: a plugin issues a
             // statement it expects to fail on nearly every request, dbDelta and Elementor's table check
             // among them, and ending the request over it would lose the visitor's cart.
-            if ( static::contains_failed_statements() ) {
+            // The relaxation covers a statement that failed and did nothing. It does not cover one whose
+            // work the database took away, which is a different event wearing the same return value.
+            if ( static::contains_failed_statements() && ! static::withdrawn( $this->last_error ) ) {
                 self::note( 'failed statement contained by a savepoint: ' . substr( (string) $this->last_error, 0, 80 ) );
             } else {
                 self::$span_failed = true;

@@ -188,8 +188,24 @@ class Bed_PG_DB extends Bed_Attribution_DB {
             // participant's own savepoint would release that too, and the protocol's rollback to it would
             // then find nothing: PostgreSQL discards every savepoint established after the one released.
             $same_level = $this->sp_live && $this->sp_level === count( self::$levels );
-            @pg_query( $this->pg, ( $same_level ? 'RELEASE SAVEPOINT bed_stmt; ' : '' ) . 'SAVEPOINT bed_stmt' );
-            $this->sp_live = true;
+            $sp = @pg_query( $this->pg, ( $same_level ? 'RELEASE SAVEPOINT bed_stmt; ' : '' ) . 'SAVEPOINT bed_stmt' );
+            if ( false === $sp ) {
+                // The guard itself failed, which was silent until now and is the whole reason an ordinary
+                // request was running statements inside an aborted transaction. Either the transaction is
+                // already aborted, or the savepoint this one meant to replace is gone: PostgreSQL discards
+                // every savepoint established after one that is released or rolled back to, so the
+                // protocol's own savepoints can take this one with them.
+                $this->note( 'SPFAIL', trim( pg_last_error( $this->pg ) ) );
+                @pg_query( $this->pg, 'ROLLBACK TO SAVEPOINT bed_stmt' );   // clears the abort when it is still there
+                $sp = @pg_query( $this->pg, 'SAVEPOINT bed_stmt' );
+                if ( false === $sp ) {
+                    // Nothing left to stand on. The statement would run unguarded inside a transaction
+                    // whose state is not known, so the span is no longer sound and rule 7 has to end it.
+                    self::$span_failed = true;
+                    $this->note( 'SPLOST', trim( pg_last_error( $this->pg ) ) );
+                }
+            }
+            $this->sp_live = ( false !== $sp );
             $this->sp_level = count( self::$levels );
             $res = @pg_query( $this->pg, $pg_sql );
             if ( false === $res ) {
@@ -202,7 +218,13 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         } else {
             $this->sp_live = false; $this->sp_level = -1;
             $res = @pg_query( $this->pg, $pg_sql );
-            if ( false === $res ) $err = pg_last_error( $this->pg );
+            if ( false === $res ) {
+                $err = pg_last_error( $this->pg );
+                // Unguarded and failed. Outside a span that is only this statement's problem; inside one
+                // the transaction is now aborted with nothing to roll back to, and every statement after
+                // it would fail for a reason that has nothing to do with it.
+                if ( $this->span_open() ) { self::$span_failed = true; $this->note( 'BOUNDARYFAIL', trim( $err ) ); }
+            }
         }
         if ( false === $res && str_contains( $err, 'must appear in the GROUP BY clause' ) ) {
             // MySQL returns a column from one row of the group; PostgreSQL refuses it unless it depends on
@@ -278,8 +300,10 @@ class Bed_PG_DB extends Bed_Attribution_DB {
 
 Bed_PG_DB::$request_id = substr( bin2hex( random_bytes( 6 ) ), 0, 12 ) . '/' . bed_request_context();
 $wpdb = new Bed_PG_DB( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+file_put_contents( getenv( 'BED_RULES_LOG' ) ?: '/dev/null',
+    "LOADTIME	add_filter " . var_export( function_exists( 'add_filter' ), true ) . "
+", FILE_APPEND );
 if ( function_exists( 'add_filter' ) ) {
-    add_filter( 'status_header', function ( $header, $code ) { Bed_PG_DB::$status = (int) $code; return $header; }, 10, 2 );
 }
 // The span's end is registered from inside the first shutdown callback, so that it runs after the ones
 // registered before it, WordPress's own among them. The same reasoning as the MySQL drop-in's.
