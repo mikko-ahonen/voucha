@@ -1216,6 +1216,42 @@ class Bed_PG_Translator {
                     $parts[] = 'COALESCE(array_position(ARRAY[' . implode( ', ', $hay ) . ']::text[], ('
                         . $needle . ')::text), 0)';
                     $i = $j; break;
+                case ( str_ends_with( $name, '_SYMBOL' ) || $name === 'IDENTIFIER' )
+                      && in_array( strtoupper( $val ), [ 'ROUND', 'FLOOR', 'CEIL', 'CEILING', 'ABS', 'TRUNCATE' ], true )
+                      && ( $toks[ $i + 1 ] ?? null ) && $toks[ $i + 1 ]->get_name() === 'OPEN_PAR_SYMBOL':
+                    // A number held in a text column. MySQL coerces it for arithmetic and for these
+                    // functions alike; PostgreSQL answers "function round(character varying, integer) does
+                    // not exist". The same NULLIF cast the aggregates use is applied to the first
+                    // argument, and the empty string becomes null rather than zero, which is what MySQL's
+                    // coercion of an empty string amounts to in a sum.
+                    [ $inner, $j ] = self::take_parens( $toks, $i + 1 );
+                    $args = self::split_args( $inner );
+                    $fn = strtoupper( $val ) === 'TRUNCATE' ? 'trunc' : strtolower( $val );
+                    $first = $args[0] ?? $inner;
+                    $ref = self::column_ref( $first );
+                    $head = self::emit( $first, $res );
+                    if ( $ref !== null && self::is_text_column( $ref ) ) {
+                        $head = 'NULLIF(' . $head . ", '')::numeric";
+                        // The cast is to numeric, which rounds exactly. MySQL reads the string as a double
+                        // first, so ROUND('12.345', 2) is 12.34 there and 12.35 here: the double nearest
+                        // 12.345 is a shade below it. Only a value sitting exactly on the rounding digit
+                        // differs, and the exact answer is the better one to give, but it is a difference
+                        // and not a translation.
+                        $res['ROUND or TRUNCATE over a text column: exact rather than through a double'] = 1;
+                    }
+                    $rest = [];
+                    foreach ( array_slice( $args, 1 ) as $a ) $rest[] = self::emit( $a, $res );
+                    $parts[] = $fn . '(' . $head . ( $rest ? ', ' . implode( ', ', $rest ) : '' ) . ')';
+                    $i = $j; break;
+                case ( str_ends_with( $name, '_SYMBOL' ) || $name === 'IDENTIFIER' )
+                      && strcasecmp( $val, 'LAST_DAY' ) === 0
+                      && ( $toks[ $i + 1 ] ?? null ) && $toks[ $i + 1 ]->get_name() === 'OPEN_PAR_SYMBOL':
+                    // MySQL's last day of the month. PostgreSQL has no such function, and the month's end
+                    // is the start of the next month less a day.
+                    [ $inner, $j ] = self::take_parens( $toks, $i + 1 );
+                    $parts[] = "(date_trunc('month', (" . self::emit( $inner, $res )
+                        . ")::timestamp) + interval '1 month' - interval '1 day')::date";
+                    $i = $j; break;
                 case $name === 'REGEXP_SYMBOL' || $name === 'RLIKE_SYMBOL':
                     // MySQL's REGEXP ignores case for a non-binary collation, so the case-insensitive
                     // operator is the honest translation. A NOT already emitted has to be taken back,
