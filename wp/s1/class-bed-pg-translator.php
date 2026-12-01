@@ -245,6 +245,8 @@ class Bed_PG_Translator {
             $w = isset( $m[2] ) && $m[2] !== '' ? " AND c.column_name LIKE '" . str_replace( "'", "''", $m[2] ) . "'" : '';
             return [ 'SELECT c.column_name AS "Field", '
                 . "CASE WHEN c.character_maximum_length IS NOT NULL THEN c.data_type || '(' || c.character_maximum_length || ')' ELSE c.data_type END AS \"Type\", "
+                . "CASE WHEN c.data_type IN ('character varying','character','text') "
+                . "THEN 'utf8mb4_unicode_ci' ELSE NULL END AS \"Collation\", "
                 . "CASE WHEN c.is_nullable = 'YES' THEN 'YES' ELSE 'NO' END AS \"Null\", "
                 . "CASE WHEN kc.column_name IS NOT NULL THEN 'PRI' ELSE '' END AS \"Key\", "
                 . 'c.column_default AS "Default", '

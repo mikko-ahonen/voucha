@@ -60,6 +60,17 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         return in_array( strtolower( $db_cap ), [ 'collation', 'group_concat', 'subqueries', 'set_charset', 'utf8mb4' ], true );
     }
     public function db_version() { return '8.0.0'; }   // what WordPress's checks expect to see
+
+    /**
+     * WordPress asks whether it is talking to MySQL before it will check a value's length or charset.
+     *
+     * With this false, get_col_length and get_table_charset return early, so WordPress sends a value
+     * longer than its column and PostgreSQL answers "value too long for type character varying(20)"
+     * where MySQL would have answered WordPress's own "Processing the value for the following field
+     * failed". The checks are the ones we want: they are the behaviour a plugin was written against, and
+     * they run before the statement rather than after it fails.
+     */
+    public $is_mysql = true;
     /**
      * A MySQL version string, because plugins parse this one rather than read it. MailPoet hands it to
      * Doctrine, which requires major.minor.patch and dies on anything else. The real server is named in
@@ -126,6 +137,24 @@ class Bed_PG_DB extends Bed_Attribution_DB {
      * be restored before the row reaches the caller.
      * @return array<string,true> the field names to decode
      */
+    /**
+     * The boolean columns in a result, which MySQL never has.
+     *
+     * MySQL's comparison operators and its boolean functions answer 1 and 0, as strings, and WordPress
+     * reads them that way: "SELECT %s LIKE %s" is expected to give "1". PostgreSQL answers true and false,
+     * which pg_fetch_assoc renders as "t" and "f", so a caller comparing the value to 1 gets nothing and
+     * one comparing it to "" gets a truthy string. Every boolean in a result is turned back into the digit
+     * MySQL would have sent.
+     */
+    private function bool_fields( $res ): array {
+        $out = [];
+        $n = pg_num_fields( $res );
+        for ( $i = 0; $i < $n; $i++ ) {
+            if ( pg_field_type( $res, $i ) === 'bool' ) $out[ pg_field_name( $res, $i ) ] = true;
+        }
+        return $out;
+    }
+
     private function bytea_fields( $res ): array {
         $out = [];
         $n = pg_num_fields( $res );
@@ -183,7 +212,10 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         if ( ! $this->ready ) return false;
         $this->flush();
         $this->func_call = "\$db->query(\"$query\")";
-        $this->last_query = $query;
+        // The broker's tag is the broker's, not the caller's. It was reaching last_query, where a query
+        // monitor or a debug bar reads it and where core's own tests compare it against what they asked
+        // for, so it is taken off again here.
+        $this->last_query = preg_replace( '{\s*/\* bed [^*]*\*/\s*$}', '', $query );
         // MySQL answers FOUND_ROWS() from the server's memory of the preceding query. PostgreSQL has no
         // such memory, so the driver keeps it: the count is taken when the query runs, and handed back here.
         // the broker's tag is a trailing comment, so the statement has to be read without it
@@ -322,10 +354,12 @@ class Bed_PG_DB extends Bed_Attribution_DB {
             $this->last_result = [];
             $rename = $this->case_map( $res );
             $bytes = $this->bytea_fields( $res );
+            $bools = $this->bool_fields( $res );
             while ( $row = pg_fetch_assoc( $res ) ) {
                 $out = [];
                 foreach ( $row as $k => $v ) {
                     if ( $v !== null && isset( $bytes[ $k ] ) ) $v = pg_unescape_bytea( $v );
+                    if ( $v !== null && isset( $bools[ $k ] ) ) $v = ( $v === 't' ? '1' : '0' );
                     $out[ $rename[ $k ] ?? $k ] = $this->unsentinel( $v );
                 }
                 $this->last_result[] = (object) $out;
