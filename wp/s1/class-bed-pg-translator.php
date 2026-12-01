@@ -716,7 +716,10 @@ class Bed_PG_Translator {
             if ( ! preg_match( '/^"?[\w$]+"?\s+([\w ]+?)(\s*\(|\s|$)/', $t, $tm ) ) return $item;
             $type = strtolower( trim( $tm[1] ) );
             if ( str_contains( $type, 'bytea' ) ) $zero = "\x27\\x\x27";
-            elseif ( str_contains( $type, 'timestamp' ) || str_contains( $type, 'date' ) ) $zero = "\x271970-01-01 00:00:00\x27";
+            // The zero date, as the loader and the emitter write it, so an omitted date column reads back
+            // as the 0000-00-00 MySQL would have given.
+            elseif ( str_contains( $type, 'timestamp' ) ) $zero = "\x270001-01-01 00:00:00\x27";
+            elseif ( str_contains( $type, 'date' ) ) $zero = "\x270001-01-01\x27";
             // PostgreSQL's spellings and MySQL's both, so this does not depend on running after the type
             // map: int and tinyint are what a CREATE TABLE says before the map and integer after it.
             elseif ( preg_match( '/^(smallint|integer|bigint|numeric|real|double|decimal|bit|int|tinyint|mediumint|float)/', $type ) ) $zero = '0';

@@ -155,6 +155,25 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         return $out;
     }
 
+    /**
+     * The date and timestamp columns in a result.
+     *
+     * MySQL's zero date, 0000-00-00 00:00:00, is a value PostgreSQL cannot hold, so the loader, the
+     * emitter and the DDL all write it as 0001-01-01 instead. Nothing read it back. WordPress compares
+     * against the zero date as a string to decide whether a date is set at all, so a draft whose
+     * post_date_gmt came back as 0001-01-01 looked like a real date and four of the XML-RPC date tests
+     * disagreed with MariaDB over it.
+     */
+    private function date_fields( $res ): array {
+        $out = [];
+        $n = pg_num_fields( $res );
+        for ( $i = 0; $i < $n; $i++ ) {
+            $t = pg_field_type( $res, $i );
+            if ( $t === 'timestamp' || $t === 'timestamptz' || $t === 'date' ) $out[ pg_field_name( $res, $i ) ] = true;
+        }
+        return $out;
+    }
+
     private function bytea_fields( $res ): array {
         $out = [];
         $n = pg_num_fields( $res );
@@ -373,6 +392,7 @@ class Bed_PG_DB extends Bed_Attribution_DB {
             $rename = $this->case_map( $res );
             $bytes = $this->bytea_fields( $res );
             $bools = $this->bool_fields( $res );
+            $dates = $this->date_fields( $res );
             // Rows are read by position, not by name. PostgreSQL names every unaliased expression column
             // "count", and MySQL names each one after the expression text, so count_users' query of eleven
             // COUNT(NULLIF(...)) columns arrives from pg_fetch_assoc as one. WordPress reads that row by
@@ -397,6 +417,9 @@ class Bed_PG_DB extends Bed_Attribution_DB {
                     $k = $names[ $i ];
                     if ( $v !== null && isset( $bytes[ $k ] ) ) $v = pg_unescape_bytea( $v );
                     if ( $v !== null && isset( $bools[ $k ] ) ) $v = ( $v === 't' ? '1' : '0' );
+                    if ( $v !== null && isset( $dates[ $k ] ) && str_starts_with( $v, '0001-01-01' ) ) {
+                        $v = $v === '0001-01-01' ? '0000-00-00' : '0000-00-00' . substr( $v, 10 );
+                    }
                     $out[ $rename[ $k ] ?? $k ] = $this->unsentinel( $v );
                 }
                 $this->last_result[] = (object) $out;
