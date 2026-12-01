@@ -275,7 +275,7 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         } catch ( Throwable $e ) {
             self::$untranslated++;
             $this->last_error = 'bed: untranslated statement';
-            if ( $log = getenv( 'BED_PG_LOG' ) ) file_put_contents( $log, "UNTRANSLATED\t" . str_replace( "\n", ' ', $query ) . "\n", FILE_APPEND );
+            if ( $log = getenv( 'BED_PG_LOG' ) ) file_put_contents( $log, "UNTRANSLATED\t" . str_replace( [ "\r", "\n", "\t" ], ' ', $query ) . "\n", FILE_APPEND );
             return false;
         }
         // One failed statement aborts a PostgreSQL transaction, and every statement after it is refused
@@ -445,9 +445,14 @@ class Bed_PG_DB extends Bed_Attribution_DB {
                               $this->time_start, [] );
         }
         if ( $trace = getenv( 'BED_PG_TRACE' ) ) {
-            // every statement with the rows it returned or touched, for comparing a page against MySQL
+            // Every statement with the rows it returned or touched, for comparing a page against MySQL.
+            // Every separator is flattened in every field, not just the newline: WordPress formats its SQL
+            // with tabs as well, and a tab split the record across fields, so the main posts query of a
+            // REST request read as having no translation at all. The capture and the error log had the
+            // same fault and the same fix; this was the third copy of it.
+            $flat = static fn( $v ) => str_replace( [ "\r", "\n", "\t" ], ' ', (string) $v );
             file_put_contents( $trace, pg_affected_rows( $res ) . "\t" . ( @pg_num_rows( $res ) ?: 0 ) . "\t"
-                . str_replace( "\n", ' ', $query ) . "\t" . str_replace( "\n", ' ', $pg_sql ) . "\n", FILE_APPEND );
+                . $flat( $query ) . "\t" . $flat( $pg_sql ) . "\n", FILE_APPEND );
         }
         if ( $calc ) {
             // The same query without its window: how many rows the page is a part of. The broker's tag

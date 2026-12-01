@@ -748,11 +748,32 @@ class Bed_PG_Translator {
      */
     private static function order_tiebreak( string $pg, array &$res ): string {
         if ( ! preg_match( '/^\s*SELECT\b/i', $pg ) ) return $pg;
-        if ( self::top_level( $pg, 'GROUP' ) !== false ) return $pg;
         if ( self::top_level( $pg, 'UNION' ) !== false ) return $pg;
         if ( preg_match( '/^\s*SELECT\s+DISTINCT\b/i', $pg ) ) return $pg;
         $ob = self::top_level( $pg, 'ORDER' );
         if ( $ob === false ) return $pg;
+        // A GROUP BY used to stop this pass outright, on the grounds that a grouped query cannot order by
+        // a column it does not group. True, but WordPress's own tax queries group by the primary key --
+        // "GROUP BY wptests_posts.ID ORDER BY max(post_date) DESC" is what a tags_exclude request becomes
+        // -- and that is both legal to order by and precisely the tie-break wanted. So the clause is read
+        // rather than taken as a veto, and the key is appended only when the grouping already names it.
+        $gb = self::top_level( $pg, 'GROUP' );
+        $grouped = null;
+        if ( $gb !== false ) {
+            $gend = strlen( $pg );
+            foreach ( [ 'HAVING', 'ORDER', 'LIMIT', 'OFFSET', 'WINDOW' ] as $kw ) {
+                $at = self::top_level( $pg, $kw, $gb );
+                if ( $at !== false && $at < $gend ) $gend = $at;
+            }
+            $terms = substr( $pg, $gb, $gend - $gb );
+            if ( ! preg_match( '/^\s*GROUP\s+BY\s+/i', $terms, $gm ) ) return $pg;
+            $grouped = [];
+            foreach ( self::split_commas( substr( $terms, strlen( $gm[0] ) ) ) as $t ) {
+                $t = trim( $t );
+                $t = preg_replace( '/^.*\.\s*/', '', $t );
+                $grouped[] = strtolower( trim( $t, '"' ) );
+            }
+        }
         $from = self::top_level( $pg, 'FROM' );
         if ( $from === false || $from > $ob ) return $pg;
 
@@ -770,6 +791,7 @@ class Bed_PG_Translator {
         // The dump writes the primary key first, and only a single-column key is a tie-break on its own.
         $pk = trim( explode( '|', $spec )[0] );
         if ( $pk === '' || str_contains( $pk, ',' ) ) return $pg;
+        if ( $grouped !== null && ! in_array( strtolower( $pk ), $grouped, true ) ) return $pg;
 
         // Where the ORDER BY clause ends. Everything that may follow it, so the key goes inside it.
         $end = strlen( $pg );
