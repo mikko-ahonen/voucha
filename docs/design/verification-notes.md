@@ -490,3 +490,34 @@ What this does not show. Eight clients on one machine, two contended rows, and a
 constructed: natural WordPress traffic has not been shown to deadlock at all, and the frequency is the thing
 that decides whether a 500 under contention is acceptable or a reason to change the protocol. A real site
 behind PHP-FPM with real concurrency is still ahead of us.
+
+## A page cache defeats a byte-for-byte oracle, and our own bed has three
+
+V3's oracle records a site's read surface and replays it, because a found site cannot be given a
+hand-written oracle. `wp/v3/oracle.py` crawls the site, derives a mask for everything that moves between
+two identical requests, records the masked bytes, and replays. Run against our own bed it leaves 19 of 21
+pages differing, and the differences are not all noise.
+
+Two kinds of movement appear. The small one is a clock: W3 Total Cache appends `Served from: 127.0.0.1 @
+2026-12-01 03:14:26 by W3 Total Cache` to every page, which is 226 bytes that change once a second. Three
+passes inside the same second never see it move, so the first version of `learn` derived no mask for it;
+spacing the passes two seconds apart finds it.
+
+The large one is the cache itself. `category/uncategorized` differs from its own recording by 24,174 bytes,
+because one request was served from the page cache and the other was generated. That is not a mask's job to
+hide. A page cache makes the same URL return two legitimate bodies, and no comparison between two databases
+can mean anything while that is true.
+
+So V3 gains a prerequisite. Before recording, the page cache has to be put in a known state: either turned
+off for the recording, which changes the site under test, or warmed so every recorded URL is served from it
+and recorded in its cached form. Warming is the better choice, because a found site with a cache plugin is
+serving its visitors the cached page, and that is the page the migration has to keep producing. Our own bed
+carries W3 Total Cache, LiteSpeed Cache, WP Super Cache, WP Fastest Cache and WP-Optimize, so the found
+site almost certainly carries one.
+
+What cannot be derived automatically needs a person. A page that prints the hour and the minute is stable
+for a minute, and one that prints a cache's age is stable until the cache turns over, so no number of
+spaced passes finds them. `oracle.py accept --because "..."` records the difference as legitimate with its
+reason stored beside the mask, which is the same handling the migration already gives residue. `verify`
+reports how many bytes each page had masked and flags any page whose masked share grew, so a mask that
+hides too much is visible rather than silent.

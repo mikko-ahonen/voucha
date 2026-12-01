@@ -7,3 +7,6 @@ tmp/
 .env.claude
 !.claude
 __pycache__/
+
+# Third-party guidance given to us, not ours to redistribute in a public repository.
+best-practices-defense.pdf
