@@ -1,0 +1,109 @@
+#!/bin/bash
+# Run WordPress core's own test suite against both databases, one unit at a time, and record what differs.
+#
+# Core's suite is the only oracle in this project that nobody here wrote. One file of it, tests/db.php,
+# found the reason WordPress could not install itself on PostgreSQL, so the rest is worth running.
+#
+# Two mistakes are designed out rather than remembered. The MariaDB leg removes wp-content/db.php
+# altogether, because a PostgreSQL drop-in with no DSN connects to its default database and installs the
+# suite's tables into whatever is there. And each unit is one path argument to one phpunit process,
+# because phpunit takes one and silently ignores the rest, which turned a six-file run into a one-file run
+# that looked like six.
+#
+#   run-core.sh [--only <substring>] [--dirs] [--files] [--timeout 600]
+#
+# Writes a tab-separated row per unit per engine to $S/core-results.tsv, which wp/suites/report.py reads.
+set -u
+source /src/wp/bed/env.sh
+S=/src/tmp/suites
+W=$S/wpdev
+OUT=$S/core-results.tsv
+PGDB=wptests
+ONLY=""
+TIMEOUT=600
+WHICH=all
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --only)    ONLY="$2"; shift 2 ;;
+    --dirs)    WHICH=dirs; shift ;;
+    --files)   WHICH=files; shift ;;
+    --timeout) TIMEOUT="$2"; shift 2 ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+[ -d "$W" ] || { echo "the develop checkout is missing: see wp/suites/README.md" >&2; exit 1; }
+export PATH=$S/bin:$PATH
+mkdir -p $S/logs
+
+# The units are the entries under tests/phpunit/tests: a directory runs in one process with one install,
+# which is what makes running all of core affordable. A file that sits at the top level is its own unit.
+units() {
+  ( cd $W/tests/phpunit/tests && for e in *; do
+      [ -d "$e" ] && [ "$WHICH" != files ] && echo "dir:tests/phpunit/tests/$e"
+      [ -f "$e" ] && [ "$WHICH" != dirs ] && case "$e" in *.php) echo "file:tests/phpunit/tests/$e" ;; esac
+    done )
+}
+
+# phpunit's last line: "Tests: 508, Assertions: 671, Errors: 17, Failures: 38, Skipped: 3." or "OK (n tests,
+# m assertions)". Both are parsed into the same five numbers so the two engines can be compared.
+counts() {
+  local log="$1"
+  python3 - "$log" <<'PY'
+import re, sys
+text = open(sys.argv[1], errors='replace').read()
+m = re.search(r'^OK \((\d+) tests?, (\d+) assertions?\)', text, re.M)
+if m:
+    print(f"{m.group(1)}\t{m.group(2)}\t0\t0\t0")
+    raise SystemExit
+m = re.search(r'^Tests: (\d+), Assertions: (\d+)(?:, Errors: (\d+))?(?:, Failures: (\d+))?'
+              r'(?:, Warnings: \d+)?(?:, Skipped: (\d+))?', text, re.M)
+if m:
+    g = [int(x or 0) for x in m.groups()]
+    print('\t'.join(str(x) for x in g))
+    raise SystemExit
+# No summary line at all: the process died. That is a result, and a worse one than a failure.
+print("0\t0\t0\t0\t0")
+PY
+}
+
+run_one() {   # $1 = engine, $2 = "dir:path" or "file:path"
+  local engine="$1" kind="${2%%:*}" unit="${2#*:}"
+  # The kind is part of the name. Without it the directory "post" and the file "post.php" reduce to the
+  # same tag and share one log, so the second run overwrites the first's evidence.
+  local tag=$kind-$(echo "$unit" | sed 's|tests/phpunit/tests/||; s|/|_|g; s|\.php$||')
+  # A directory needs the suffix spelled out. PHPUnit looks for *Test.php by default and WordPress names
+  # its files without that, so a directory passed on its own reports "No tests executed!" and looks like a
+  # unit with nothing in it. Seventy-two of core's units were read that way in the first run.
+  local args=""
+  [ "$kind" = dir ] && args="--test-suffix .php"
+  local log=$S/logs/$engine-$tag.log
+  cd $W
+  if [ "$engine" = mysql ]; then
+    rm -f $W/src/wp-content/db.php
+    timeout $TIMEOUT php -d memory_limit=1G vendor/phpunit/phpunit/phpunit \
+      -c phpunit.xml.dist $args "$unit" > "$log" 2>&1
+  else
+    cp /src/wp/s3/db-pg.php $W/src/wp-content/db.php
+    cp /src/wp/e2/class-bed-attribution-db.php $W/src/wp-content/
+    timeout $TIMEOUT env BED_PG=1 BED_PG_DSN="host=127.0.0.1 port=5433 dbname=$PGDB user=postgres" \
+      BED_PG_SCHEMA=$S/wptests-schema.json BED_SDI=$B/sqlite-di/sqlite-database-integration \
+      BED_PG_LOG=$S/logs/$engine-$tag.pgerr \
+      php -d memory_limit=1G vendor/phpunit/phpunit/phpunit \
+      -c phpunit.xml.dist $args "$unit" > "$log" 2>&1
+  fi
+  printf '%s\t%s\t%s\n' "$engine" "$unit" "$(counts "$log")" >> $OUT
+}
+
+ [ "$WHICH" = all ] && : > $OUT
+n=0
+for unit in $(units); do
+  [ -n "$ONLY" ] && case "$unit" in *"$ONLY"*) ;; *) continue ;; esac
+  n=$((n + 1))
+  printf '%3d %s\n' "$n" "${unit#*:}"
+  run_one mysql "$unit"
+  run_one pg    "$unit"
+done
+rm -f $W/src/wp-content/db.php
+echo "done: $n units, results in $OUT"
