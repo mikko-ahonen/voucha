@@ -72,6 +72,7 @@ for t in tables:
     defs = []
     # MySQL identifiers are case-insensitive and WordPress mixes ID and id; the columns are created lower-case
     # and the replay folds quoted identifiers the same way (the third emulation class: identifier case).
+    origcase = {c[0].lower(): c[0] for c in cols}
     cols = [[c[0].lower()] + c[1:] for c in cols]; pk = [c.lower() for c in pk]
     for name, dt, ct, nullable, prec, scale, extra, dflt in cols:
         d = f'"{name}" {pgtype(dt, ct, prec, scale, extra)}'
@@ -111,10 +112,13 @@ for t in tables:
     # COLUMNS and raises its own error before the statement runs, which is how a too-long comment author
     # becomes a WP_Error rather than a database failure. The driver answers SHOW FULL COLUMNS from these
     # comments, so a migrated site keeps the check the same way a freshly installed one does.
-    sized = ('text', 'tinytext', 'mediumtext', 'longtext', 'blob', 'tinyblob', 'mediumblob', 'longblob')
+    # column_type is MySQL's own spelling of the declaration -- bigint(20) unsigned, varchar(255),
+    # decimal(10,2) -- which is the string dbDelta compares against. The declared name goes with it,
+    # because PostgreSQL folded it to lower case and WordPress declares ID.
     for name, dt, ct, nullable, prec, scale, extra, dflt in cols:
-        if dt.lower() in sized:
-            pg(f'COMMENT ON COLUMN "{t}"."{name}" IS \'mysql:{dt.lower()}\'')
+        mysql_name = origcase.get(name, name)
+        comment = f'mysql:{ct.lower()}|name:{mysql_name}'
+        pg('COMMENT ON COLUMN "%s"."%s" IS %s' % (t, name, "'" + comment.replace("'", "''") + "'"))
     # unique indexes (beyond the primary key), so that duplicate-key behaviour can be compared later
     uniq = my(f"SELECT index_name, GROUP_CONCAT(column_name ORDER BY seq_in_index) FROM information_schema.statistics WHERE table_schema='wordpress' AND table_name='{t}' AND non_unique=0 AND index_name<>'PRIMARY' GROUP BY index_name")
     for line in uniq.splitlines():

@@ -258,11 +258,13 @@ class Bed_PG_Translator {
         if ( preg_match( '/^(?:SHOW\s+(?:FULL\s+)?COLUMNS\s+FROM|DESCRIBE|DESC)\s+`?([\w$]+)`?(?:\s+LIKE\s+\'((?:[^\'\\\\]|\\\\.)*)\')?$/i', $q, $m ) ) {
             $t = strtolower( $m[1] );
             $w = isset( $m[2] ) && $m[2] !== '' ? " AND c.column_name LIKE '" . str_replace( "'", "''", $m[2] ) . "'" : '';
-            return [ 'SELECT c.column_name AS "Field", '
-                // The declared MySQL type if the DDL recorded one, and PostgreSQL's own otherwise. The
-                // recorded one is what WordPress needs to find a column's length: see type_comments().
+            // The declared name and type if the DDL recorded them, and PostgreSQL's own otherwise.
+            return [ "SELECT COALESCE(substring(col_description(format('%I.%I', c.table_schema, c.table_name)::regclass, "
+                . "c.ordinal_position) from 'name:([^|]*)'), c.column_name) AS \"Field\", "
+                // WordPress needs both: the type to find a column's length and to tell dbDelta the schema
+                // has not changed, the name because it declares "ID" and PostgreSQL stores "id".
                 . "COALESCE(substring(col_description(format('%I.%I', c.table_schema, c.table_name)::regclass, "
-                . "c.ordinal_position) from '^mysql:(.*)$'), "
+                . "c.ordinal_position) from '^mysql:([^|]*)'), "
                 . "CASE WHEN c.character_maximum_length IS NOT NULL THEN c.data_type || '(' || c.character_maximum_length || ')' ELSE c.data_type END) AS \"Type\", "
                 . "CASE WHEN c.data_type IN ('character varying','character','text') "
                 . "THEN 'utf8mb4_unicode_ci' ELSE NULL END AS \"Collation\", "
@@ -279,16 +281,48 @@ class Bed_PG_Translator {
                 . ' ORDER BY c.ordinal_position', $res ];
         }
         // SHOW INDEX FROM t: what dbDelta compares its own index list against
-        if ( preg_match( '/^SHOW\s+(?:INDEX|INDEXES|KEYS)\s+FROM\s+`?([\w$]+)`?$/i', $q, $m ) ) {
+        if ( preg_match( '/^SHOW\s+(?:INDEX|INDEXES|KEYS)\s+(?:FROM|IN)\s+`?([\w$]+)`?(?:\s+WHERE\s+(.+?))?\s*;?$/is', $q, $m ) ) {
             $t = strtolower( $m[1] );
-            return [ 'SELECT t.relname AS "Table", CASE WHEN ix.indisunique THEN 0 ELSE 1 END AS "Non_unique", '
-                . 'i.relname AS "Key_name", a.attnum AS "Seq_in_index", a.attname AS "Column_name", '
+            // dbDelta's own test asks "SHOW INDEXES FROM t WHERE Key_name='a_key'". Without the WHERE
+            // clause this fell through to the empty answer, get_row returned null, and the test died
+            // reading a property of it. The condition names the columns of the result, which are
+            // MySQL's mixed-case names and so have to be quoted for PostgreSQL.
+            $where = '';
+            if ( isset( $m[2] ) && trim( $m[2] ) !== '' ) {
+                $where = preg_replace_callback(
+                    '/\b(Table|Non_unique|Key_name|Seq_in_index|Column_name|Collation|Cardinality|Sub_part|Packed|Null|Index_type|Comment|Index_comment|Visible|Expression)\b/i',
+                    static function ( $mm ) {
+                        static $canon = [ 'table' => 'Table', 'non_unique' => 'Non_unique', 'key_name' => 'Key_name',
+                            'seq_in_index' => 'Seq_in_index', 'column_name' => 'Column_name', 'collation' => 'Collation',
+                            'cardinality' => 'Cardinality', 'sub_part' => 'Sub_part', 'packed' => 'Packed',
+                            'null' => 'Null', 'index_type' => 'Index_type', 'comment' => 'Comment',
+                            'index_comment' => 'Index_comment', 'visible' => 'Visible', 'expression' => 'Expression' ];
+                        return '"' . ( $canon[ strtolower( $mm[1] ) ] ?? $mm[1] ) . '"';
+                    }, trim( $m[2] ) );
+            }
+            // Key_name is PRIMARY for the primary key, because dbDelta lower-cases it and looks for
+            // "primary"; PostgreSQL's own name for it is the table's name with _pkey on the end, which
+            // matches nothing and makes dbDelta add a primary key the table already has. Column_name is
+            // the declared name for the same reason: dbDelta builds "PRIMARY KEY (`ID`)" from the schema
+            // and compares it with what this returns, so "id" is a different index to it.
+            //
+            // Sub_part stays NULL on purpose. dbDelta searches the index list it built without subparts --
+            // "Check if the index definition exists, ignoring subparts" -- so a prefix length is the one
+            // part of a MySQL index definition that does not have to survive the translation.
+            $sql = 'SELECT t.relname AS "Table", CASE WHEN ix.indisunique THEN 0 ELSE 1 END AS "Non_unique", '
+                . "CASE WHEN ix.indisprimary THEN 'PRIMARY' "
+                . "ELSE COALESCE(substring(obj_description(i.oid, 'pg_class') from '^mysql:([^|]*)'), i.relname) END AS \"Key_name\", "
+                . 'a.attnum AS "Seq_in_index", '
+                . "COALESCE(substring(col_description(t.oid, a.attnum) from 'name:([^|]*)'), a.attname) AS \"Column_name\", "
                 . "'A' AS \"Collation\", 0 AS \"Cardinality\", NULL AS \"Sub_part\", NULL AS \"Packed\", "
-                . "CASE WHEN a.attnotnull THEN '' ELSE 'YES' END AS \"Null\", 'BTREE' AS \"Index_type\" "
+                . "CASE WHEN a.attnotnull THEN '' ELSE 'YES' END AS \"Null\", "
+                . "COALESCE(substring(obj_description(i.oid, 'pg_class') from '[|]type:([A-Z]+)'), 'BTREE') AS \"Index_type\" "
                 . 'FROM pg_class t JOIN pg_index ix ON t.oid = ix.indrelid JOIN pg_class i ON i.oid = ix.indexrelid '
                 . 'JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) '
                 . "WHERE t.relname = '" . $t . "' AND t.relnamespace = current_schema()::regnamespace "
-                . 'ORDER BY i.relname, a.attnum', $res ];
+                . 'ORDER BY i.relname, a.attnum';
+            if ( $where !== '' ) $sql = 'SELECT * FROM (' . $sql . ') "bed_idx" WHERE ' . $where;
+            return [ $sql, $res ];
         }
         // SHOW VARIABLES and the rest: a plugin reading a MySQL setting gets an empty answer rather than an error
         $res['SHOW statement answered as empty: ' . strtoupper( preg_split( '/\s+/', $q )[1] ?? '' )] = 1;
@@ -1609,8 +1643,8 @@ class Bed_PG_Translator {
             // and the same answers.
             $cols = preg_replace( '/\s*\(\s*\d+\s*\)/', '', $m[4] );
             if ( $cols !== $m[4] ) $res['an index prefix length dropped: the whole column is indexed'] = 1;
-            $name = $m[3] ? strtolower( $m[3] ) : $table . '_' . substr( md5( $cols ), 0, 8 ) . '_idx';
-            return 'CREATE ' . $uniq . 'INDEX IF NOT EXISTS "' . $name . '" ON "' . $table . '" ' . $cols;
+            $name = $m[3] ? strtolower( $m[3] ) : substr( md5( $cols ), 0, 8 ) . '_idx';
+            return implode( '; ', self::index_statements( $table, $name, $cols, $uniq !== '' ) );
         }
         // Inline keys: UNIQUE stays as a constraint, the rest are indexes PostgreSQL wants separately.
         //
@@ -1624,9 +1658,33 @@ class Bed_PG_Translator {
             // A prefix length has no meaning in a PostgreSQL constraint: the whole value is indexed.
             static function ( $m ) { return 'UNIQUE ' . preg_replace( '/\s*\(\s*\d+\s*\)/', '', $m[1] ); },
             $pg );
+        // Inline keys come out of the column list and go back as statements of their own, in the same
+        // batch. They used to be dropped and nothing replaced them, so every table a plugin created
+        // through this translator had no index but its primary key: slow, and dbDelta added them back on
+        // every run because SHOW INDEX could not see them. Core's own dbDelta tests said so and the cost
+        // was in the schema rather than in the tests.
+        $table = '';
+        if ( preg_match( '/^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([\w$]+)"?/i', $pg, $tm ) ) {
+            $table = strtolower( $tm[1] );
+        }
         $before = $pg;
-        $pg = preg_replace( '/,\s*(?:FULLTEXT\s+|SPATIAL\s+)?(?:KEY|INDEX)\b(?:\s+"[^"]*"|\s+\w+)?\s*' . $list . '/i', '', $pg );
-        if ( $pg !== $before ) $res['DDL index definitions dropped: PostgreSQL wants a separate CREATE INDEX'] = 1;
+        $pg = preg_replace_callback(
+            '/,\s*(FULLTEXT\s+|SPATIAL\s+)?(?:KEY|INDEX)\b(?:\s+"([^"]*)"|\s+(\w+))?\s*(' . $list . ')/i',
+            static function ( $m ) use ( $table, &$comments, &$res ) {
+                if ( $table === '' ) return '';
+                $name = strtolower( $m[2] !== '' ? $m[2] : ( $m[3] ?? '' ) );
+                $cols = preg_replace( '/\s*\(\s*\d+\s*\)/', '', $m[4] );
+                if ( $cols !== $m[4] ) $res['an index prefix length dropped: the whole column is indexed'] = 1;
+                // A FULLTEXT or SPATIAL index becomes an ordinary one, because PostgreSQL's full-text
+                // search is a different thing with a different query language. The kind is still recorded:
+                // dbDelta builds "FULLTEXT KEY `x` (`y`)" from the declared schema and compares it with
+                // what SHOW INDEX returns, so an index that reports BTREE is an index it will add again.
+                $kind = strtoupper( trim( (string) $m[1] ) );
+                if ( $kind !== '' ) $res[ 'a ' . strtolower( $kind ) . ' index became an ordinary index' ] = 1;
+                $comments = array_merge( $comments, self::index_statements( $table, $name, $cols, false, $kind ) );
+                return '';
+            }, $pg );
+        if ( $pg !== $before ) $res['inline DDL indexes moved into statements of their own'] = 1;
         // table options
         $pg = preg_replace( '/\s*\b(ENGINE|DEFAULT\s+CHARSET|CHARACTER\s+SET|COLLATE|ROW_FORMAT)\s*=?\s*[\w$]+/i', '', $pg );
         if ( preg_match( '/\bON\s+UPDATE\s+CURRENT_TIMESTAMP\b/i', $pg ) ) {
@@ -1638,6 +1696,29 @@ class Bed_PG_Translator {
     }
 
     /**
+     * The statements that make one index and record the name MySQL knows it by.
+     *
+     * The PostgreSQL name carries the table, because an index name is unique per schema in PostgreSQL and
+     * per table in MySQL: two plugins each with a KEY post_id on their own table would otherwise collide
+     * and the second CREATE INDEX IF NOT EXISTS would silently do nothing.
+     *
+     * That renaming has to be undone for the reader. dbDelta compares the index list it builds from the
+     * declared schema against SHOW INDEX by name, so the MySQL name goes in a comment on the index and
+     * SHOW INDEX reports it instead of PostgreSQL's.
+     */
+    private static function index_statements( string $table, string $name, string $cols, bool $unique = false,
+                                              string $kind = '' ): array {
+        $pgname = $table . '_' . ( $name !== '' ? $name : substr( md5( $cols ), 0, 8 ) . '_idx' );
+        $out = [ 'CREATE ' . ( $unique ? 'UNIQUE ' : '' ) . 'INDEX IF NOT EXISTS "' . $pgname
+                 . '" ON "' . $table . '" ' . $cols ];
+        if ( $name !== '' || $kind !== '' ) {
+            $out[] = 'COMMENT ON INDEX "' . $pgname . '" IS \'mysql:' . str_replace( "'", "''", $name )
+                . ( $kind !== '' ? '|type:' . $kind : '' ) . '\'';
+        }
+        return $out;
+    }
+
+    /**
      * The COMMENT ON COLUMN statements that record each column's declared MySQL type.
      *
      * Only the TEXT and BLOB families, whose length is lost when they become one PostgreSQL type. The
@@ -1646,26 +1727,63 @@ class Bed_PG_Translator {
      * its lengths recorded and not others.
      */
     private static function type_comments( string $pg ): array {
-        $sized = 'tinytext|mediumtext|longtext|text|tinyblob|mediumblob|longblob|blob';
         $out = [];
         if ( preg_match( '/^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([\w$]+)"?\s*\((.*)\)[^)]*$/is', $pg, $m ) ) {
             $table = strtolower( $m[1] );
             foreach ( self::split_commas( $m[2] ) as $def ) {
-                if ( preg_match( '/^\s*"?([A-Za-z_][\w$]*)"?\s+(' . $sized . ')\b/i', $def, $c ) ) {
-                    $out[] = self::type_comment( $table, strtolower( $c[1] ), strtolower( $c[2] ) );
-                }
+                $c = self::column_declaration( $def );
+                if ( $c ) $out[] = self::type_comment( $table, $c[0], $c[1] );
             }
             return $out;
         }
-        // ALTER TABLE t ADD [COLUMN] c <type>, which is how a plugin widens its own table.
-        if ( preg_match( '/^\s*ALTER\s+TABLE\s+"?([\w$]+)"?\s+ADD\s+(?:COLUMN\s+)?"?([A-Za-z_][\w$]*)"?\s+(' . $sized . ')\b/i', $pg, $m ) ) {
-            $out[] = self::type_comment( strtolower( $m[1] ), strtolower( $m[2] ), strtolower( $m[3] ) );
+        // The ALTER forms a plugin uses to change its own table after the fact.
+        if ( preg_match( '/^\s*ALTER\s+TABLE\s+"?([\w$]+)"?\s+(?:ADD\s+(?:COLUMN\s+)?|MODIFY\s+(?:COLUMN\s+)?|CHANGE\s+(?:COLUMN\s+)?"?[A-Za-z_][\w$]*"?\s+)(.*)$/is', $pg, $m ) ) {
+            $c = self::column_declaration( $m[2] );
+            if ( $c ) $out[] = self::type_comment( strtolower( $m[1] ), $c[0], $c[1] );
         }
         return $out;
     }
 
+    /**
+     * One column definition read as [ declared name, declared type ], or null when it is not one.
+     *
+     * The type is written the way MySQL writes it back: lower case, the display width kept and its spaces
+     * removed, the unsigned and zerofill attributes following one space. decimal(10, 2) is reported by
+     * MySQL as decimal(10,2), and dbDelta compares the string.
+     *
+     * An index definition is not a column. The check is on an unquoted leading keyword, because a column
+     * may legitimately be called "key" and a quoted name is therefore always a column.
+     */
+    private static function column_declaration( string $def ): ?array {
+        if ( preg_match( '/^\s*(?:PRIMARY\s+KEY|UNIQUE(?:\s+(?:KEY|INDEX))?|KEY|INDEX|FULLTEXT|SPATIAL|CONSTRAINT|FOREIGN\s+KEY|CHECK)\b/i', $def ) ) {
+            return null;
+        }
+        if ( ! preg_match( '/^\s*(?:"([^"]+)"|([A-Za-z_][\w$]*))\s+([A-Za-z]+)\s*(\([^()]*\))?((?:\s+(?:unsigned|zerofill))*)/i', $def, $c ) ) {
+            return null;
+        }
+        $name = $c[1] !== '' ? $c[1] : $c[2];
+        $type = strtolower( $c[3] );
+        if ( ! empty( $c[4] ) ) $type .= preg_replace( '/\s+/', '', $c[4] );
+        if ( ! empty( $c[5] ) ) $type .= ' ' . strtolower( trim( preg_replace( '/\s+/', ' ', $c[5] ) ) );
+        return [ $name, $type ];
+    }
+
+    /**
+     * What a column was declared as, kept where PostgreSQL's own catalogue cannot say it.
+     *
+     * Two things are recorded and both are read back by SHOW FULL COLUMNS and SHOW INDEX. The type,
+     * because PostgreSQL answers "bigint" where MySQL answers "bigint(20) unsigned" and "character
+     * varying(255)" where MySQL answers "varchar(255)", and because its four TEXT types collapse into one
+     * and take their length with them. The name, because PostgreSQL folds an unquoted identifier to lower
+     * case and WordPress declares "ID".
+     *
+     * dbDelta is why this matters beyond a length check. It compares the schema a caller declares against
+     * SHOW FULL COLUMNS and SHOW INDEX as text, and alters the table on any difference -- so a plugin
+     * whose tables read back in PostgreSQL's spelling has its schema rewritten every time dbDelta runs.
+     */
     private static function type_comment( string $table, string $col, string $type ): string {
-        return 'COMMENT ON COLUMN "' . $table . '"."' . $col . '" IS \'mysql:' . $type . '\'';
+        return 'COMMENT ON COLUMN "' . $table . '"."' . strtolower( $col ) . '" IS '
+            . "'mysql:" . str_replace( "'", "''", $type ) . '|name:' . str_replace( "'", "''", $col ) . "'";
     }
 
     /**
