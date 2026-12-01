@@ -1045,3 +1045,68 @@ naming first, fixes it.
 That is the third time today a log or a table has reported something plausible and wrong: the error log
 splitting a record on an embedded newline, the harness appending to a log it never truncated, and this.
 Each was found by a number moving the wrong way rather than by reading the code.
+
+## Six more, and one unit that is mostly out of reach
+
+| unit | before | after | MariaDB | of |
+|---|---|---|---|---|
+| rewrite | 0e 20f | 0e 0f | 0e 0f | 65 |
+| post | 7e 18f | 1e 5f | 0e 0f | 778 |
+| db | 2e 29f | 2e 29f | 0e 0f | 143 |
+
+`rewrite` is clean. Its twenty failures were six errors reading
+`function pg_catalog.extract(unknown, text) does not exist`: MySQL's `YEAR` and its relatives take a string
+as readily as a date, and WordPress hands them a text column often enough to matter. The source of an
+`EXTRACT` is cast to timestamp now, which costs nothing on a column that already is one.
+
+`post` loses most of its difference to that and to `RAND` with a seed. MySQL's seed makes its sequence
+repeatable; PostgreSQL seeds with `setseed()` in a statement of its own and cannot do it inside an
+expression, so the seed is dropped and recorded. An `ORDER BY RAND(5)` is still random, just not the same
+random twice.
+
+### What dbDelta needed
+
+`dbDelta` brings a table up to a declared schema by restating every piece of it, whether the piece is there
+or not. Four of its forms were untranslated, and together they were 166 of the errors in `db`.
+
+`ALTER TABLE t CHANGE COLUMN id id int(11) NOT NULL AUTO_INCREMENT` restates a column; the old name and the
+new one are the same. PostgreSQL has neither `CHANGE` nor `MODIFY` and takes a list of `ALTER COLUMN`
+sub-commands in one statement instead, which keeps the restatement atomic. The identity clause is dropped,
+because the column has its identity from the `CREATE TABLE` and `ADD GENERATED` on a column that has one is
+an error. A definition that makes a column nullable produces no `DROP NOT NULL`, because the same statement
+is issued for primary keys. A `CHANGE` that really renames is recorded and left alone, since PostgreSQL
+wants `RENAME COLUMN` in a statement of its own and the atomicity could not be kept.
+
+`ADD PRIMARY KEY (id)` on a table that has one answers "multiple primary keys for table". It is wrapped in
+a `DO` block that checks `pg_constraint` first, which is what dbDelta means by restating it.
+
+`ADD FULLTEXT KEY` becomes an ordinary index. PostgreSQL's full-text search is a different index on a
+different column type, and the query that would use it is not translated either, so the honest outcome is
+an index of the right name over the right column. dbDelta then finds what it asked for and stops asking.
+
+And `ADD KEY key_1 (column_1(10))` was leaving PostgreSQL to read `ADD KEY` as a column named KEY of type
+`key_1`, because the rule for that form matched a column list with no nested parentheses and a prefix
+length is a second pair of them. That is the third place today the same hole has been found: the inline
+index rule, the unique constraint, and now this.
+
+### The keyword that was being read as a type
+
+`ALTER TABLE wptests_users ALTER COLUMN user_login SET DEFAULT ''` was arriving at PostgreSQL as
+`ALTER COLUMN "user_login" text DEFAULT ''`. MySQL has a `SET` type, the DDL type map holds `set => text`,
+and the map was applied to every occurrence of the word. So every `SET DEFAULT` in an `ALTER TABLE` was
+being corrupted into a syntax error, and had been from the start.
+
+`SET` and `ENUM` are types only when a value list follows, and both are now matched with their list in a
+pass of their own. A bare `SET` is the keyword and is left alone.
+
+### Why `db` does not move
+
+Its numbers are unchanged at 2 errors and 29 failures with 19 skipped, and most of that is not reachable
+from here. `Tests_DB_Charset` aborts in `set_up_before_class` on `mysqli_get_server_info(null)`, and the
+stack says the receiver's class is `wpdb` itself: the class constructs its own `wpdb` subclass and so
+bypasses the drop-in altogether. It is testing mysqli, not the driver, which is the same category as the
+eleven tests in `db.php` that assert on MySQL the product. The rest are dbDelta comparing the SQL strings
+it would run against expected MySQL text.
+
+So the error count in that unit is worth driving down, because each error is a statement a plugin's own
+dbDelta would hit on activation, and the test count there is not.
