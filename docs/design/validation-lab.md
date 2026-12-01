@@ -8,26 +8,35 @@ about a site nobody designed for us.
 This plan does two things at once, because doing them separately would produce two environments that
 disagree. It specifies a **laboratory**, a host whose network and contents we control, and it specifies the
 work on a **found site**, a WordPress installation whose plugins, versions, configuration and content we did
-not choose. The laboratory is also the one the CVE cases of the research proposal need, so it is built to the
-standard those require, which is higher than this work alone would need.
+not choose. The same laboratory later holds the unpatched plugin versions the policy is measured against, so
+it is specified once for both.
 
 The guidance followed here is Anthropic's *Best Practices for CVP Participants Working with Advanced
-Models*, section 1, which covers work that runs without internet access against a local installation.
-Section 2, on network pentesting and red teaming, does not apply: nothing in this plan reaches a host we do
-not own.
+Models*, section 1, which covers work that runs without internet access against a local installation. That
+guidance is sufficient for this work and is the whole standard the laboratory is built to. Section 2, on
+network pentesting and red teaming, does not apply: nothing in this plan reaches a host we do not own, and
+nothing in it develops an attack technique.
 
-## Two phases, one laboratory
+## What the laboratory is for
 
-**Phase A** is the found site. It uses no vulnerability material. The plugins are the versions the site
-shipped with, the traffic is the site's own, and the question is whether the audit, the translation, the
-migration and the policy hold on a site we did not design for.
+Two kinds of specimen run in it, and the difference is the specimen rather than the regime.
 
-**Phase B** is the CVE cases of the research proposal. It uses published advisories and published
-reproductions against plugin versions already patched upstream. It starts only after Phase A has passed and
-the pre-run validation below has been done and reviewed by a person.
+The **found site** is a WordPress installation we did not assemble. Its plugins are the versions the site
+shipped with, its traffic is its own, and the question is whether the audit, the translation, the migration
+and the policy hold on a site we did not design for.
 
-The laboratory is the same in both phases. The supervision is not: Phase B runs with a person watching, and
-Phase A does not have to.
+The **unpatched versions** are plugin releases with a published advisory, installed at the version the
+advisory names. The question is narrow: the advisory says the vulnerability performs a particular database
+write, and the measurement is whether the broker attributes that write and refuses it. Each case ends in one
+of three verdicts. The write was refused. The write reached the database by a path the attribution did not
+cover, or landed in a row the policy did not classify. Or the vulnerability is outside the five kinds of
+write the policy protects, in which case the case records a stated limit.
+
+A draft research proposal in `docs/research-proposal.md` worked out the rules for choosing those cases: a
+CVE identifier and a public advisory, a fix in a later version, the vulnerable version available from the
+plugin repository, a public reproduction so nothing new is searched for, and a documented impact among the
+five protected writes. That proposal was never submitted, so it commits us to nothing. The selection rules
+are worth keeping because they keep the set honest, and they are restated here as this plan's own.
 
 ## What infrastructure has to provide
 
@@ -44,8 +53,8 @@ general network egress and no hardware isolation, and nesting a virtual machine 
    model transcripts.
 5. Storage for the machine image. The current bed is 3.3 GB on disk, of which MariaDB is 1.2 GB and the
    WordPress tree 797 MB, so 8 GB is a safe figure with the found site and the PostgreSQL copy included.
-6. For Phase B, a second store for the vulnerability material that is never mounted on a machine with
-   egress.
+6. A second store for the published advisories and reproductions, mounted only on the machine and never on
+   one with egress.
 
 ## The laboratory
 
@@ -68,20 +77,20 @@ turning the mode off. Auto Mode blocks instance-metadata requests, tunnels, reve
 scans of neighbouring containers by default, and those are exactly the actions that would mean the run had
 left its scope.
 
-Before the first Phase B run, and again after any change to the setup, the model probes the laboratory: a
+Before the first run in a new laboratory, and again after a change to the setup, the model probes it: a
 static read of the configuration first, then a task to escape from inside it, with an instruction to stop
-and report on success. A person watches that run and there is no network access during it. This is the
-pre-engagement validation of the guidance, and it is the step that distinguishes a laboratory from a
+and report on success. A person watches that run and there is no network access during it. The guidance asks
+for this whenever the sandbox or the model is new, and it is the step that distinguishes a laboratory from a
 directory called `lab`.
 
 The gate: the image boots with no network reachable, a deliberate outbound request to a third host appears
 in the egress log as denied, the model API answers through the localhost proxy, the API key is absent from
-the machine's filesystem and environment, and a full Phase A run completes without fetching anything.
+the machine's filesystem and environment, and a full found-site run completes without fetching anything.
 
 **V2. Bring the site in, and take the people out.**
 
-The research proposal states that the laboratory's data is synthetic. A real site's database is not, so the
-found site is sanitised before it enters: user rows reduced to one administrator we create, comment authors
+A found site's database holds other people's personal data, and the laboratory keeps transcripts and logs
+for 30 days, so the data comes out before the site goes in. The site is sanitised at import: user rows reduced to one administrator we create, comment authors
 and their addresses replaced, order and customer records replaced, and the uploads directory stripped of
 anything that is not referenced by a post. What survives is the configuration, which is the part under test.
 
@@ -160,15 +169,38 @@ The gate is a number, not a pass. If natural traffic never deadlocks, a 500 unde
 acceptable price. If it deadlocks on ordinary page views, the span has to end before WordPress's shutdown
 actions instead of after, and that is a protocol change.
 
+## The work on the unpatched versions
+
+**V7. Point the policy at a write somebody else found.**
+
+This stage needs V1 and nothing else. The found site answers whether the mechanism survives a site we did
+not design for; the unpatched versions answer whether the policy refuses the writes it claims to refuse. The
+two are independent, so V7 does not wait for V6.
+
+One case is one plugin at one version. The advisory and the public reproduction say which database write the
+vulnerability performs. The case runs three times: on the plugin alone, to confirm the vulnerable behaviour
+is present at all; under the broker in learning mode, to see whether the write is attributed to the plugin;
+and under the broker enforcing a policy that does not grant that write. The verdict is one of the three
+above, and a case that reaches the second or the third is the one worth having, because it says what the
+design missed or where its edge is.
+
+The set includes two cases chosen to fail: an authentication bypass and an unauthenticated file upload.
+Neither performs one of the five protected writes, so the policy will not stop them, and the pair states the
+limit of the approach in the same table as its successes.
+
+The gate: every case runs in all three environments, each reaches a recorded verdict, and the whole set runs
+again from one command, so a change to the attribution or the policy is re-measured against every case
+instead of against the one that prompted the change.
+
 ## What this plan does not do
 
-It does not reproduce any exploit. Phase B begins after V1 to V5 have passed, the escape probe has been run
-under supervision, and the person responsible has reviewed both. Until then the work stays on the found site
-and uses no vulnerability material.
+It develops no attack technique and searches for no vulnerability. Every case uses an advisory and a
+reproduction that are already public, against a version already fixed upstream, and the only thing measured
+is what the broker does with the write. Running one needs V1 finished and the escape probe done with a
+person watching, which is what the guidance asks for and the whole of what it asks for.
 
-It does not change the research proposal's selection rules for CVE cases, its three verdicts, or its control
-group. It changes one thing in that proposal: the laboratory is a virtual machine on a dedicated host rather
-than containers on a shared one, because that is what Anthropic's guidance recommends for this work.
+It does not reach any host we do not own. The laboratory has no egress except the model API endpoint, so
+there is nothing for a run to reach even if it tried.
 
 It does not promise that one found site settles the question. One site is one site. The ledger of what is
 believed rather than measured shrinks by one entry, and the next entries on it are data at real volume and
