@@ -260,8 +260,12 @@ class Bed_PG_DB extends Bed_Attribution_DB {
                 . str_replace( "\n", ' ', $query ) . "\t" . str_replace( "\n", ' ', $pg_sql ) . "\n", FILE_APPEND );
         }
         if ( $calc ) {
-            // the same query without its window: how many rows the page is a part of
-            $body = preg_replace( '/\s+LIMIT\s+\d+(\s+OFFSET\s+\d+)?\s*$/i', '', $pg_sql );
+            // The same query without its window: how many rows the page is a part of. The broker's tag
+            // sits after the LIMIT, so an expression anchored at the end of the statement never matched
+            // it and the count was taken over the limited query. WooCommerce's shop then reported
+            // "Showing all 16 results" where MySQL said "1-16 of 17", and the seventeenth product had no
+            // page to be on. Nothing errored: a wrong count is a wrong answer, not a failure.
+            $body = preg_replace( '/\s+LIMIT\s+\d+(\s+OFFSET\s+\d+)?\s*(\/\*.*?\*\/)?\s*$/is', '', $pg_sql );
             $cnt = @pg_query( $this->pg, 'SELECT count(*) AS c FROM (' . $body . ') "bed_calc"' );
             $this->found_rows = $cnt ? (int) ( pg_fetch_assoc( $cnt )['c'] ?? 0 ) : 0;
             if ( ! $cnt ) $this->note( 'FOUNDROWS', 'the count for SQL_CALC_FOUND_ROWS could not be taken' );

@@ -629,3 +629,72 @@ needs the scanner to ask whether a literal reaches a database call rather than w
 and that is not built. Until it is, a site with a security plugin carrying SQL samples cannot reach green
 without someone reading two files, which is the right failure: it costs a person ten minutes and it never
 calls a real blocker handled.
+
+## The read oracle, pointed at a real migration, and what it caught
+
+The oracle had only ever compared MySQL against MySQL, which shows that the masks are stable and nothing
+else. Pointed at PostgreSQL it found two faults, and the error count would have reported the migration as
+clean: **zero PostgreSQL errors, twenty of twenty-one pages different**.
+
+The run is ordered so that drift cannot be mistaken for a fault. The baseline is recorded on MySQL first,
+then MySQL is copied into PostgreSQL with nothing serving, so PostgreSQL holds the state the baseline
+describes rather than the state from before it. The copy reported 151 of 151 tables and 26,327 rows on each
+side.
+
+### A wrong count, with no error
+
+WooCommerce's shop said `Showing 1-16 of 17 results` on MySQL and `Showing all 16 results` on PostgreSQL,
+and the `<link rel="next">` to page two was absent, so the seventeenth product had no page to be on.
+
+Both databases hold 18 published products, and the shop's own query returns the same 17 identifiers on each
+once the catalogue exclusion is applied. The query was right; the count was wrong. `SQL_CALC_FOUND_ROWS` is
+emulated by running the query again without its window, and the expression that removed the window was
+anchored at the end of the statement:
+
+```php
+preg_replace( '/\s+LIMIT\s+\d+(\s+OFFSET\s+\d+)?\s*$/i', '', $pg_sql )
+```
+
+The broker's own tag sits after the `LIMIT`, so the anchor never matched, the window was never removed, and
+the count was taken over the sixteen rows the page had already asked for. Allowing a trailing comment fixes
+it, and the shop reports `1-16 of 17` with its second page back.
+
+This is the fault the oracle exists for. No statement failed, so the error count stayed at zero, and the
+row counts agreed table by table. A wrong answer is not a failure, and only a comparison of answers finds
+one.
+
+### Twenty pages that differ because the order was never specified
+
+Every remaining difference is the same 511 bytes: the Latest Posts block. Fifteen posts share each
+`post_date` on this bed, and WordPress orders that query by `post_date DESC` with no tie-break, so the
+result is undetermined and each engine resolves it its own way.
+
+```
+mariadb:    3200 3199 3198 3197 3196 3195 3194 3193 3192 3191
+postgresql: 3199 3196 3198 3200 3197 3188 3187 3189 3184 3185
+```
+
+Products order identically, because `menu_order, post_title` is close to a total order. It is only the
+tied keys that move.
+
+No translation can fix this, because there is nothing to translate: the statement does not say what the
+order should be. What can fix it is the broker, and the argument for doing so is stronger than it first
+looks. The site's output is *already* undetermined on MySQL. Two MySQL servers may answer differently, and
+a MySQL upgrade may change the answer, so a page whose content depends on a tie is not stable today either.
+A tie-break appended by the broker to an `ORDER BY` that is not already total, the primary key being the
+obvious candidate, would make the site deterministic on both engines and make a before-and-after comparison
+possible at all. The cost is that such a page changes once, when the tie-break arrives.
+
+That is a decision about the site's output and not a bug fix, so it is recorded here rather than made.
+
+### The capture was losing its statements
+
+Found while reading the capture for the count bug. The writer replaced carriage returns and newlines with
+spaces and left tabs alone, and WordPress formats its SQL with tabs. One shop page put 29 tab-separated
+fields on a line whose format promises four, so every tool that reads the fourth field was getting the
+first few words of the statement. `SELECT SQL_CALC_FOUND_ROWS wp_posts.ID` was the whole of what the
+capture appeared to contain. The tab now goes with the newlines, and a page's capture is 639 lines of four
+fields each.
+
+This matters beyond the reading of it. The audit's own confirmation patterns search the capture as text, so
+they were unaffected, but anything that splits on tabs to recover a statement was reading a fragment.

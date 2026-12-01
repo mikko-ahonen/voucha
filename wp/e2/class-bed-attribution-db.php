@@ -287,7 +287,11 @@ class Bed_Attribution_DB extends wpdb {
         }
         if ( getenv( 'BED_CAPTURE' ) ) {
             $ms = ( hrtime( true ) - $q0 ) / 1e6;
-            file_put_contents( getenv( 'BED_CAPTURE' ), self::$request_id . "\t" . implode( ',', $stack ) . "\t" . sprintf( '%.2f', $ms ) . "\t" . str_replace( [ "\r", "\n" ], ' ', $query ) . "\n", FILE_APPEND | LOCK_EX );
+            // The tab goes with the newlines. WordPress formats its SQL with both, so a statement left as
+            // written carries tabs of its own and the line stops being four fields: one shop page put 29
+            // of them on a line, and every tool that reads the fourth field got the first few words of
+            // the statement and nothing else.
+            file_put_contents( getenv( 'BED_CAPTURE' ), self::$request_id . "\t" . implode( ',', $stack ) . "\t" . sprintf( '%.2f', $ms ) . "\t" . str_replace( [ "\r", "\n", "\t" ], ' ', $query ) . "\n", FILE_APPEND | LOCK_EX );
         }
         return $r;
     }
