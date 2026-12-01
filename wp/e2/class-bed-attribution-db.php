@@ -239,6 +239,16 @@ class Bed_Attribution_DB extends wpdb {
 
     public function query( $query ) {
         self::wire();
+        // wpdb::prepare replaces every literal percent sign in the finished statement with a sentinel of
+        // the form {sha256}, so that a later prepare cannot read it as a placeholder, and wpdb::query puts
+        // them back by adding remove_placeholder_escape to the query filter at priority 0. A driver that
+        // overrides the execution and does not call wpdb::query never reaches that line, and the sentinel
+        // goes to the database: DATE_FORMAT(d, '%H.%i') arrives as DATE_FORMAT(d, '{hash}H.{hash}i'), and
+        // so does every LIKE pattern prepare built. Undoing it here means both drivers see the statement
+        // WordPress meant, and the tag and the capture record that rather than the sentinel.
+        if ( method_exists( $this, 'remove_placeholder_escape' ) ) {
+            $query = $this->remove_placeholder_escape( $query );
+        }
         $t = hrtime( true );
         $stack = self::participants();
         self::$walk_us += ( hrtime( true ) - $t ) / 1000;

@@ -93,7 +93,22 @@ class Bed_PG_Translator {
         'CONVERT_TZ'  => 'timezone(%3$s, timezone(%2$s, %1$s))',
     ];
     private const EXTRACT_OF = [ 'YEAR_SYMBOL' => 'YEAR', 'MONTH_SYMBOL' => 'MONTH', 'DAY_SYMBOL' => 'DAY',
-                                 'DAYOFMONTH_SYMBOL' => 'DAY', 'HOUR_SYMBOL' => 'HOUR', 'MINUTE_SYMBOL' => 'MINUTE' ];
+                                 'DAYOFMONTH_SYMBOL' => 'DAY', 'HOUR_SYMBOL' => 'HOUR', 'MINUTE_SYMBOL' => 'MINUTE',
+                                 'SECOND_SYMBOL' => 'SECOND' ];
+
+    /**
+     * MySQL's DATE_FORMAT specifiers, in PostgreSQL's to_char spelling.
+     *
+     * FM suppresses the padding that to_char adds by default and MySQL does not, so %c on the third month
+     * gives 3 and not 03. What is absent is absent on purpose: %U and %u number weeks by rules PostgreSQL
+     * has no template for, and emitting a near-enough answer for a date is worse than refusing.
+     */
+    private const DATE_FORMAT_OF = [
+        '%Y' => 'YYYY', '%y' => 'YY', '%m' => 'MM', '%c' => 'FMMM', '%d' => 'DD', '%e' => 'FMDD',
+        '%H' => 'HH24', '%k' => 'FMHH24', '%h' => 'HH12', '%I' => 'HH12', '%l' => 'FMHH12',
+        '%i' => 'MI', '%s' => 'SS', '%S' => 'SS', '%f' => 'US', '%p' => 'AM',
+        '%M' => 'FMMonth', '%b' => 'Mon', '%W' => 'FMDay', '%a' => 'Dy', '%j' => 'DDD', '%%' => '%',
+    ];
 
     /**
      * The conflict target for an upsert. MySQL's ON DUPLICATE KEY means any unique key; PostgreSQL needs one
@@ -181,6 +196,24 @@ class Bed_PG_Translator {
         $out = self::empty_in( $out, $res );
         $out = self::numeric_empty( $out, $res );
         $out = self::boolean_operand( $out, $res );
+        $out = self::cast_types( $out, $res );
+        // MySQL deletes from several tables in one statement, naming them before the FROM. PostgreSQL has
+        // no such form and there is no rewriting that preserves it, so the statement is recorded as
+        // residue and left to fail rather than turned into a delete from one table, which would leave the
+        // other half of the rows behind without saying so.
+        if ( preg_match( '/^\s*DELETE\s+(?!FROM\b)(?!LOW_PRIORITY\b)(?!QUICK\b)(?!IGNORE\b)[\w"$.]+\s*,/i', $out ) )
+            $res['a DELETE naming more than one table: PostgreSQL has no multi-table delete'] = 1;
+        $out = self::text_compared_to_number( $out, $res );
+        // MySQL compares a formatted date to a number by coercing the string, which is how WordPress's
+        // date_query asks for an hour range: DATE_FORMAT(d, '%H.%i') >= 9.000000. to_char returns text, so
+        // the cast has to be put back or PostgreSQL refuses the comparison.
+        $out = preg_replace( '/(to_char\((?:[^()]|\([^()]*\))*\))\s*(<=|>=|<>|!=|=|<|>)\s*(-?\d+(?:\.\d+)?)(?![\w.])/i',
+                             '$1::numeric $2 $3', $out );
+        // And the other direction. A meta query asks for a number that looks like a string:
+        // CAST(meta_value AS DECIMAL(10,2)) LIKE '%.3%'. MySQL turns the decimal back into characters for
+        // the comparison and PostgreSQL has no operator for a pattern against a number.
+        $out = preg_replace( '/(CAST\s*\((?:[^()]|\([^()]*\))*AS\s+numeric(?:\s*\([^()]*\))?\s*\))\s*(?=I?LIKE\b)/i',
+                             '$1::text ', $out );
         $out = self::text_arithmetic( $out, $res );
         $out = self::date_arithmetic( $out, $res );
         if ( self::$repair_group_by ) $out = self::group_by_select( $out, $res );
@@ -361,6 +394,64 @@ class Bed_PG_Translator {
             static function ( $m ) { return $m[1] . ' ' . ( $m[2] === '0' ? 'false' : 'true' ); },
             $pg );
         if ( $out !== $pg ) $res['an integer used as a truth value: MySQL reads 0 as false, PostgreSQL will not'] = 1;
+        return $out;
+    }
+
+    /**
+     * MySQL's cast target names, which PostgreSQL does not have.
+     *
+     * Anchored on the closing parenthesis of the cast, so an alias that happens to be called signed is
+     * left alone. SIGNED and UNSIGNED both become bigint: PostgreSQL has no unsigned integer, and a
+     * column that held one is bigint after the load for the same reason.
+     */
+    private static function cast_types( string $pg, array &$res ): string {
+        $out = preg_replace( '/\bAS\s+(?:SIGNED|UNSIGNED)(?:\s+INTEGER)?\s*\)/i', 'AS bigint)', $pg );
+        $out = preg_replace( '/\bAS\s+CHAR(?:\s*\(\s*\d+\s*\))?\s*\)/i', 'AS text)', $out );
+        $out = preg_replace( '/\bAS\s+DECIMAL(\s*\(\s*\d+\s*(?:,\s*\d+\s*)?\))?\s*\)/i', 'AS numeric$1)', $out );
+        // AS BINARY becomes text and not bytea. WordPress casts to BINARY to ask for a case-sensitive
+        // comparison rather than for bytes, and bytea has none of the text operators the comparison then
+        // uses: CAST(meta_key AS bytea) ~ 'pattern' has no meaning. The case sensitivity is carried by the
+        // operator instead, below.
+        $out = preg_replace( '/\bAS\s+BINARY(?:\s*\(\s*\d+\s*\))?\s*\)/i', 'AS text)', $out );
+        // MySQL's BINARY prefix operator says "compare these bytes, not these characters", which in
+        // PostgreSQL is the difference between ~ and ~* and between LIKE and ILIKE. The keyword goes and
+        // the operator beside it loses its case folding.
+        $out = preg_replace( '/~\*\s+BINARY\s+/i', '~ ', $out );
+        $out = preg_replace( '/\bILIKE\s+BINARY\s+/i', 'LIKE ', $out );
+        $out = preg_replace( '/\bBINARY\s+(?=[\x27(])/i', '', $out );
+        if ( $out !== $pg ) $res['a MySQL cast target renamed'] = 1;
+        return $out;
+    }
+
+    /**
+     * A text column compared to a number.
+     *
+     * WordPress declares comment_approved and post_status as text and compares them to numbers, which
+     * MySQL coerces and PostgreSQL refuses with "operator does not exist: character varying = integer".
+     *
+     * The two kinds of comparison need opposite treatment and getting that backwards is worse than not
+     * translating at all. For equality the number becomes a string, because the column holds the digits
+     * and a value MySQL would coerce to zero, "spam" in comment_approved, must not stop the statement.
+     * For an ordering comparison the string is cast instead, because quoting would compare lexically and
+     * '9' >= '10' is true that way and false as arithmetic. The cast is unguarded on purpose: a column
+     * holding something that is not a number will stop the statement rather than order a page wrongly.
+     */
+    private static function text_compared_to_number( string $pg, array &$res ): string {
+        $col_re = '[A-Za-z_][\w$]*(?:\.[A-Za-z_][\w$]*)?|"[^"]+"(?:\."[^"]+")?';
+        $num_re = '-?\d+(?:\.\d+)?';
+        $out = preg_replace_callback(
+            '/(' . $col_re . ')\s*(=|<>|!=|<=|>=|<|>)\s*(' . $num_re . ')(?![\w.])/',
+            static function ( $m ) use ( &$res ) {
+                $col = str_replace( '"', '', $m[1] );
+                if ( ! self::is_text_column( $col ) ) return $m[0];
+                if ( $m[2] === '=' || $m[2] === '<>' || $m[2] === '!=' ) {
+                    $res['a text column compared to a number: the number is quoted'] = 1;
+                    return $m[1] . ' ' . $m[2] . " '" . $m[3] . "'";
+                }
+                $res['a text column ordered against a number: the column is cast to numeric'] = 1;
+                return 'NULLIF(' . $m[1] . ", '')::numeric " . $m[2] . ' ' . $m[3];
+            },
+            $pg );
         return $out;
     }
 
@@ -670,6 +761,56 @@ class Bed_PG_Translator {
                     $parts[] = 'ILIKE'; break;
                 case $name === 'SQL_CALC_FOUND_ROWS_SYMBOL':
                     break;                                                          // dropped
+                case $name === 'WEEK_SYMBOL' && ( $toks[ $i + 1 ] ?? null ) && $toks[ $i + 1 ]->get_name() === 'OPEN_PAR_SYMBOL':
+                    // MySQL's WEEK takes an optional mode saying which day starts a week and whether the
+                    // year's first partial week counts. PostgreSQL's EXTRACT(WEEK) is ISO-8601 only, which
+                    // is MySQL's mode 3. Any other mode is answered with the ISO week and recorded, since
+                    // the alternative is refusing a query WordPress uses for archive links.
+                    [ $inner, $i ] = self::take_parens( $toks, $i + 1 );
+                    $args = self::split_args( $inner );
+                    if ( count( $args ) > 1 ) $res['WEEK with a mode: answered as the ISO week, which is mode 3'] = 1;
+                    $parts[] = 'EXTRACT(WEEK FROM ' . self::emit( $args[0] ?? $inner, $res ) . ')::int'; break;
+                case $name === 'DATE_FORMAT_SYMBOL' || ( $name === 'IDENTIFIER' && strcasecmp( $val, 'DATE_FORMAT' ) === 0 ):
+                    if ( ! ( $toks[ $i + 1 ] ?? null ) || $toks[ $i + 1 ]->get_name() !== 'OPEN_PAR_SYMBOL' ) {
+                        $parts[] = $val; break;
+                    }
+                    [ $inner, $j ] = self::take_parens( $toks, $i + 1 );
+                    $args = self::split_args( $inner );
+                    $fmt = count( $args ) > 1 ? self::emit( $args[1], $res ) : null;
+                    $tmpl = $fmt !== null ? self::to_char_format( $fmt ) : null;
+                    if ( $tmpl === null ) {
+                        // A format assembled at runtime, or one with a specifier to_char cannot express.
+                        // Left as it stands so the statement fails loudly rather than formatting a date wrong.
+                        $res['DATE_FORMAT with a format this cannot express'] = 1;
+                        $parts[] = $val; break;
+                    }
+                    $parts[] = 'to_char(' . self::emit( $args[0], $res ) . ', ' . $tmpl . ')';
+                    $i = $j; break;
+                case ( $name === 'IDENTIFIER' || $name === 'FIELD_SYMBOL' ) && strcasecmp( $val, 'FIELD' ) === 0
+                      && ( $toks[ $i + 1 ] ?? null ) && $toks[ $i + 1 ]->get_name() === 'OPEN_PAR_SYMBOL':
+                    // MySQL's FIELD gives the position of its first argument among the rest, which is how
+                    // WordPress keeps a list of posts in the order it asked for them. PostgreSQL has
+                    // array_position, which answers NULL where FIELD answers 0, and 0 sorts before
+                    // everything in MySQL while NULL sorts after it in PostgreSQL. The COALESCE is what
+                    // keeps an ORDER BY in the same order. Everything is compared as text, because FIELD
+                    // compares a bigint column against integer literals and the array has to have one type.
+                    [ $inner, $j ] = self::take_parens( $toks, $i + 1 );
+                    $args = self::split_args( $inner );
+                    if ( count( $args ) < 2 ) { $parts[] = $val; break; }
+                    $needle = self::emit( array_shift( $args ), $res );
+                    $hay = [];
+                    foreach ( $args as $a ) $hay[] = self::emit( $a, $res );
+                    $parts[] = 'COALESCE(array_position(ARRAY[' . implode( ', ', $hay ) . ']::text[], ('
+                        . $needle . ')::text), 0)';
+                    $i = $j; break;
+                case $name === 'REGEXP_SYMBOL' || $name === 'RLIKE_SYMBOL':
+                    // MySQL's REGEXP ignores case for a non-binary collation, so the case-insensitive
+                    // operator is the honest translation. A NOT already emitted has to be taken back,
+                    // because PostgreSQL spells the negation in the operator and not before the operand.
+                    if ( $parts && strcasecmp( end( $parts ), 'NOT' ) === 0 ) { array_pop( $parts ); $parts[] = '!~*'; }
+                    else $parts[] = '~*';
+                    $res['REGEXP as ~*: the two dialects agree on ordinary patterns and not on all of them'] = 1;
+                    break;
                 case isset( self::EXTRACT_OF[ $name ] ) && ( $toks[ $i + 1 ] ?? null ) && $toks[ $i + 1 ]->get_name() === 'OPEN_PAR_SYMBOL':
                     [ $inner, $i ] = self::take_parens( $toks, $i + 1 );
                     $parts[] = 'EXTRACT(' . self::EXTRACT_OF[ $name ] . ' FROM ' . self::emit( $inner, $res ) . ')::int'; break;
@@ -874,6 +1015,42 @@ class Bed_PG_Translator {
         }
         return [ $inner, $n - 1 ];
     }
+    /** The arguments of a call, split on the commas that belong to it rather than to a nested call. */
+    private static function split_args( array $toks ): array {
+        $out = []; $cur = []; $depth = 0;
+        foreach ( $toks as $t ) {
+            $nm = $t->get_name();
+            if ( $nm === 'OPEN_PAR_SYMBOL' ) $depth++;
+            if ( $nm === 'CLOSE_PAR_SYMBOL' ) $depth--;
+            if ( $nm === 'COMMA_SYMBOL' && $depth === 0 ) { $out[] = $cur; $cur = []; continue; }
+            $cur[] = $t;
+        }
+        if ( $cur ) $out[] = $cur;
+        return $out;
+    }
+
+    /**
+     * A MySQL date format as a to_char template, or null when it cannot be one.
+     *
+     * The format has to be a literal: one built at runtime cannot be rewritten here, and guessing would
+     * put a wrongly formatted date into a page with nothing to show that it happened. An unknown specifier
+     * returns null for the same reason.
+     */
+    private static function to_char_format( string $literal ): ?string {
+        $t = trim( $literal );
+        if ( strlen( $t ) < 2 || $t[0] !== "'" || substr( $t, -1 ) !== "'" ) return null;
+        $fmt = str_replace( "''", "'", substr( $t, 1, -1 ) );
+        $out = '';
+        for ( $i = 0; $i < strlen( $fmt ); $i++ ) {
+            if ( $fmt[ $i ] !== '%' ) { $out .= $fmt[ $i ]; continue; }
+            $spec = substr( $fmt, $i, 2 );
+            if ( ! isset( self::DATE_FORMAT_OF[ $spec ] ) ) return null;
+            $out .= self::DATE_FORMAT_OF[ $spec ];
+            $i++;
+        }
+        return "'" . str_replace( "'", "''", $out ) . "'";
+    }
+
     /** Join emitted pieces with spacing that keeps SQL valid and readable. */
     private static function join_sql( array $parts ): string {
         $s = ''; $noSpaceBefore = [ ',', ')', '.', ';' ]; $noSpaceAfter = [ '(', '.' ];

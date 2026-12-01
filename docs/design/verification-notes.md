@@ -867,3 +867,65 @@ newline, so one record became two lines and a duplicate-key error read as having
 the harness never truncated that log between runs, so removing an error looked like changing nothing
 because the old error was still in the file. The capture had the identical fault with tabs. Every separator
 is now neutralised in every field.
+
+## Six more faults, and the one that was worth all the others
+
+Working down core's suite from the two biggest units.
+
+| unit | before | after |
+|---|---|---|
+| canonical | 0e 88f | 0e 3f |
+| query | 3e 83f | 0e 12f |
+
+MariaDB answers canonical with one failure and query with none, so query is now 12 behind and canonical 2.
+
+**The placeholder escape was never removed.** `wpdb::prepare` replaces every literal percent sign in the
+finished statement with a sentinel of the form `{sha256}`, so a later `prepare` cannot read it as a
+placeholder, and `wpdb::query` puts them back by adding `remove_placeholder_escape` to the `query` filter
+at priority 0. The PostgreSQL driver overrides the execution and never reaches that line, so the sentinel
+went to the database. `DATE_FORMAT(d, '%H.%i')` arrived as `DATE_FORMAT(d, '{hash}H.{hash}i')`, and so did
+every `LIKE` pattern `prepare` had built, and so did the permalink structure, which is nothing but percent
+signs. That one fault accounts for 85 of canonical's 88 failures. It is undone in the broker now, so both
+drivers see the statement WordPress meant and the tag and the capture record that instead of the sentinel.
+No stored value on the bed carries a sentinel, on either side, so nothing was written wrong there.
+
+The other five are each a coercion MySQL performs and PostgreSQL will not, put back where it is needed.
+
+**SECOND**, which the audit's list of handled constructs claimed and the translator did not have. YEAR,
+MONTH, DAY, HOUR and MINUTE were there; SECOND was in neither.
+
+**WEEK with a mode.** MySQL's second argument says which day starts a week and whether a partial first
+week counts. `EXTRACT(WEEK)` is ISO-8601 only, which is MySQL's mode 3. Any other mode is answered with the
+ISO week and recorded, because refusing would refuse a query WordPress uses for archive links.
+
+**DATE_FORMAT** as `to_char`, with a specifier table. A format built at runtime, or one using `%U` or `%u`
+which PostgreSQL has no template for, is left alone and recorded: a wrongly formatted date in a page shows
+nothing, and a failing statement shows something.
+
+**FIELD** as `COALESCE(array_position(ARRAY[...]::text[], x::text), 0)`. It is how WordPress keeps posts in
+an order it asked for. `array_position` answers NULL where FIELD answers 0, and 0 sorts first in MySQL
+while NULL sorts last in PostgreSQL, so the COALESCE is what keeps the order. Everything is compared as
+text because the array needs one type and FIELD is given a bigint column and integer literals.
+
+**MySQL's cast targets and its BINARY operator.** SIGNED and UNSIGNED become bigint, CHAR becomes text,
+DECIMAL becomes numeric. BINARY becomes text and not bytea: WordPress casts to BINARY to ask for a
+case-sensitive comparison, not for bytes, and bytea has none of the operators that comparison then uses.
+The case sensitivity moves into the operator, so `REGEXP BINARY` becomes `~` rather than `~*` and
+`LIKE BINARY` stays `LIKE` rather than becoming `ILIKE`.
+
+**A text column compared to a number**, which needed opposite treatment in its two forms and getting that
+backwards would have been worse than leaving it. For equality the number is quoted, because the column
+holds the digits and a value MySQL coerces to zero, `spam` in `comment_approved`, must not stop the
+statement. For an ordering comparison the column is cast instead, because quoting compares lexically and
+`'9' >= '10'` is true that way and false as arithmetic. Two more of the same family: a `to_char` result
+compared to a number is cast to numeric, and a numeric cast that a `LIKE` is applied to is cast back to
+text, which is what a meta query asking for `CAST(meta_value AS DECIMAL(10,2)) LIKE '%.3%'` needs.
+
+**And one left as residue rather than translated.** MySQL deletes from several tables in one statement,
+naming them before the FROM. PostgreSQL has no such form, and no rewriting preserves it, so the statement
+is recorded and left to fail. Turning it into a delete from one table would leave the other half of the
+rows behind and say nothing.
+
+S3's gate is unchanged through all of it: 39 requests, no failures, one order, 50 of 50 spans committed,
+nothing untranslated. Its PostgreSQL error count fell from 44 to 36, which is the eight Akismet statements
+comparing `comment_approved` to an integer.
