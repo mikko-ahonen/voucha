@@ -158,12 +158,35 @@ It is not translated. Doing it faithfully means `lower(col) = lower(literal)` wh
 column, which costs every index on such a column unless a functional index is added beside it, and it
 changes equality for every plugin table as well as core's. The one test that depends on it,
 `WP_Test_REST_Users_Controller::test_update_item_existing_email_case_not_own`, checks that an email
-differing only in case is refused as a duplicate. A switch, like the ORDER BY tie-break, is the shape this
-would take; the decision is about what a site does and has not been made.
+differing only in case is refused as a duplicate. It is a switch, like the ORDER BY tie-break:
+`BED_PG_CI=1` rewrites equality and `IN` against a text column as `lower(col) = lower(literal)`. Off by
+default, because it changes what a site finds and because `lower(col)` cannot use an ordinary index on
+`col`, so a site that turns it on wants a matching expression index beside each one that matters.
+
+Measured: it closes `Tests_Term_Cache::test_get_term_by_name_cache_update`, which asks for `'burrito'` and
+must find `'Burrito'`, and `WP_Test_REST_Users_Controller::test_update_item_existing_email_case_not_own`,
+and changes nothing in `post`, `option`, `canonical` or `comment`.
+
+Two things had to be got right. The pass applies from the `WHERE` clause onwards and no earlier: an
+assignment is an equals sign too, and applied to the whole statement it turned `SET slug = 'taco'` into
+`SET lower(slug) = lower('taco')`, which PostgreSQL refuses, so the update silently did not happen and 58
+of the term unit's tests failed where 2 had. And it has to cover `IN`, because that is how
+`WP_Term_Query` asks for a term by name.
+
+The obvious alternative does not work. PostgreSQL 12 and later can give a column a non-deterministic ICU
+collation, under which `=` ignores case exactly as MySQL's `_ci` collations do, and indexes keep working.
+But `LIKE` is not supported on a non-deterministic collation at all — "nondeterministic collations are not
+supported for LIKE" — and WordPress matches patterns against the same columns it compares for equality, so
+the collation that would fix the one breaks the other.
 
 **LIKE escaping differs.** A backslash in a pattern means something different to each engine.
 `test_like_query` fails on ten of its data sets for this reason, and the difference is stated rather than
 closed.
+
+**`information_schema.TABLES` carries the next AUTO_INCREMENT value.** WordPress reads it to find out
+what the next user's id will be before that user exists — `count_user_posts()` is tested on exactly that.
+PostgreSQL keeps the number in the sequence behind the identity column, where `last_value` is NULL until
+the sequence is first used and the next value is one past it otherwise.
 
 **information_schema names its columns in upper case.** A query over it has to keep that case, which is
 why `information_schema` is a separate pass rather than part of the identifier rule.

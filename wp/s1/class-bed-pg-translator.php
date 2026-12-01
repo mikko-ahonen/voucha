@@ -28,6 +28,20 @@ class Bed_PG_Translator {
      * It is a product decision and not a translation fault, so it is a switch rather than a rule.
      */
     public static $tiebreak = false;
+
+    /**
+     * Whether equality on a text column ignores case, as MySQL's collations make it.
+     *
+     * Off by default, for the same reason as the tie-break: it changes what a site finds. Every column in
+     * WordPress's schema is declared utf8mb4_unicode_ci or utf8mb4_general_ci, and those collations
+     * compare without regard to case, so MySQL finds 'Burrito' when asked for 'burrito' and finds an
+     * account registered as Alice@Example.com when asked for alice@example.com. PostgreSQL compares bytes.
+     *
+     * It is the same quirk LIKE to ILIKE already handles, wearing a different operator. The cost is that
+     * lower(col) = lower(literal) cannot use an ordinary index on col, so a site that turns this on wants
+     * a matching expression index beside each one that matters.
+     */
+    public static $ci_equality = false;
     private static $col_alias_at = []; // token index of each AS that introduces a column alias
 
     /** The rewriters, built from the spec: each takes the argument list and returns the PostgreSQL call. */
@@ -214,6 +228,7 @@ class Bed_PG_Translator {
         $out = self::insert_ignore( $out, $res );
         $out = self::update_changed_rows( $out, $res );
         $out = self::text_compared_to_number( $out, $res );
+        if ( self::$ci_equality ) $out = self::ci_equality( $out, $res );
         // MySQL compares a formatted date to a number by coercing the string, which is how WordPress's
         // date_query asks for an hour range: DATE_FORMAT(d, '%H.%i') >= 9.000000. to_char returns text, so
         // the cast has to be put back or PostgreSQL refuses the comparison.
@@ -1026,6 +1041,50 @@ class Bed_PG_Translator {
     }
 
     /**
+     * Equality on a text column, compared without regard to case as MySQL's collations compare it.
+     *
+     * Only a text column against a string literal, and only when the schema says the column is text. A
+     * column-to-column comparison is left alone: MySQL would ignore case there too, but the literal case
+     * is the one WordPress depends on -- get_term_by('name', 'burrito') must find 'Burrito', and
+     * get_user_by('email', 'Alice@Example.com') must find the account registered in lower case -- and
+     * every column this touches is one more index that cannot be used.
+     *
+     * The literals are already masked when this runs, so a value that looks like a comparison cannot be
+     * mistaken for one.
+     */
+    private static function ci_equality( string $pg, array &$res ): string {
+        // From the WHERE clause onwards, and no earlier. An assignment is an equals sign too: applied to
+        // the whole statement this turned "SET slug = 'taco'" into "SET lower(slug) = lower('taco')",
+        // which PostgreSQL refuses, so the update silently did not happen and 58 of the term unit's tests
+        // failed where 2 had. The pass is worth nothing in a SET list and everything after a WHERE.
+        $at = self::top_level( $pg, 'WHERE' );
+        if ( $at === false ) return $pg;
+        $head = substr( $pg, 0, $at );
+        $tail = substr( $pg, $at );
+        $out = $head . preg_replace_callback(
+            '/((?:"[\w$]+"|[A-Za-z_][\w$]*)(?:\s*\.\s*(?:"[\w$]+"|[A-Za-z_][\w$]*))?)\s*(=|<>|!=)\s*(\x27\d{3,}\x27)/',
+            static function ( $m ) use ( &$res ) {
+                $col = str_replace( [ '"', ' ' ], '', $m[1] );
+                if ( ! self::is_text_column( $col ) ) return $m[0];
+                $res['equality on a text column made case-insensitive, as MySQL compares it'] = 1;
+                return 'lower(' . $m[1] . ') ' . $m[2] . ' lower(' . $m[3] . ')';
+            }, $tail );
+        // And an IN list, which is how WP_Term_Query asks for a term by name: t.name IN ('burrito').
+        // Only when every element is a literal, because lower() of an expression list is a different
+        // question and not one WordPress asks.
+        return preg_replace_callback(
+            '/((?:"[\\w$]+"|[A-Za-z_][\\w$]*)(?:\\s*\\.\\s*(?:"[\\w$]+"|[A-Za-z_][\\w$]*))?)\\s+(NOT\\s+)?IN\\s*\\(\\s*((?:\\x27\\d{3,}\\x27\\s*,\\s*)*\\x27\\d{3,}\\x27)\\s*\\)/i',
+            static function ( $m ) use ( &$res ) {
+                $col = str_replace( [ '"', ' ' ], '', $m[1] );
+                if ( ! self::is_text_column( $col ) ) return $m[0];
+                $vals = [];
+                foreach ( explode( ',', $m[3] ) as $v ) $vals[] = 'lower(' . trim( $v ) . ')';
+                $res['equality on a text column made case-insensitive, as MySQL compares it'] = 1;
+                return 'lower(' . $m[1] . ') ' . ( $m[2] ?? '' ) . 'IN (' . implode( ', ', $vals ) . ')';
+            }, $out );
+    }
+
+    /**
      * A text column compared to a number.
      *
      * WordPress declares comment_approved and post_status as text and compares them to numbers, which
@@ -1329,7 +1388,16 @@ class Bed_PG_Translator {
         'table_name' => 'c.relname::text', 'table_type' => "'BASE TABLE'", 'engine' => "'InnoDB'",
         'version' => '10', 'row_format' => "'Dynamic'", 'table_rows' => 'c.reltuples::bigint',
         'avg_row_length' => '0', 'data_length' => 'pg_table_size(c.oid)',
-        'index_length' => 'pg_indexes_size(c.oid)', 'data_free' => '0', 'auto_increment' => 'NULL',
+        'index_length' => 'pg_indexes_size(c.oid)', 'data_free' => '0',
+        // The next identifier the table would hand out, which MySQL keeps in this column and WordPress
+        // reads to find out what the next user's id will be before the user exists. PostgreSQL keeps it in
+        // the sequence behind the identity column: last_value is NULL until the sequence is first used, and
+        // then the next value is one past it. A table with no identity has no answer, as in MySQL.
+        'auto_increment' => '(SELECT COALESCE(s.last_value + 1, s.start_value) FROM pg_sequences s '
+            . 'JOIN pg_class sc ON sc.relname = s.sequencename AND sc.relnamespace = n.oid '
+            . 'JOIN pg_depend d ON d.objid = sc.oid AND d.refobjid = c.oid '
+            . "WHERE s.schemaname = n.nspname AND d.deptype IN ('a','i') LIMIT 1)",
+        
         'table_collation' => "'utf8mb4_unicode_ci'", 'table_comment' => "''",
     ];
 

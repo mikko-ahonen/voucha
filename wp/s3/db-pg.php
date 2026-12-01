@@ -45,6 +45,7 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         $this->ready = true;
         $this->set_charset( null );
         Bed_PG_Translator::$tiebreak = (bool) getenv( 'BED_PG_TIEBREAK' );
+        Bed_PG_Translator::$ci_equality = (bool) getenv( 'BED_PG_CI' );
         if ( $schema = getenv( 'BED_PG_SCHEMA' ) ) {
             $j = json_decode( (string) file_get_contents( $schema ), true );
             if ( is_array( $j ) ) {
@@ -317,6 +318,7 @@ class Bed_PG_DB extends Bed_Attribution_DB {
             $this->sp_level = count( self::$levels );
             $pg_sql = $this->ask_for_the_identity( $pg_sql );
             $res = @pg_query( $this->pg, $pg_sql );
+            $this->num_queries++;
             if ( false === $res ) {
                 // the error text has to be kept: the rollback that follows clears it
                 $err = pg_last_error( $this->pg );
@@ -328,6 +330,7 @@ class Bed_PG_DB extends Bed_Attribution_DB {
             $this->sp_live = false; $this->sp_level = -1;
             $pg_sql = $this->ask_for_the_identity( $pg_sql );
             $res = @pg_query( $this->pg, $pg_sql );
+            $this->num_queries++;
             if ( false === $res ) {
                 $err = pg_last_error( $this->pg );
                 // Unguarded and failed. Outside a span that is only this statement's problem; inside one
@@ -423,7 +426,12 @@ class Bed_PG_DB extends Bed_Attribution_DB {
             }
             return false;
         }
-        $this->num_queries++;
+        // num_queries counts the statement where it was sent, not here, because wpdb counts the attempt
+        // and not the success: it increments straight after mysqli_query whatever came back. Counting
+        // successes instead made every failed statement invisible to get_num_queries(), and a test that
+        // counts the queries a page costs then disagreed by one. A repair that re-runs a statement does
+        // not count again -- one call, one query, which is what the caller asked for.
+        //
         // The query log wpdb keeps under SAVEQUERIES. The driver runs the statement itself and so never
         // reaches wpdb's own logging, which left $wpdb->queries empty: a query monitor or a debug bar
         // showed a page with no queries on it, and any test or tool that counts what a page costs read
