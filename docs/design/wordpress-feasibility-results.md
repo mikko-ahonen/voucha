@@ -1397,10 +1397,31 @@ Akismet's `ak_js` field holding `132` in one run and `45` in the other; `cmp` re
 bytes because the length change shifts everything after it, which is an artefact of comparing shifted
 files rather than a difference in the page.
 
-**So the gate passes for the smallest cases**, at a tenth to seven tenths of a percent of page time, and
-the crossing cost is dominated by my framing rather than by the kernel: a JSON envelope around a base64 of
-a PHP serialisation, read with `fgets`, costs about 0.2 ms a crossing where a bare socket round trip is 5 to
-20 microseconds. There is an order of magnitude of slack in that number if it ever matters.
+**So the gate passes for the smallest cases.** But the page-time figures above are below this bed's noise
+floor and should not be read as a cost. Twenty samples of the same page, with and without the boundary:
+
+| | in process | quarantined |
+|---|---|---|
+| median | 696.8 ms | 699.1 ms |
+| min to max | 678.5 to 761.3 | 674.4 to 801.7 |
+| standard deviation | 19.1 ms | 25.6 ms |
+
+The medians differ by 2.3 ms against a standard deviation of 19 to 26 ms, so page time cannot see the
+boundary at all. The cost is nonetheless real and measured directly inside the request, where the worker's
+log reports 5.1 to 5.3 milliseconds of dispatch and 0.3 of serving. That the directly measured 5.5 ms is
+larger than the observed 2.3 ms difference is itself the evidence that the page-time instrument is not
+resolving anything here.
+
+Two things follow. The honest claim is that the boundary costs about 5.5 milliseconds a request for this
+plugin and that this bed cannot distinguish that from zero in page time, not that it is free. And the page
+is 697 milliseconds, which is slow; the same 5.5 milliseconds on a tuned fifty-millisecond page would be
+eleven percent.
+
+The per-crossing cost is also my framing rather than the kernel's. A JSON envelope around a base64 of a PHP
+serialisation, read with `fgets`, costs about 0.2 milliseconds where a bare socket round trip is 5 to 20
+microseconds. There is an order of magnitude of slack in that if it ever matters, and the number that
+decides a real plugin is crossings per request, which scales linearly: a hundred crossings is twenty
+milliseconds at this framing and two at a tuned one.
 
 **Building it found two things the arithmetic had not.**
 
