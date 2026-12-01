@@ -1519,3 +1519,35 @@ have nothing to do with sequences; the chain from symptom to cause ran through `
 and a join before reaching the driver. And the bug was in a line with a comment explaining why it was
 right — "lastval() is the one this session just used" — which was true of the session and false of the
 table.
+
+## MySQL's lenient date parse, emulated and then checked against the engine
+
+`Tests_Post::test_wp_insert_post_handle_malformed_post_date` passes `'2012-01-01 0'` and expects the post
+to be created. MySQL reads it as `2012-01-01 00:00:00`: the parse takes the digit groups in order as year,
+month, day, hour, minute and second and pads what is missing with zero. PostgreSQL answers "invalid input
+syntax for type timestamp", which is a different error from the out-of-range one the earlier repair
+caught, so the repair did not fire and the insert failed.
+
+The driver now reads the refused value the way MySQL does. Two all-digit forms are MySQL's own shorthand
+and are split rather than read as one number: fourteen digits are a datetime and eight are a date.
+Anything that will not make a valid date becomes the zero date.
+
+The emulation was checked against MariaDB rather than assumed, by inserting each value into a non-strict
+`datetime NOT NULL` column and reading it back:
+
+| value | MariaDB stores | the driver produces |
+|---|---|---|
+| `'2012-01-01 0'` | 2012-01-01 00:00:00 | 2012-01-01 00:00:00 |
+| `'2012-01-01 00'` | 2012-01-01 00:00:00 | 2012-01-01 00:00:00 |
+| `'20120101000000'` | 2012-01-01 00:00:00 | 2012-01-01 00:00:00 |
+| `'20120101'` | 2012-01-01 00:00:00 | 2012-01-01 00:00:00 |
+| `'2012-01-01T09:30:15Z'` | 2012-01-01 09:30:15 | 2012-01-01 09:30:15 |
+| `'not a date'` | 0000-00-00 00:00:00 | 0000-00-00 00:00:00 |
+| `''` | 0000-00-00 00:00:00 | 0000-00-00 00:00:00 |
+| `'2012-13-01 00:00:00'` | 0000-00-00 00:00:00 | 0000-00-00 00:00:00 |
+| `'2012-01-01 25:00:00'` | 0000-00-00 00:00:00 | 0000-00-00 00:00:00 |
+
+One thing that only the engine could have told us: `CAST('not a date' AS DATETIME)` answers NULL, while an
+insert of the same value into a `datetime NOT NULL` column stores the zero date. The column's coercion and
+the function do not agree, and the column is the one that matters here. Reading the manual would have given
+the wrong answer.

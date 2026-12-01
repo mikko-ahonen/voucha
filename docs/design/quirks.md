@@ -28,11 +28,18 @@ behaves as if a NOT NULL integer defaulted to 0, a string to the empty string, a
 date. An INSERT that omits the column succeeds. So does one that sends NULL. Declared at CREATE TABLE
 time by `not_null_defaults`, and repaired per statement by `null_to_implicit_default`.
 
-**An impossible date is stored as the zero date.** `2020-12-41 14:15:27` is accepted in non-strict mode
-and written as `0000-00-00 00:00:00` with a warning. PostgreSQL answers "date/time field value out of
-range" and the statement fails. Repaired in the driver rather than the translator: PostgreSQL quotes the
-value it refused, so only a literal already rejected as a date is replaced and a post title that reads
-like an impossible date is left alone.
+**A date MySQL cannot read becomes what it can make of it, or the zero date.** The parse takes the digit
+groups in order as year, month, day, hour, minute and second and pads the rest with zero, so
+`'2012-01-01 0'` is stored as `2012-01-01 00:00:00`. Fourteen digits and eight digits are its own
+shorthand. Anything that will not make a date — `'not a date'`, the empty string, `'2012-13-01'`,
+`'2012-01-01 25:00:00'` — is stored as `0000-00-00 00:00:00`, with a warning and no error. Note that
+`CAST` answers NULL for those where an insert stores the zero date; the column's coercion and the
+function do not agree.
+
+PostgreSQL refuses all of them, with "date/time field value out of range" for a well-formed impossible
+date and "invalid input syntax" for a malformed string. Repaired in the driver rather than the translator:
+PostgreSQL quotes the value it refused, so only a literal already rejected as a date is replaced, and a
+post title that reads like an impossible date is left alone.
 
 **A value too long is truncated, not refused.** MySQL in non-strict mode writes the first 255 bytes and
 warns. PostgreSQL answers "value too long for type character varying(20)" and the statement fails.
@@ -335,8 +342,9 @@ literal is now left alone.
 driver's error log across two and left a duplicate-key error reading as having no statement at all. Every
 separator is flattened in every field now, tabs included.
 
-**A date out of range is an error, and the error quotes the value.** That is what makes the repair for
-MySQL's non-strict date behaviour safe rather than a guess.
+**A bad date is an error, in two forms, and both quote the value.** "date/time field value out of range"
+for a well-formed impossible date and "invalid input syntax for type timestamp" for a malformed string.
+The quoted value is what makes the repair for MySQL's lenient parse safe rather than a guess.
 
 **The escaper throws on two values MySQL accepts**: a NUL byte, which a text column cannot hold, and a byte
 sequence that is not valid UTF-8.

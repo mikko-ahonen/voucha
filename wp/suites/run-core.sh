@@ -17,8 +17,11 @@ set -u
 source /src/wp/bed/env.sh
 S=/src/tmp/suites
 W=$S/wpdev
-OUT=$S/core-results.tsv
-PGDB=wptests
+# Both overridable, so a second run under a different setting can be compared against the first instead of
+# replacing it. The tie-break switch needed that: its measurement is only meaningful beside the one without.
+OUT=${OUT:-$S/core-results.tsv}
+LOGS=${LOGS:-$S/logs}
+PGDB=${PGDB:-wptests}
 ONLY=""
 TIMEOUT=600
 WHICH=all
@@ -35,7 +38,7 @@ done
 
 [ -d "$W" ] || { echo "the develop checkout is missing: see wp/suites/README.md" >&2; exit 1; }
 export PATH=$S/bin:$PATH
-mkdir -p $S/logs
+mkdir -p $LOGS
 
 # The units are the entries under tests/phpunit/tests: a directory runs in one process with one install,
 # which is what makes running all of core affordable. A file that sits at the top level is its own unit.
@@ -78,10 +81,10 @@ run_one() {   # $1 = engine, $2 = "dir:path" or "file:path"
   # unit with nothing in it. Seventy-two of core's units were read that way in the first run.
   local args=""
   [ "$kind" = dir ] && args="--test-suffix .php"
-  local log=$S/logs/$engine-$tag.log
+  local log=$LOGS/$engine-$tag.log
   # The driver appends to its error log, so a log left from a previous run is read as this run's errors.
   # That made a fix look like it had changed nothing: the duplicate key it removed was still in the file.
-  rm -f "$log" $S/logs/$engine-$tag.pgerr
+  rm -f "$log" $LOGS/$engine-$tag.pgerr
   cd $W
   if [ "$engine" = mysql ]; then
     rm -f $W/src/wp-content/db.php
@@ -98,7 +101,7 @@ run_one() {   # $1 = engine, $2 = "dir:path" or "file:path"
     cp /src/wp/e2/class-bed-attribution-db.php $W/src/wp-content/
     timeout $TIMEOUT env BED_PG=1 BED_PG_DSN="host=127.0.0.1 port=5433 dbname=$PGDB user=postgres" \
       BED_PG_SCHEMA=$S/wptests-schema.json BED_SDI=$B/sqlite-di/sqlite-database-integration \
-      BED_PG_LOG=$S/logs/$engine-$tag.pgerr \
+      BED_PG_LOG=$LOGS/$engine-$tag.pgerr \
       php -d memory_limit=1G vendor/phpunit/phpunit/phpunit \
       -c phpunit.xml.dist $args "$unit" > "$log" 2>&1
   fi

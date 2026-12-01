@@ -362,7 +362,7 @@ class Bed_PG_DB extends Bed_Attribution_DB {
             }
         }
 
-        // MySQL's non-strict mode stores the zero date where an insert sent a date it cannot read, and
+        // MySQL's non-strict mode takes a date it cannot read and stores what it can make of it, and
         // WordPress counts on that too: wp_insert_post takes a post_date_gmt from the caller, checks
         // nothing, and expects the database to answer 0000-00-00 for a day that does not exist.
         // PostgreSQL refuses the statement, so wp_insert_post reported "Could not insert post into the
@@ -371,13 +371,16 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         // The error quotes the value it refused, which is what makes the repair safe: only a literal
         // PostgreSQL has already rejected as a date is replaced, so a post title that happens to read
         // like an impossible date is left alone. A text column cannot raise this error.
-        if ( false === $res && preg_match( '/date\/time field value out of range: "([^"]*)"/', (string) $err, $dm ) ) {
-            $fixed = str_replace( "'" . str_replace( "'", "''", $dm[1] ) . "'", "'0001-01-01 00:00:00'", $pg_sql );
+        if ( false === $res && preg_match(
+                '/(?:date\/time field value out of range|invalid input syntax for type (?:timestamp|date|time)(?: with time zone)?): "([^"]*)"/',
+                (string) $err, $dm ) ) {
+            $fixed = str_replace( "'" . str_replace( "'", "''", $dm[1] ) . "'",
+                                  "'" . $this->as_mysql_reads_a_date( $dm[1] ) . "'", $pg_sql );
             if ( $fixed !== $pg_sql ) {
                 if ( $guard ) @pg_query( $this->pg, 'ROLLBACK TO SAVEPOINT bed_stmt' );
                 $again = @pg_query( $this->pg, $fixed );
                 if ( $again !== false ) {
-                    $this->note( 'ZERODATE', "the impossible date {$dm[1]} stored as the zero date, as MySQL stores it" );
+                    $this->note( 'ZERODATE', "the date {$dm[1]} stored as MySQL reads it" );
                     $res = $again; $pg_sql = $fixed;
                 } else {
                     $this->note( 'ZERODATEFAIL', trim( str_replace( [ "\r", "\n", "\t" ], ' ', pg_last_error( $this->pg ) ) ) );
@@ -526,6 +529,38 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         if ( @pg_query( $this->pg, $q ) === false ) {
             $this->note( 'IDENTITY', "could not move the sequence for $table.$col: " . trim( pg_last_error( $this->pg ) ) );
         }
+    }
+
+    /**
+     * A date string as MySQL reads it, for a value PostgreSQL refused.
+     *
+     * MySQL's datetime parse is lenient in a specific way: it takes the digit groups in order as year,
+     * month, day, hour, minute and second, pads the ones that are missing with zero, and stores the zero
+     * date when what is left is not a date at all. So '2012-01-01 0' is one o'clock short of midnight on
+     * the first -- 2012-01-01 00:00:00 -- and 'not a date' is 0000-00-00 00:00:00. PostgreSQL refuses
+     * both, with "invalid input syntax" for the first and nothing to offer for the second.
+     *
+     * Two all-digit forms are MySQL's own shorthand and have to be split rather than read as one number:
+     * 14 digits are a full datetime and 8 are a date. Anything else that will not make a valid date
+     * becomes the zero date, which is the answer MySQL gives when it gives up.
+     *
+     * The zero date is written in the form the rest of the driver uses, 0001-01-01, and read back out as
+     * 0000-00-00 by date_fields().
+     */
+    private function as_mysql_reads_a_date( string $v ): string {
+        $zero = '0001-01-01 00:00:00';
+        if ( preg_match( '/^\s*(\d{4})(\d\d)(\d\d)(?:(\d\d)(\d\d)(\d\d))?\s*$/', $v, $m ) ) {
+            $p = [ $m[1], $m[2], $m[3], $m[4] ?? '0', $m[5] ?? '0', $m[6] ?? '0' ];
+        } else {
+            preg_match_all( '/\d+/', $v, $g );
+            if ( ! $g[0] ) return $zero;
+            $p = array_slice( $g[0], 0, 6 );
+            while ( count( $p ) < 6 ) $p[] = '0';
+        }
+        [ $y, $mo, $d, $h, $mi, $sec ] = array_map( 'intval', $p );
+        if ( $y < 1 || $mo < 1 || $d < 1 || ! checkdate( $mo, $d, $y ) ) return $zero;
+        if ( $h > 23 || $mi > 59 || $sec > 59 ) return $zero;
+        return sprintf( '%04d-%02d-%02d %02d:%02d:%02d', $y, $mo, $d, $h, $mi, $sec );
     }
 
     /**
