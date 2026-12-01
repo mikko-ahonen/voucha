@@ -1368,7 +1368,7 @@ The same reasoning gives the driver `$wpdb->queries` under `SAVEQUERIES`, which 
 reason. What goes in is the statement the caller wrote and not the PostgreSQL it became, because
 everything that reads that array reads MySQL.
 
-## A limit worth stating: column lengths for a MySQL TEXT family
+## Column lengths for a MySQL TEXT family, first stated as a limit and then closed
 
 One of core's comment tests submits an author name longer than the column and expects a `WP_Error`.
 WordPress produces that error itself, before the statement runs: `sanitize_option()` and
@@ -1382,9 +1382,28 @@ difference a plugin would feel.
 
 The four MySQL TEXT types all map to one PostgreSQL type, so the length cannot be recovered from the
 PostgreSQL schema: `text` may have been `tinytext` at 255 bytes or `longtext` at four gigabytes, and
-guessing the small one would reject values MySQL accepts. Closing this needs the declared MySQL type
-carried forward — a comment on the column at CREATE TABLE time, which `dump-schema.py` could then read
-back into the schema map. That is a change to the DDL path and the dump together, and it is not made here.
+guessing the small one would reject values MySQL accepts.
+
+So the declared type is kept where it survives the request, in a comment on the PostgreSQL column. The DDL
+pass appends one statement per column whose length PostgreSQL cannot hold:
+
+```sql
+CREATE TABLE wptests_comments (... comment_author text NOT NULL DEFAULT '' ...);
+COMMENT ON COLUMN "wptests_comments"."comment_author" IS 'mysql:tinytext';
+COMMENT ON COLUMN "wptests_comments"."comment_content" IS 'mysql:text'
+```
+
+One `pg_query` call takes the batch, and a failure in any statement fails all of them, so a table is never
+created with some of its lengths recorded and not others. `SHOW FULL COLUMNS` reads the comment back and
+reports it as the `Type`, which is the one string `get_col_length()` keys on. Nothing else changes and no
+dump has to be re-taken, because the comment is read live from the catalogue rather than from the schema
+map.
+
+`wp/e6/load-pg.py` records the same comments, so a migrated site keeps the check a freshly installed one
+has. It reads `data_type` from MariaDB's `information_schema` and already had the answer.
+
+Both comment units went clean: `comment` 1 failure to 0, `comment.php` 1 to 0, and two of `rest-api`'s
+five were the same check through the REST controller.
 
 ## Parity, third measurement
 

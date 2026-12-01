@@ -259,7 +259,11 @@ class Bed_PG_Translator {
             $t = strtolower( $m[1] );
             $w = isset( $m[2] ) && $m[2] !== '' ? " AND c.column_name LIKE '" . str_replace( "'", "''", $m[2] ) . "'" : '';
             return [ 'SELECT c.column_name AS "Field", '
-                . "CASE WHEN c.character_maximum_length IS NOT NULL THEN c.data_type || '(' || c.character_maximum_length || ')' ELSE c.data_type END AS \"Type\", "
+                // The declared MySQL type if the DDL recorded one, and PostgreSQL's own otherwise. The
+                // recorded one is what WordPress needs to find a column's length: see type_comments().
+                . "COALESCE(substring(col_description(format('%I.%I', c.table_schema, c.table_name)::regclass, "
+                . "c.ordinal_position) from '^mysql:(.*)$'), "
+                . "CASE WHEN c.character_maximum_length IS NOT NULL THEN c.data_type || '(' || c.character_maximum_length || ')' ELSE c.data_type END) AS \"Type\", "
                 . "CASE WHEN c.data_type IN ('character varying','character','text') "
                 . "THEN 'utf8mb4_unicode_ci' ELSE NULL END AS \"Collation\", "
                 . "CASE WHEN c.is_nullable = 'YES' THEN 'YES' ELSE 'NO' END AS \"Null\", "
@@ -1544,6 +1548,20 @@ class Bed_PG_Translator {
      */
     private static function ddl( string $pg, array &$res ): string {
         if ( ! preg_match( '/^\s*(CREATE\s+TABLE|ALTER\s+TABLE)/i', $pg ) ) return $pg;
+        // The declared MySQL type, recorded before the map below replaces it.
+        //
+        // MySQL's four TEXT types and four BLOB types all become one PostgreSQL type, which loses the
+        // length MySQL enforces: tinytext holds 255 bytes and longtext four gigabytes, and both are
+        // "text". WordPress needs that length. strip_invalid_text_for_column() reads it out of
+        // SHOW FULL COLUMNS and raises WordPress's own error before the statement runs, which is how a
+        // too-long comment author becomes a WP_Error rather than a database failure. Without the length
+        // there is nothing to check, so the comment was written and MySQL's answer was the opposite.
+        //
+        // So the declared type is kept where it survives the request: a comment on the PostgreSQL column.
+        // SHOW FULL COLUMNS reads it back, which means nothing else has to change and no dump has to be
+        // re-taken. Only the types whose length PostgreSQL cannot hold are worth recording; varchar and
+        // char keep theirs.
+        $comments = self::type_comments( $pg );
         // SET and ENUM first, with their value lists, because the general pass below cannot see past its
         // own match to tell a type from the keyword. Both hold one of a set of strings, and text is the
         // closest PostgreSQL has without creating a type of its own.
@@ -1616,7 +1634,38 @@ class Bed_PG_Translator {
             $res['ON UPDATE CURRENT_TIMESTAMP dropped: PostgreSQL needs a trigger'] = 1;
         }
         $pg = preg_replace( "/\bDEFAULT\s+'0000-00-00( 00:00:00)?'/i", "DEFAULT '0001-01-01$1'", $pg );
-        return $pg;
+        return $comments ? $pg . '; ' . implode( '; ', $comments ) : $pg;
+    }
+
+    /**
+     * The COMMENT ON COLUMN statements that record each column's declared MySQL type.
+     *
+     * Only the TEXT and BLOB families, whose length is lost when they become one PostgreSQL type. The
+     * statements are appended to the DDL separated by semicolons, which one pg_query call takes as a
+     * batch; a failure in any of them fails the whole batch, so the table is never created with some of
+     * its lengths recorded and not others.
+     */
+    private static function type_comments( string $pg ): array {
+        $sized = 'tinytext|mediumtext|longtext|text|tinyblob|mediumblob|longblob|blob';
+        $out = [];
+        if ( preg_match( '/^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([\w$]+)"?\s*\((.*)\)[^)]*$/is', $pg, $m ) ) {
+            $table = strtolower( $m[1] );
+            foreach ( self::split_commas( $m[2] ) as $def ) {
+                if ( preg_match( '/^\s*"?([A-Za-z_][\w$]*)"?\s+(' . $sized . ')\b/i', $def, $c ) ) {
+                    $out[] = self::type_comment( $table, strtolower( $c[1] ), strtolower( $c[2] ) );
+                }
+            }
+            return $out;
+        }
+        // ALTER TABLE t ADD [COLUMN] c <type>, which is how a plugin widens its own table.
+        if ( preg_match( '/^\s*ALTER\s+TABLE\s+"?([\w$]+)"?\s+ADD\s+(?:COLUMN\s+)?"?([A-Za-z_][\w$]*)"?\s+(' . $sized . ')\b/i', $pg, $m ) ) {
+            $out[] = self::type_comment( strtolower( $m[1] ), strtolower( $m[2] ), strtolower( $m[3] ) );
+        }
+        return $out;
+    }
+
+    private static function type_comment( string $table, string $col, string $type ): string {
+        return 'COMMENT ON COLUMN "' . $table . '"."' . $col . '" IS \'mysql:' . $type . '\'';
     }
 
     /**

@@ -105,6 +105,16 @@ for t in tables:
     if pk: defs.append('PRIMARY KEY (' + ', '.join(f'"{c}"' for c in pk) + ')')
     if pg(f'DROP TABLE IF EXISTS "{t}"', f'CREATE TABLE "{t}" ({", ".join(defs)})') is None:
         failed.append(t); continue
+    # Record each column's declared MySQL type where PostgreSQL's own type loses it. MySQL's four TEXT and
+    # four BLOB types all become one PostgreSQL type, and with them goes the length MySQL enforces:
+    # tinytext holds 255 bytes and longtext four gigabytes. WordPress reads that length out of SHOW FULL
+    # COLUMNS and raises its own error before the statement runs, which is how a too-long comment author
+    # becomes a WP_Error rather than a database failure. The driver answers SHOW FULL COLUMNS from these
+    # comments, so a migrated site keeps the check the same way a freshly installed one does.
+    sized = ('text', 'tinytext', 'mediumtext', 'longtext', 'blob', 'tinyblob', 'mediumblob', 'longblob')
+    for name, dt, ct, nullable, prec, scale, extra, dflt in cols:
+        if dt.lower() in sized:
+            pg(f'COMMENT ON COLUMN "{t}"."{name}" IS \'mysql:{dt.lower()}\'')
     # unique indexes (beyond the primary key), so that duplicate-key behaviour can be compared later
     uniq = my(f"SELECT index_name, GROUP_CONCAT(column_name ORDER BY seq_in_index) FROM information_schema.statistics WHERE table_schema='wordpress' AND table_name='{t}' AND non_unique=0 AND index_name<>'PRIMARY' GROUP BY index_name")
     for line in uniq.splitlines():

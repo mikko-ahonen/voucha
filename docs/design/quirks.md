@@ -135,6 +135,19 @@ insert is ascending. Core's suite asserts the MySQL order. Reproduced only when
 value list after it corrupted every `ALTER COLUMN ... SET DEFAULT` the translator emitted. The same holds
 for `ENUM`.
 
+**Equality on a string column ignores case.** Every column in WordPress's schema is declared
+`utf8mb4_unicode_ci` or `utf8mb4_general_ci`, and those collations compare without regard to case. So
+`WHERE user_email = 'Alice@Example.com'` finds `alice@example.com`, and so does an option name, a post
+slug, a term slug and a meta key. PostgreSQL's `=` on `text` compares bytes.
+
+This is why the translator maps `LIKE` to `ILIKE`, and `=` is the same quirk wearing a different operator.
+It is not translated. Doing it faithfully means `lower(col) = lower(literal)` wherever one side is a text
+column, which costs every index on such a column unless a functional index is added beside it, and it
+changes equality for every plugin table as well as core's. The one test that depends on it,
+`WP_Test_REST_Users_Controller::test_update_item_existing_email_case_not_own`, checks that an email
+differing only in case is refused as a duplicate. A switch, like the ORDER BY tie-break, is the shape this
+would take; the decision is about what a site does and has not been made.
+
 **LIKE escaping differs.** A backslash in a pattern means something different to each engine.
 `test_like_query` fails on ten of its data sets for this reason, and the difference is stated rather than
 closed.
@@ -142,10 +155,13 @@ closed.
 **information_schema names its columns in upper case.** A query over it has to keep that case, which is
 why `information_schema` is a separate pass rather than part of the identifier rule.
 
-**All four TEXT types are one PostgreSQL type.** `tinytext` holds 255 bytes, `longtext` four gigabytes,
-and both become `text`, which is unbounded. So a length cannot be recovered from the PostgreSQL schema.
-This matters because WordPress uses the length to raise its own error before the statement runs: see
-`strip_invalid_text_for_column` below.
+**All four TEXT types are one PostgreSQL type, and the length goes with them.** `tinytext` holds 255
+bytes, `longtext` four gigabytes, and both become `text`, which is unbounded. WordPress needs the length:
+it reads it out of `SHOW FULL COLUMNS` and raises its own error before the statement runs, which is how a
+too-long comment author becomes a `WP_Error` rather than a database failure. The declared type is recorded
+in a comment on the PostgreSQL column — `COMMENT ON COLUMN "t"."c" IS 'mysql:tinytext'` — appended to the
+DDL and read back by `SHOW FULL COLUMNS`. The loader records the same thing, so a migrated site keeps the
+check a freshly installed one has.
 
 **There are no transaction-scoped roles.** MySQL has no way to change the acting role for the duration of
 a transaction and put it back. An isolation design that assumed one would not work, which is why the hook
