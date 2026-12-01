@@ -198,6 +198,7 @@ class Bed_PG_Translator {
         $out = self::boolean_operand( $out, $res );
         $out = self::cast_types( $out, $res );
         $out = self::multi_delete( $out, $res );
+        $out = self::insert_ignore( $out, $res );
         $out = self::text_compared_to_number( $out, $res );
         // MySQL compares a formatted date to a number by coercing the string, which is how WordPress's
         // date_query asks for an hour range: DATE_FORMAT(d, '%H.%i') >= 9.000000. to_char returns text, so
@@ -318,6 +319,10 @@ class Bed_PG_Translator {
             function ( $m ) use ( $terms, &$changed ) {
                 $ref = $m[1];
                 if ( preg_match( '/^(ORDER|BY|ASC|DESC|NULLS|FIRST|LAST)$/i', trim( $ref, '"' ) ) ) return $m[0];
+                // A number is never a column, and the pattern reaches inside parentheses: the 10 in
+                // "ORDER BY CAST(meta_value AS DECIMAL(10, 2))" is followed by a comma and was being
+                // wrapped, which PostgreSQL answered with "type modifiers must be simple constants".
+                if ( preg_match( '/^\d+$/', trim( $ref, '"' ) ) ) return $m[0];
                 if ( isset( self::$alias_all[ strtolower( trim( $ref, '"' ) ) ] ) ) return $m[0];   // an output alias
                 $low = strtolower( $ref );
                 $bare = trim( $low, '"' );
@@ -605,6 +610,32 @@ class Bed_PG_Translator {
         return $out;
     }
 
+    /**
+     * INSERT IGNORE, which MySQL uses to mean "skip a row that collides".
+     *
+     * ON CONFLICT DO NOTHING says the same thing and, without a target named, covers any unique index the
+     * row would violate, which is what IGNORE does. The two are not identical: MySQL's IGNORE also turns
+     * some other errors into warnings, a value too long among them, and PostgreSQL has nothing for that.
+     * The duplicate key is what WordPress and the plugins use it for.
+     *
+     * The audit lists this against six plugins, Jetpack, MailPoet, WooCommerce, Wordfence, UpdraftPlus and
+     * Yoast, so it is not only core's own.
+     */
+    private static function insert_ignore( string $pg, array &$res ): string {
+        if ( ! preg_match( '/^(\s*INSERT\s+)IGNORE(\s+INTO\b)/i', $pg ) ) return $pg;
+        $out = preg_replace( '/^(\s*INSERT\s+)IGNORE(\s+INTO\b)/i', '$1$2', $pg, 1 );
+        if ( ! preg_match( '/\bON\s+CONFLICT\b/i', $out ) ) {
+            $trail = '';
+            if ( preg_match( '/(\s*;\s*)$/', $out, $tm ) ) {
+                $trail = $tm[1];
+                $out = substr( $out, 0, -strlen( $trail ) );
+            }
+            $out = rtrim( $out ) . ' ON CONFLICT DO NOTHING' . $trail;
+        }
+        $res['INSERT IGNORE as ON CONFLICT DO NOTHING: the duplicate key is skipped, other errors are not'] = 1;
+        return $out;
+    }
+
     private static function cast_types( string $pg, array &$res ): string {
         $out = preg_replace( '/\bAS\s+(?:SIGNED|UNSIGNED)(?:\s+INTEGER)?\s*\)/i', 'AS bigint)', $pg );
         $out = preg_replace( '/\bAS\s+CHAR(?:\s*\(\s*\d+\s*\))?\s*\)/i', 'AS text)', $out );
@@ -823,9 +854,64 @@ class Bed_PG_Translator {
             $hit = true;
             return ' min(' . $ref . ')' . ( $alias !== '' ? $alias : ' AS "' . trim( $tail, '"' ) . '"' );
         }, self::split_list( $list ) );
+        // The ORDER BY needs the same treatment. PostgreSQL requires an ordering expression to be grouped
+        // or aggregated just as it requires a selected one, and WordPress orders a meta query by the value
+        // it joined in: GROUP BY wptests_posts.ID ORDER BY wptests_postmeta.meta_value. Rewriting only the
+        // select list left those statements failing for the same reason they started with.
+        $tail = substr( $pg, $at + strlen( $list ) );
+        $ob = self::top_level( $tail, 'ORDER BY' );
+        if ( $ob !== false ) {
+            $oend = strlen( $tail );
+            foreach ( [ 'LIMIT', 'OFFSET', 'FETCH' ] as $kw ) {
+                $k = self::top_level( $tail, $kw, $ob + 8 );
+                if ( $k !== false && $k < $oend ) $oend = $k;
+            }
+            // An alias the select list declares is legal in an ORDER BY and must be left alone.
+            $declared = [];
+            foreach ( $items as $it ) {
+                if ( preg_match( '/\bAS\s+"?([\w$]+)"?\s*$/i', trim( $it ), $am ) ) $declared[] = strtolower( $am[1] );
+            }
+            $clause = substr( $tail, $ob + 8, $oend - $ob - 8 );
+            $parts_ob = array_map( function ( $term ) use ( $terms, $declared, &$hit ) {
+                $t = trim( $term );
+                if ( $t === '' ) return $term;
+                if ( ! preg_match( '/^((?:"?[\w$]+"?\.)?"?[\w$]+"?)(\s+(?:ASC|DESC))?$/i', $t, $om ) ) {
+                    // An expression rather than a column: WordPress orders a meta query by
+                    // CAST(meta_value AS ...), and PostgreSQL wants that grouped or aggregated too.
+                    // MySQL computes it for one row of the group, so min of the whole expression says the
+                    // same thing. One that already aggregates is one value for the group already.
+                    if ( preg_match( '/\b(COUNT|SUM|MIN|MAX|AVG|STRING_AGG|ARRAY_AGG)\s*\(/i', $t ) ) return $term;
+                    $dir2 = '';
+                    if ( preg_match( '/^(.*?)(\s+(?:ASC|DESC))$/is', $t, $dm ) ) { $t = trim( $dm[1] ); $dir2 = $dm[2]; }
+                    $ungrouped = false;
+                    if ( preg_match_all( '/"?([\w$]+)"?\.\s*"?([\w$]+)"?/', $t, $cm, PREG_SET_ORDER ) ) {
+                        foreach ( $cm as $one ) {
+                            $q = strtolower( $one[1] . '.' . $one[2] );
+                            if ( ! in_array( $q, $terms, true ) ) { $ungrouped = true; break; }
+                        }
+                    }
+                    if ( ! $ungrouped ) return $term;
+                    $hit = true;
+                    return ' min(' . $t . ')' . $dir2;
+                }
+                $ref = $om[1]; $dir = $om[2] ?? '';
+                $low = strtolower( $ref ); $bare = trim( $low, '"' );
+                if ( in_array( $low, $terms, true ) || in_array( $bare, $terms, true ) ) return $term;
+                if ( in_array( $bare, $declared, true ) ) return $term;
+                if ( ! str_contains( $bare, '.' ) ) return $term;   // a bare name is an alias or a grouped name
+                $hit = true;
+                return ' min(' . $ref . ')' . $dir;
+            // The clause is split on the commas that belong to it, not on the one inside
+            // DECIMAL(10, 2): a naive split tore that type modifier in half and the wrapping then
+            // produced "numeric (10), 2)".
+            }, self::split_commas( $clause ) );
+            // The space before whatever follows the clause belongs to the clause and was being trimmed
+            // away with the direction keyword, which produced "DESCLIMIT".
+            $tail = substr( $tail, 0, $ob + 8 ) . implode( ',', $parts_ob ) . ' ' . substr( $tail, $oend );
+        }
         if ( ! $hit ) return $pg;
         $res['a selected column outside the GROUP BY: aggregated, as MySQL picks one row of the group'] = 1;
-        return substr( $pg, 0, $at ) . implode( ',', $items ) . ' ' . substr( $pg, $at + strlen( $list ) );
+        return substr( $pg, 0, $at ) . implode( ',', $items ) . ' ' . $tail;
     }
 
 
