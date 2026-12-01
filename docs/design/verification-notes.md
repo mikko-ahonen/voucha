@@ -566,9 +566,21 @@ instead of padding it with a page that proves nothing. The check is a sample and
 several stored copies can return the same one four times and a different one later, which is what happened
 on the run that passed 21 of 21.
 
-This is a finding for the audit rather than for the oracle. A site running more than one page-cache plugin
-serves nondeterministic pages, so no migration can be verified against it until one of them is turned off.
-That belongs in the traffic light as a condition to report, and the bed carries five.
+This is a finding for the audit rather than for the oracle, and the audit now reports it two ways.
+
+Statically, it counts the active plugins that answer a page from store, naming the file in each that does
+the caching so the finding carries its evidence instead of resting on a plugin's name. The name is matched
+anywhere in the plugin rather than at a fixed path, because a vendor moving its own tree should not quietly
+turn the evidence off. Asset optimisers are left out: autoptimize combines scripts and styles and never
+answers a page from store. One page cache is a note, saying that the pages recorded before the move must be
+the cached ones because those are what visitors are served. Two or more is work, because the site returns
+different bytes for identical requests and no comparison across the move can be trusted. The bed reports
+five: litespeed-cache, w3-total-cache, wp-fastest-cache, wp-optimize and wp-super-cache.
+
+Observed, it reads a V3 baseline and reports the pages the oracle marked as answering inconsistently. That
+is the stronger finding of the two, because it is what the site was seen to do rather than what its plugin
+list implies, and it is the same relationship the audit already has between a static SQL blocker and the
+capture that confirms it.
 
 ### The write half
 

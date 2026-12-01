@@ -89,6 +89,64 @@ def schema_facts(socket, db):
     return out
 
 
+# A page cache serves a stored copy of a page instead of building it. More than one of them active makes
+# the same URL answer differently from one request to the next, because which stored copy replies depends
+# on which cache got there first. The bed showed this: three identical requests for one category archive
+# returned two different orderings of its post list while the database returned the same rows in the same
+# order every time. Nothing can be verified against a site that does that.
+#
+# Each entry names the file that does the caching, so the finding carries its evidence rather than resting
+# on the plugin's name. The name is matched anywhere in the plugin, not at a fixed path, because a vendor
+# moving its own tree should not silently turn the evidence off. Asset optimisers are absent: autoptimize
+# combines scripts and styles and never answers a page from store.
+#
+# The five verified against an installation are w3-total-cache, litespeed-cache, wp-super-cache,
+# wp-fastest-cache and wp-optimize, which is what the bed carries. The rest are from each plugin's
+# published source and are unconfirmed here, so a site that has one will report the plugin as active with
+# its file unfound, which understates the evidence rather than inventing it.
+PAGE_CACHES = {
+    'w3-total-cache': 'PgCache_ContentGrabber.php',
+    'litespeed-cache': 'file.cls.php',
+    'wp-super-cache': 'wp-cache-phase2.php',
+    'wp-fastest-cache': 'cache.php',
+    'wp-optimize': 'class-wpo-page-cache.php',
+    'cache-enabler': 'cache_enabler_engine.class.php',
+    'hyper-cache': 'advanced-cache.php',
+    'comet-cache': 'AdvancedCache.php',
+    'breeze': 'execute-cache.php',
+    'swift-performance-lite': 'class-swift-performance-cache.php',
+    'nitropack': 'nitropack.php',
+    'wp-rocket': 'cache.php',
+}
+
+
+def page_caches(content_dir, active):
+    """Which active plugins answer a page from store, with the file that does it."""
+    out = []
+    for slug in sorted(active):
+        want = PAGE_CACHES.get(slug)
+        if not want:
+            continue
+        root = os.path.join(content_dir, 'plugins', slug)
+        found = None
+        for here, dirs, files in os.walk(root):
+            if want in files:
+                found = os.path.relpath(os.path.join(here, want), root)
+                break
+        out.append((slug, found or 'active, but the file that does its caching was not found'))
+    return out
+
+
+def active_plugins(socket, db):
+    """The plugins WordPress loads, read from the option it loads them from."""
+    r = subprocess.run(['/src/tmp/wpbed/mariadb/bin/mariadb', f'--socket={socket}', '-uroot', '-N', '-B',
+                        db, '-e', "SELECT option_value FROM wp_options WHERE option_name='active_plugins'"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        return []
+    return sorted(set(re.findall(r'"([a-z0-9][a-z0-9._-]*)/', r.stdout)))
+
+
 def dropins(content_dir):
     out = {}
     for name in ('db.php', 'object-cache.php', 'advanced-cache.php'):
@@ -108,6 +166,8 @@ def main():
     ap.add_argument('--php', default='/src/tmp/wpbed/php-bulk/php')
     ap.add_argument('--scanner', default='/src/wp/audit/scan.php')
     ap.add_argument('--capture', help='a capture from learning mode; without it the colour stays unknown')
+    ap.add_argument('--baseline', help="a V3 oracle baseline; pages it marks unstable are nondeterminism "
+                                       "the site was seen to produce, not inferred from the plugin list")
     ap.add_argument('--json')
     a = ap.parse_args()
     content = os.path.join(a.root, 'wp-content')
@@ -148,6 +208,33 @@ def main():
         if state != 'ours':
             work.append(('the installation', f'{name} is taken: {state}',
                          "WordPress serves one drop-in per slot, and the broker needs db.php, so that plugin's database cache must be off"))
+
+    # Page caching. One is a condition on how the site is measured. Two or more is work, because the site
+    # answers the same URL differently depending on which cache replies, and a migration cannot be
+    # verified against output that is not repeatable.
+    caches = page_caches(content, active_plugins(a.db_socket, a.db_name))
+    if len(caches) > 1:
+        named = ', '.join(f'{slug} ({marker})' for slug, marker in caches)
+        work.append(('the installation', f'{len(caches)} page caches are active: {named}',
+                     'each answers the same URL from its own store, so the site returns different bytes '
+                     'for identical requests and no comparison before and after the move can be trusted; '
+                     'leave one on'))
+    elif len(caches) == 1:
+        slug, marker = caches[0]
+        notes.append(('the installation', f'one page cache is active: {slug} ({marker})',
+                      'the pages recorded before the move must be the cached ones, because those are what '
+                      'visitors are served; warm the cache before recording and again before comparing'))
+
+    # What the site was seen to do, which beats what its plugin list implies.
+    if a.baseline and os.path.exists(a.baseline):
+        pages = json.load(open(a.baseline)).get('pages', {})
+        unstable = [u for u, v in pages.items() if not v.get('stable', True)]
+        if unstable:
+            work.append(('the installation',
+                         f'{len(unstable)} of {len(pages)} recorded pages answered inconsistently, '
+                         f'e.g. {unstable[0]}',
+                         'the site returned different bytes for identical requests, so these pages cannot '
+                         'show whether the move preserved them; find what varies and turn it off'))
 
     # A static finding cannot be a verdict. Wordfence carries SQL fragments as test data in its own
     # injection parser, so a full-text MATCH AGAINST in its files is not a statement the site runs. The
