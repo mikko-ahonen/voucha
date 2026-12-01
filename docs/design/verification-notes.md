@@ -1242,3 +1242,15 @@ Where it is, largest first: `rest-api` 22, `comment` 9, `query` 8, `post` 6, `us
 `admin`, `option` and `post.php` at 3 each and a tail of ones and twos. `admin` is the only unit where
 MariaDB is itself dirty, with 14 errors and 23 failures of its own, so three of its difference is ours and
 the rest is the suite or this host.
+
+## Parity, second measurement
+
+| | MariaDB | PostgreSQL |
+|---|---|---|
+| morning | 42 | 632 |
+| after the first batch | 42 | 186 |
+| after the ORDER BY, INSERT IGNORE and implicit defaults | 42 | 175 |
+
+100 of the 120 units are no worse on PostgreSQL than on MariaDB. Sixty-eight of the remaining 133 is
+`db.php` and `db`, which cannot close from here. `rest-api` holds 22 as a tail of distinct tests with no
+errors behind them. The rest is 43 spread over 17 units in ones to fives.
