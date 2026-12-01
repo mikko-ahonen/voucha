@@ -180,6 +180,7 @@ class Bed_PG_Translator {
         $out = self::group_by_order( $out, $res );
         $out = self::empty_in( $out, $res );
         $out = self::numeric_empty( $out, $res );
+        $out = self::boolean_operand( $out, $res );
         $out = self::text_arithmetic( $out, $res );
         $out = self::date_arithmetic( $out, $res );
         if ( self::$repair_group_by ) $out = self::group_by_select( $out, $res );
@@ -341,6 +342,28 @@ class Bed_PG_Translator {
      * field that was left blank arrives as an empty string. The column's type decides, so this needs the
      * schema; without the schema the statement is left alone and the error is reported instead.
      */
+    /**
+     * An integer where PostgreSQL wants a truth value.
+     *
+     * MySQL reads 0 as false and anything else as true, so WordPress writes "AND 0" to mean that a query
+     * can match nothing: WP_Query does it when a term or an author cannot be resolved. PostgreSQL refuses
+     * with "argument of AND must be type boolean, not type integer", and because each statement inside
+     * the span runs behind its own savepoint the refusal is contained and the page carries on with a
+     * result it did not get. A query that should return no rows instead returns whatever the caller does
+     * with a failure.
+     *
+     * Only a bare 0 or 1 standing alone as an operand of AND or OR is rewritten. A comparison is left
+     * alone, because "AND x = 1" is already a truth value and the 1 in it is an integer on purpose.
+     */
+    private static function boolean_operand( string $pg, array &$res ): string {
+        $out = preg_replace_callback(
+            '/\b(AND|OR)\s+([01])(?=\s*(?:\)|$|\bAND\b|\bOR\b|\bORDER\b|\bGROUP\b|\bLIMIT\b|\bHAVING\b))/i',
+            static function ( $m ) { return $m[1] . ' ' . ( $m[2] === '0' ? 'false' : 'true' ); },
+            $pg );
+        if ( $out !== $pg ) $res['an integer used as a truth value: MySQL reads 0 as false, PostgreSQL will not'] = 1;
+        return $out;
+    }
+
     private static function numeric_empty( string $pg, array &$res ): string {
         if ( ! self::$schema || ! preg_match( "/''/", $pg ) ) return $pg;
         $tables = self::tables_of( $pg );

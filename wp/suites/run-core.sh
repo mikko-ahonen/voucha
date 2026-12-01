@@ -79,6 +79,9 @@ run_one() {   # $1 = engine, $2 = "dir:path" or "file:path"
   local args=""
   [ "$kind" = dir ] && args="--test-suffix .php"
   local log=$S/logs/$engine-$tag.log
+  # The driver appends to its error log, so a log left from a previous run is read as this run's errors.
+  # That made a fix look like it had changed nothing: the duplicate key it removed was still in the file.
+  rm -f "$log" $S/logs/$engine-$tag.pgerr
   cd $W
   if [ "$engine" = mysql ]; then
     rm -f $W/src/wp-content/db.php

@@ -144,6 +144,22 @@ class Bed_PG_DB extends Bed_Attribution_DB {
     private $sp_live = false;
     private $sp_level = -1;
 
+    /**
+     * Which column of a table is its identity, or false. Read once per table per request.
+     *
+     * MySQL moves an AUTO_INCREMENT past a value that arrives with the row, so after inserting id 7 into
+     * an empty table the next generated id is 8. PostgreSQL leaves its IDENTITY where it was, so the next
+     * row asks the sequence and is given 1, and the insert fails on the primary key. The loader already
+     * knows this and runs a setval for every such column after copying a site, which is why a migrated
+     * site works; this is the same correction for the rows WordPress inserts itself.
+     *
+     * It is not a corner. Core chooses its own identifiers through wp_insert_post with import_id, which
+     * is how the importer restores a site, and a plugin that keeps its own numbering does the same. In
+     * core's own test suite one such insert failed and took 88 assertions of tests/canonical with it,
+     * while every request answered normally.
+     */
+    private $identity = [];
+
     /** Is the request span open, so that a failed statement would take the whole transaction with it? */
     private function span_open() { return (bool) self::$levels; }
 
@@ -250,7 +266,15 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         if ( false === $res ) {
             self::$pg_errors++;
             $this->last_error = $err !== '' ? $err : pg_last_error( $this->pg );
-            if ( $log = getenv( 'BED_PG_LOG' ) ) file_put_contents( $log, "PGERROR\t" . trim( (string) $this->last_error ) . "\t" . str_replace( "\n", ' ', $query ) . "\t" . str_replace( "\n", ' ', $pg_sql ) . "\n", FILE_APPEND );
+            // Every separator is neutralised in every field, the error text included. PostgreSQL puts its DETAIL
+            // line after a newline, which split one record across two lines and left the statement on a line
+            // of its own: a duplicate-key error read as having no statement at all, and an hour went into
+            // looking for it. The capture had the same fault with tabs.
+            if ( $log = getenv( 'BED_PG_LOG' ) ) {
+                $flat = static fn( $v ) => str_replace( [ "\r", "\n", "\t" ], ' ', (string) $v );
+                file_put_contents( $log, "PGERROR\t" . trim( $flat( $this->last_error ) ) . "\t"
+                    . $flat( $query ) . "\t" . $flat( $pg_sql ) . "\n", FILE_APPEND );
+            }
             return false;
         }
         $this->num_queries++;
@@ -291,9 +315,51 @@ class Bed_PG_DB extends Bed_Attribution_DB {
             // PostgreSQL reports the id per sequence; lastval() is the one this session just used
             $r = @pg_query( $this->pg, 'SELECT lastval()' );
             $this->insert_id = $r ? (int) ( pg_fetch_row( $r )[0] ?? 0 ) : 0;
+            $this->advance_identity( $pg_sql );
         }
         return $this->rows_affected;
     }
+    /**
+     * Move a table's sequence past an identifier that arrived with the row.
+     *
+     * Only an insert that names the identity column pays for this, which is the rare one: wpdb lists its
+     * columns, and the ordinary insert leaves the identifier to the database and never reaches the second
+     * statement here. The setval selects from the table rather than taking the inserted value on trust,
+     * so a batch that supplies several identifiers is handled by the largest of them, and the WHERE means
+     * an empty table produces no setval rather than an error.
+     */
+    private function advance_identity( $pg_sql ) {
+        if ( ! preg_match( '/^\s*INSERT\s+INTO\s+"?([\w$]+)"?\s*(\(([^()]*)\))?/i', $pg_sql, $m ) ) return;
+        $table = $m[1];
+        $col = $this->identity_column( $table );
+        if ( ! $col ) return;
+        if ( ! empty( $m[3] ) ) {
+            $named = false;
+            foreach ( explode( ',', $m[3] ) as $c ) {
+                if ( strcasecmp( trim( $c, " \t\r\n\"" ), $col ) === 0 ) { $named = true; break; }
+            }
+            if ( ! $named ) return;
+        }
+        // No column list at all means the values are positional and the identifier is among them.
+        $seq = pg_escape_literal( $this->pg, '"' . $table . '"' );
+        $colname = pg_escape_literal( $this->pg, $col );
+        $q = 'SELECT setval(pg_get_serial_sequence(' . $seq . ', ' . $colname . '), m, true) '
+           . 'FROM (SELECT MAX("' . $col . '") m FROM "' . $table . '") s WHERE m IS NOT NULL';
+        if ( @pg_query( $this->pg, $q ) === false ) {
+            $this->note( 'IDENTITY', "could not move the sequence for $table.$col: " . trim( pg_last_error( $this->pg ) ) );
+        }
+    }
+
+    /** The table's identity column, asked of the catalogue once and remembered. */
+    private function identity_column( $table ) {
+        if ( array_key_exists( $table, $this->identity ) ) return $this->identity[ $table ];
+        $r = @pg_query_params( $this->pg,
+            "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' "
+            . "AND table_name = $1 AND is_identity = 'YES' LIMIT 1", [ $table ] );
+        $col = ( $r && pg_num_rows( $r ) ) ? pg_fetch_row( $r )[0] : false;
+        return $this->identity[ $table ] = $col;
+    }
+
     /** PostgreSQL's DDL is transactional, so a plugin creating its own table inside the span is allowed. */
     protected static function ddl_in_span_allowed() { return true; }
     /** Each statement inside the span runs behind its own savepoint, so a failure is already undone. */
