@@ -276,7 +276,16 @@ class Bed_PG_Translator {
                 . "THEN 'utf8mb4_unicode_ci' ELSE NULL END AS \"Collation\", "
                 . "CASE WHEN c.is_nullable = 'YES' THEN 'YES' ELSE 'NO' END AS \"Null\", "
                 . "CASE WHEN kc.column_name IS NOT NULL THEN 'PRI' ELSE '' END AS \"Key\", "
-                . 'c.column_default AS "Default", '
+                // The default as MySQL states it. PostgreSQL's catalogue holds an expression --
+                // ''::character varying, '0'::bigint, '0001-01-01 00:00:00'::timestamp without time zone
+                // -- and dbDelta compares it against the text the schema declares, so every column with a
+                // default read as changed and was altered on every run. The cast comes off, the quotes
+                // come off, a doubled quote inside halves, and the zero date goes back to MySQL's spelling.
+                . "CASE WHEN c.column_default IS NULL THEN NULL ELSE "
+                . "replace(replace(replace(regexp_replace(regexp_replace(c.column_default, "
+                . "'::[a-zA-Z0-9_ ]+(\\[\\])?$', ''), '^''(.*)''$', '\\1'), "
+                . "'0001-01-01 00:00:00', '0000-00-00 00:00:00'), '0001-01-01', '0000-00-00'), "
+                . "'''''', '''') END AS \"Default\", "
                 . "CASE WHEN c.is_identity = 'YES' THEN 'auto_increment' ELSE '' END AS \"Extra\" "
                 . 'FROM information_schema.columns c '
                 . 'LEFT JOIN information_schema.table_constraints tc ON tc.table_name = c.table_name '
@@ -1708,7 +1717,12 @@ class Bed_PG_Translator {
             $name = $m[3] ? strtolower( $m[3] ) : substr( md5( $cols ), 0, 8 ) . '_idx';
             return implode( '; ', self::index_statements( $table, $name, $cols, $uniq !== '' ) );
         }
-        // Inline keys: UNIQUE stays as a constraint, the rest are indexes PostgreSQL wants separately.
+        // The table this DDL is about, needed by both inline-index passes below.
+        $table = '';
+        if ( preg_match( '/^\s*CREATE\s+(?:TEMPORARY\s+|TEMP\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([\w$]+)"?/i', $pg, $tm0 ) ) {
+            $table = strtolower( $tm0[1] );
+        }
+        // Inline keys: each becomes a statement of its own, PostgreSQL wanting them separately.
         //
         // The column list can carry a prefix length, which MySQL writes as a second pair of parentheses:
         // KEY meta_key (meta_key(191)). An expression that matches only a list without nested parentheses
@@ -1716,19 +1730,27 @@ class Bed_PG_Translator {
         // why WordPress could create five of its twelve tables and no more: every core table with a
         // prefixed index failed, and so would any plugin that makes its table with one.
         $list = '\((?:[^()]|\([^()]*\))*\)';
-        $pg = preg_replace_callback( '/\bUNIQUE\s+(?:KEY|INDEX)\b(?:\s+"[^"]*"|\s+\w+)?\s*(' . $list . ')/i',
-            // A prefix length has no meaning in a PostgreSQL constraint: the whole value is indexed.
-            static function ( $m ) { return 'UNIQUE ' . preg_replace( '/\s*\(\s*\d+\s*\)/', '', $m[1] ); },
-            $pg );
+        // A named inline UNIQUE KEY becomes a unique index of its own rather than a table constraint,
+        // because a constraint takes PostgreSQL's name for it -- the table and the columns with _key on
+        // the end -- and dbDelta looks for the name MySQL gave it. wptests_term_taxonomy's
+        // term_id_taxonomy was added on every run for that reason. A unique index satisfies ON CONFLICT
+        // the same way a constraint does, so nothing else changes.
+        $pg = preg_replace_callback( '/,?\s*\bUNIQUE\s+(?:KEY|INDEX)\b(?:\s+"([^"]*)"|\s+(\w+))?\s*(' . $list . ')/i',
+            // A prefix length has no meaning here either: the whole value is indexed.
+            static function ( $m ) use ( $table, &$comments ) {
+                $cols = preg_replace( '/\s*\(\s*\d+\s*\)/', '', $m[3] );
+                $name = strtolower( ( $m[1] ?? '' ) !== '' ? $m[1] : ( $m[2] ?? '' ) );
+                if ( $table === '' || $name === '' ) {
+                    return ( str_starts_with( ltrim( $m[0] ), ',' ) ? ', ' : '' ) . 'UNIQUE ' . $cols;
+                }
+                $comments = array_merge( $comments, self::index_statements( $table, $name, $cols, true ) );
+                return '';
+            }, $pg );
         // Inline keys come out of the column list and go back as statements of their own, in the same
         // batch. They used to be dropped and nothing replaced them, so every table a plugin created
         // through this translator had no index but its primary key: slow, and dbDelta added them back on
         // every run because SHOW INDEX could not see them. Core's own dbDelta tests said so and the cost
         // was in the schema rather than in the tests.
-        $table = '';
-        if ( preg_match( '/^\s*CREATE\s+(?:TEMPORARY\s+|TEMP\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([\w$]+)"?/i', $pg, $tm ) ) {
-            $table = strtolower( $tm[1] );
-        }
         $before = $pg;
         $pg = preg_replace_callback(
             '/,\s*(FULLTEXT\s+|SPATIAL\s+)?(?:KEY|INDEX)\b(?:\s+"([^"]*)"|\s+(\w+))?\s*(' . $list . ')/i',
