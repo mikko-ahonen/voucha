@@ -1600,3 +1600,75 @@ It is the same family as the column-length fault. `wpdb`'s callers read the cata
 so the catalogue answers have to be the ones MySQL gives, not the ones PostgreSQL has. The column-length
 fix already records a declared type in a comment on the column; the type text wants the same treatment
 generalised to every column, and the index answers want the same for a prefix length.
+
+## What dbDelta was really telling us
+
+Thirty failures in one test class turned out to be six faults, and only two of them were about answering
+the catalogue in MySQL's words. The others were worse.
+
+**Inline indexes were never created.** `ddl()` stripped a `KEY` definition out of a `CREATE TABLE` and
+recorded a residue reason; nothing replaced it. So every table a plugin created through this translator had
+no index but its primary key. Slow, and dbDelta added them back on every run because `SHOW INDEX` could
+not see them. They are now statements of their own in the same batch.
+
+**`CREATE TEMPORARY TABLE` was not translated at all.** The DDL gate matched `CREATE TABLE`, so a
+temporary one skipped the whole pass and `bigint(20)`, `auto_increment` and the inline keys reached
+PostgreSQL as written. WordPress's own test suite rewrites every `CREATE TABLE` into a temporary one, and a
+plugin rebuilding a lookup table does the same. PostgreSQL spells the keyword the same way; only the gate
+was wrong. The catalogue answers also could not see a temporary table, because they filtered on
+`current_schema()` and a temporary table lives in `pg_temp_N`; they now resolve the name through
+`to_regclass`, which honours the search path as PostgreSQL itself does.
+
+**`esc_like()` matched nothing.** It escapes an underscore as `\_` so a table name is matched literally,
+and `_real_escape()` doubles the backslash because MySQL's lexer will halve it again. The `SHOW` answers
+are built from the statement as written, before the lexer has read it, so their literals still carried
+MySQL's escaping where every other literal in the translator has had it resolved by `emit()`. So
+`SHOW TABLES LIKE 'wptests\\_options'` asked PostgreSQL for a literal backslash followed by any character
+and matched nothing, and every caller that checks whether its own table exists was told it did not.
+
+**Column defaults read as PostgreSQL expressions** — `''::character varying`, `'0'::bigint` — so dbDelta
+altered every column with a default, every run.
+
+**Index column order came from the table, not the index.** `ANY(ix.indkey)` with an `ORDER BY` on the
+column's position returns the columns in the order the table declares them, so a compound index on
+`(column_2, column_1)` read back reversed. `Seq_in_index` was the table's ordinal rather than the index
+position, which it is supposed to be.
+
+**And the names.** The primary key reported as `<table>_pkey` where dbDelta looks for `PRIMARY`; declared
+types as `bigint` rather than `bigint(20) unsigned`; `id` where WordPress declares `ID`; and a named
+inline `UNIQUE KEY` lost its name to a PostgreSQL constraint, which takes the table and the columns with
+`_key` on the end.
+
+The measure that matters is not the test count. WordPress's own schema, put through `dbDelta`, wanted 55
+changes. It now wants none.
+
+```
+PROBE 55 changes dbDelta would make      ->      PROBE 0 changes dbDelta would make
+```
+
+`tests/db`: 31 errors and failures down to 2 — a spatial index, which needs a geometry type PostgreSQL has
+only with PostGIS, and one charset test.
+
+## The pattern this session kept finding
+
+Four separate faults had the same shape: `wpdb::query()` does work besides running the statement, and a
+driver that overrides the execution inherits the obligation to do that work.
+
+| what it does | what was missing | what it cost |
+|---|---|---|
+| applies the `query` filter | plugins that rewrite statements were ignored | core's transient tests saw no statements |
+| logs under `SAVEQUERIES` | `$wpdb->queries` stayed empty | a query monitor showed a page with no queries |
+| removes the placeholder sentinel | `%` reached the database as `{sha256}` | 85 of canonical's 88 failures |
+| refuses invalid text | the database answered instead, later | a different error after the statement had gone |
+
+A fifth is the same lesson one level down, in `_real_escape()`: it ends with `add_placeholder_escape()`,
+and the override dropped it. That one is a security fault. The sentinel is what stops a later `prepare()`
+reading an escaped value's own percent sign as a placeholder, so without it `esc_sql(' SQLi -- -')`
+interpolated into a query that then goes through `prepare()` came back with the injected text in place,
+where WordPress refuses the query and returns null. Core's `test_escape_and_prepare` checks exactly that,
+passes on MariaDB, and failed here.
+
+`tests/db.php` is now at 22, which is its floor: twelve tests reflect on a `wpdb` private property that a
+subclass cannot expose, three read `@@SESSION.sql_mode`, and the rest ask about the mysqli handle, charsets
+and collations — `determine_charset()` returns early unless `dbh` is a mysqli instance. Every reachable
+test in the unit passes.

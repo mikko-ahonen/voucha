@@ -121,6 +121,12 @@ Yoast.
 index whose columns the insert actually supplies: a primary key the statement never writes, an identity,
 can never conflict, so choosing it would turn a duplicate into an error. In `conflict_target`.
 
+**REPLACE INTO deletes the colliding row and inserts the new one**, and answers 2 where a plain insert
+answers 1. PostgreSQL has no such statement. An upsert is close but not the same: REPLACE removes the old
+row, so a column the statement does not name reverts to its default where `DO UPDATE` leaves it as it was.
+The row count is recovered by asking the statement which it did -- `xmax` is non-zero on a row an upsert
+updated rather than inserted.
+
 **DELETE may name several tables before the FROM.** PostgreSQL has no such form. It becomes one
 data-modifying CTE keyed on `ctid`, in `multi_delete`. It was recorded as untranslatable first, which was
 wrong.
@@ -187,6 +193,17 @@ for 85 of the 88 failures in core's `canonical` unit. Undone in the broker.
 **The filter that removes it is registered lazily.** `wpdb::placeholder_escape()` adds it the first time a
 `prepare` builds a placeholder. Statements before that would pass unfiltered, so the broker also calls
 `remove_placeholder_escape` directly.
+
+**`wpdb::_real_escape` ends with `add_placeholder_escape()`.** The sentinel replaces every literal
+percent sign in an escaped value so that a later `prepare()` cannot read the value's own percent as one of
+its placeholders. An override that drops it lets an escaped value carrying `%s` be substituted into:
+`esc_sql(' SQLi -- -')` interpolated into a query that then goes through `prepare()` comes back with the
+injected text in place, where WordPress refuses the query and returns null. Core's test for exactly that
+is `test_escape_and_prepare`.
+
+**`wpdb::query` refuses a statement whose bytes are not valid in the column's character set**, before
+sending it, and answers WordPress's own error. A driver that overrides the execution lets the database
+answer instead -- a different error, at a later point, after the statement has gone.
 
 **`wpdb::query` applies the `query` filter, and an overriding driver skips it.** Plugins rewrite statements
 through that filter, Query Monitor and the debug bar collect them through it, and core's own transient
@@ -316,6 +333,16 @@ column it does not select is wrapped as a subquery, in `wrap_distinct_order_by`.
 declares MySQL's implicit defaults gave one to the identity column and broke the install; it now excludes
 `GENERATED`, `IDENTITY`, `SERIAL` and `AUTO_INCREMENT`. The clause also has to be stripped before an
 `ALTER COLUMN` is parsed, because it contains the word DEFAULT.
+
+**An index name is unique per table in MySQL and per schema in PostgreSQL.** Two plugins each with a
+`KEY post_id` on their own table collide, and the second `CREATE INDEX IF NOT EXISTS` silently does
+nothing. The PostgreSQL name therefore carries the table, and the MySQL name is recorded in a comment on
+the index so `SHOW INDEX` can report the name dbDelta looks for.
+
+**A temporary table lives in `pg_temp_N`, not in `current_schema()`.** A catalogue answer filtered on the
+current schema cannot see one, and WordPress's test suite makes every table temporary. `to_regclass`
+resolves a name the way PostgreSQL itself does, honouring the search path, so the session's temporary
+table wins over a permanent one of the same name.
 
 **`lastval()` is a property of the session, not of the table.** It returns the last value taken from any
 sequence, so after an insert into a table with no sequence of its own it still answers with whichever table
