@@ -163,6 +163,22 @@ class Bed_PG_DB extends Bed_Attribution_DB {
     /** Is the request span open, so that a failed statement would take the whole transaction with it? */
     private function span_open() { return (bool) self::$levels; }
 
+    /**
+     * Is a transaction open, whoever opened it?
+     *
+     * The per-statement savepoint used to depend on the broker's own span, so a transaction anybody else
+     * began got no protection at all: one failed statement aborted it and every statement after it failed
+     * for a reason that was not its own. WordPress's test suite wraps each test in a transaction, and a
+     * plugin that calls $wpdb->query('START TRANSACTION') does the same, so this is not a corner. It also
+     * made the GROUP BY repair useless outside a span, because the retry ran inside a transaction the
+     * first attempt had already killed.
+     */
+    private function in_transaction() {
+        if ( $this->span_open() ) return true;
+        $st = pg_transaction_status( $this->pg );
+        return $st === PGSQL_TRANSACTION_INTRANS || $st === PGSQL_TRANSACTION_INERROR;
+    }
+
     protected function execute( $query ) {
         if ( ! $this->ready ) return false;
         $this->flush();
@@ -194,7 +210,7 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         // wrapped: PostgreSQL discards every savepoint established after the one released, so a
         // per-statement savepoint taken around it would take the protocol's savepoint with it.
         $boundary = (bool) preg_match( '/^\s*(SAVEPOINT|RELEASE|ROLLBACK|COMMIT|START|BEGIN)\b/i', $pg_sql );
-        $guard = $this->span_open() && ! $boundary;
+        $guard = $this->in_transaction() && ! $boundary;
         $err = '';
         if ( $boundary ) { $this->sp_live = false; $this->sp_level = -1; }
         if ( $guard ) {
@@ -255,11 +271,18 @@ class Bed_PG_DB extends Bed_Attribution_DB {
                 if ( $retry !== false ) {
                     $this->note( 'GROUPBY', 'repaired by aggregating the ungrouped columns' );
                     $res = $retry; $pg_sql = $repaired;
-                } elseif ( $guard ) {
-                    // the repair failed too, and a failure left unrolled takes every later statement of
-                    // the request with it
-                    $err = pg_last_error( $this->pg );
-                    @pg_query( $this->pg, 'ROLLBACK TO SAVEPOINT bed_stmt' );
+                } else {
+                    // A repair that fails has to say so whether or not a span is open. It was recorded
+                    // only inside one, so a failed repair outside a span left nothing in the log but the
+                    // original statement's error, and the attempt itself was invisible.
+                    $retry_err = pg_last_error( $this->pg );
+                    $this->note( 'GROUPBYFAIL', trim( str_replace( [ "\r", "\n", "\t" ], ' ', $retry_err ) )
+                        . ' || ' . str_replace( [ "\r", "\n", "\t" ], ' ', $repaired ) );
+                    if ( $guard ) {
+                        // a failure left unrolled takes every later statement of the request with it
+                        $err = $retry_err;
+                        @pg_query( $this->pg, 'ROLLBACK TO SAVEPOINT bed_stmt' );
+                    }
                 }
             }
         }

@@ -760,9 +760,6 @@ class Bed_PG_Translator {
         if ( $gb === false || $sel === false || $frm === false ) return $pg;
         $at = $sel + 6;
         $list = substr( $pg, $at, $frm - $at );
-        foreach ( self::split_list( $list ) as $it ) {       // SELECT * cannot be aggregated column by column
-            if ( preg_match( '/^\s*(?:"?[\w$]+"?\.)?\*\s*$/', $it ) ) return $pg;
-        }
         $gend = strlen( $pg );
         foreach ( [ 'ORDER BY', 'LIMIT', 'HAVING', 'OFFSET' ] as $kw ) {
             $k = self::top_level( $pg, $kw, $gb + 8 );
@@ -777,10 +774,27 @@ class Bed_PG_Translator {
             $t = strtolower( trim( $t ) );
             $terms[] = $t; $terms[] = trim( $t, '"' );
         }
+        // A wildcard cannot be aggregated column by column, so one that the grouping does not cover ends
+        // the repair. One it does cover is left alone: PostgreSQL allows every column of a table whose
+        // primary key is in the GROUP BY, which is why "SELECT tt.term_id, t.* ... GROUP BY t.term_id"
+        // needs only tt.term_id aggregating. Bailing on any wildcard at all meant this statement, which
+        // WordPress uses to find shared terms, was never repaired.
+        foreach ( self::split_list( $list ) as $it ) {
+            if ( ! preg_match( '/^\s*(?:("?[\w$]+"?)\.)?\*\s*$/', trim( $it ), $wm ) ) continue;
+            $qual = isset( $wm[1] ) ? strtolower( trim( $wm[1], '"' ) ) : '';
+            if ( $qual === '' ) return $pg;                  // a bare * names no table to be grouped by
+            $covered = false;
+            foreach ( $terms as $t ) {
+                if ( $t !== '' && str_starts_with( $t, $qual . '.' ) ) { $covered = true; break; }
+            }
+            if ( ! $covered ) return $pg;
+        }
         $hit = false;
         $items = array_map( function ( $item ) use ( $terms, &$hit ) {
             $trim = trim( $item );
             if ( $trim === '' ) return $item;
+            // the wildcard the grouping covers, left as it is
+            if ( preg_match( '/^(?:"?[\w$]+"?\.)?\*$/', $trim ) ) return $item;
             // an item that already aggregates is one value for the group
             if ( preg_match( '/\b(COUNT|SUM|MIN|MAX|AVG|GROUP_CONCAT|STRING_AGG|ARRAY_AGG)\s*\(/i', $trim ) ) return $item;
             if ( ! preg_match( '/^((?:"?[\w$]+"?\.)?"?[\w$]+"?)(\s+AS\s+"?[\w$]+"?)?$/i', $trim, $mm ) ) {
