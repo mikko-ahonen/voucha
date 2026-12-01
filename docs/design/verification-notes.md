@@ -1157,3 +1157,68 @@ Neither is started. Both are written down with the mechanism, which is what the 
 
 S3 unchanged through all of today: 39 requests, no failures, one order, nothing untranslated, 36
 PostgreSQL errors.
+
+## Working towards parity: the savepoint, the boolean, and WordPress's own checks
+
+| unit | start of day | now | MariaDB |
+|---|---|---|---|
+| term | 10e 8f | 1e 2f | 0e 0f |
+| db.php | 17e 38f | 17e 20f | 0e 0f |
+| rewrite | 0e 20f | 0e 0f | 0e 0f |
+
+### A transaction nobody else's statements were protected in
+
+The GROUP BY repair had never once succeeded, and the reason was not the repair. It retries a statement
+PostgreSQL rejected for grouping, and the retry needs the transaction to still be usable. The
+per-statement savepoint that keeps it usable was conditioned on the broker's span being open, so a
+transaction anybody else began got no protection: the first attempt aborted it and the retry answered
+"current transaction is aborted". The savepoint now depends on being in a transaction at all, which
+`pg_transaction_status` answers however it was begun.
+
+That is not a corner. WordPress's test suite wraps every test in a transaction, and a plugin calling
+`$wpdb->query('START TRANSACTION')` does the same. For all of them, until now, one failed statement
+poisoned every statement after it, which is the fault fixed this morning for the broker's own span and was
+still there for everyone else's. `term` fell from 9 errors and 3 failures to 1 and 2, and the repair fired
+25 times without failing.
+
+Finding it took four runs because a failed repair was logged only inside a span. Outside one the log kept
+the first attempt's error and said nothing about the attempt to fix it, so the evidence pointed at the
+repair being wrong rather than at the transaction being dead.
+
+The repair also bailed whenever the select list held a wildcard. One the grouping covers needs no
+aggregating, because PostgreSQL allows every column of a table whose primary key is in the `GROUP BY`, so
+`SELECT tt.term_id, t.* ... GROUP BY t.term_id` needs only `tt.term_id` wrapped. A bare `*` still ends the
+repair, and so does a wildcard whose table is not grouped.
+
+### A boolean is not a thing MySQL returns
+
+MySQL's comparison operators answer 1 and 0 as strings, and WordPress reads them that way: core expects
+`SELECT %s LIKE %s` to give `"1"`. PostgreSQL answers true and false, which arrive as `t` and `f`, so a
+caller comparing to 1 gets nothing and one comparing to the empty string gets a truthy value. Every
+boolean column in a result is turned back into the digit MySQL would have sent. Ten data sets of
+`test_like_query` passed, and the same fault would have met any plugin reading a computed column.
+
+### Letting WordPress do its own checking
+
+WordPress will not check a value's length or its charset unless `is_mysql` is set, and the driver never
+set it. So a value longer than its column went to PostgreSQL, which answered
+`value too long for type character varying(20)` where MySQL answers WordPress's own "Processing the value
+for the following field failed". Those checks are the behaviour a plugin was written against and they run
+before the statement rather than after it fails, so `is_mysql` is true now and `SHOW FULL COLUMNS` carries
+the `Collation` that `get_table_charset` reads. Eight failures.
+
+And the broker's tag was reaching `last_query`, where a query monitor reads it and where core's tests
+compare it against what they asked for. It is the broker's and not the caller's, so it comes off. Five
+more.
+
+### What will not reach parity, and why
+
+Twelve tests in `db.php` reflect on a `wpdb` private property, which a subclass makes invisible:
+`ReflectionException: Property Bed_PG_DB::$allow_unsafe_unquoted_parameters does not exist`. Any driver
+that subclasses `wpdb` fails them, the SQLite one included. Three read `@@SESSION.sql_mode`. The charset
+class in the `db` directory constructs its own `wpdb` and so tests mysqli rather than the driver.
+
+`test_escape_and_prepare` is left alone deliberately. It calls `prepare()` only, so the suspect is the
+driver's `_real_escape`, which escapes for MySQL's lexer because the lexer reads the statement before
+PostgreSQL does. The last change to that escaping emptied a cart. Three failures is not worth re-opening
+it without a reason better than three failures.
