@@ -16,6 +16,18 @@ class Bed_PG_Translator {
      * statement that works is never altered.
      */
     public static $repair_group_by = false;
+
+    /**
+     * Whether to append a deterministic tie-break to an ORDER BY that does not determine a total order.
+     *
+     * Off by default, because turning it on changes what a site shows. Two posts with the same post_date
+     * have no order of their own, and neither engine promises one: MySQL happens to return them in
+     * descending primary-key order and PostgreSQL in the order the rows sit on disk. A reader sees the
+     * same five posts in a different sequence, and nothing is wrong with either answer.
+     *
+     * It is a product decision and not a translation fault, so it is a switch rather than a rule.
+     */
+    public static $tiebreak = false;
     private static $col_alias_at = []; // token index of each AS that introduces a column alias
 
     /** The rewriters, built from the spec: each takes the argument list and returns the PostgreSQL call. */
@@ -199,6 +211,7 @@ class Bed_PG_Translator {
         $out = self::cast_types( $out, $res );
         $out = self::multi_delete( $out, $res );
         $out = self::insert_ignore( $out, $res );
+        $out = self::update_changed_rows( $out, $res );
         $out = self::text_compared_to_number( $out, $res );
         // MySQL compares a formatted date to a number by coercing the string, which is how WordPress's
         // date_query asks for an hour range: DATE_FORMAT(d, '%H.%i') >= 9.000000. to_char returns text, so
@@ -213,6 +226,7 @@ class Bed_PG_Translator {
         $out = self::text_arithmetic( $out, $res );
         $out = self::date_arithmetic( $out, $res );
         if ( self::$repair_group_by ) $out = self::group_by_select( $out, $res );
+        if ( self::$tiebreak ) $out = self::order_tiebreak( $out, $res );
         $out = self::alias_case( $out );
         $out = self::ddl( $out, $res );
         $out = self::alter_column( $out, $res );
@@ -595,6 +609,159 @@ class Bed_PG_Translator {
     }
 
     /** Split a comma-separated list on the commas that belong to it, not to a nested call. */
+    /**
+     * Append the leading table's primary key to an ORDER BY that does not determine a total order.
+     *
+     * MySQL leaves ties in whatever order the storage engine hands them over, and for InnoDB reading an
+     * index backwards that is descending primary key. PostgreSQL leaves them in the order the heap holds,
+     * which after a fresh insert is ascending. Core's own suite asserts the MySQL order: a sticky-posts
+     * test creates five posts in one second and expects [8,7,6,5,4] from ORDER BY post_date DESC.
+     *
+     * So this reproduces MySQL's accident rather than correcting it, which is the same choice made for
+     * every other non-strict-mode behaviour here. The direction is the last ordering term's, because that
+     * is the direction the index is being read in.
+     *
+     * Four shapes are left alone. A GROUP BY query cannot order by a column it does not group. DISTINCT
+     * requires every ordering term in the select list, so adding one is an error rather than a tie-break.
+     * A UNION's ORDER BY sees the result's columns and not a table's. And a statement whose ORDER BY
+     * already names the key is total already.
+     */
+    private static function order_tiebreak( string $pg, array &$res ): string {
+        if ( ! preg_match( '/^\s*SELECT\b/i', $pg ) ) return $pg;
+        if ( self::top_level( $pg, 'GROUP' ) !== false ) return $pg;
+        if ( self::top_level( $pg, 'UNION' ) !== false ) return $pg;
+        if ( preg_match( '/^\s*SELECT\s+DISTINCT\b/i', $pg ) ) return $pg;
+        $ob = self::top_level( $pg, 'ORDER' );
+        if ( $ob === false ) return $pg;
+        $from = self::top_level( $pg, 'FROM' );
+        if ( $from === false || $from > $ob ) return $pg;
+
+        // The leading table, and the name the rest of the statement calls it by. Anything that is not a
+        // plain name is not a table whose key we can look up: a subquery in the FROM has no primary key.
+        if ( ! preg_match( '/\G\s*("?)([A-Za-z_][\w$]*)\1(\s+(?:AS\s+)?("?)([A-Za-z_][\w$]*)\4)?/iA',
+                           $pg, $m, 0, $from + 4 ) ) return $pg;
+        $table = $m[2];
+        $alias = $m[5] ?? '';
+        if ( $alias !== '' && preg_match( '/^(ON|USING|WHERE|ORDER|LIMIT|GROUP|HAVING|LEFT|RIGHT|INNER|CROSS|JOIN|UNION|OFFSET|FOR)$/i', $alias ) ) {
+            $alias = '';
+        }
+        $spec = self::$schema[ '@unique:' . strtolower( $table ) ] ?? null;
+        if ( ! $spec ) return $pg;
+        // The dump writes the primary key first, and only a single-column key is a tie-break on its own.
+        $pk = trim( explode( '|', $spec )[0] );
+        if ( $pk === '' || str_contains( $pk, ',' ) ) return $pg;
+
+        // Where the ORDER BY clause ends. Everything that may follow it, so the key goes inside it.
+        $end = strlen( $pg );
+        foreach ( [ 'LIMIT', 'OFFSET', 'FOR', 'FETCH' ] as $kw ) {
+            $at = self::top_level( $pg, $kw, $ob );
+            if ( $at !== false && $at < $end ) $end = $at;
+        }
+        $terms = substr( $pg, $ob, $end - $ob );
+        if ( ! preg_match( '/^\s*ORDER\s+BY\s+/i', $terms, $bm ) ) return $pg;
+        $list = substr( $terms, strlen( $bm[0] ) );
+
+        $parts = self::split_commas( $list );
+        if ( ! $parts ) return $pg;
+        // Always qualified. An unqualified "id" in a join is ambiguous the moment the other table has
+        // one too, and which tables those are is the plugin's business rather than something to assume.
+        $qual = '"' . strtolower( $alias !== '' ? $alias : $table ) . '".';
+        // Already total: an ordering term that is exactly the key, qualified or not.
+        foreach ( $parts as $t ) {
+            $bare = trim( preg_replace( '/\s+(ASC|DESC)\s*$/i', '', trim( $t ) ) );
+            $bare = preg_replace( '/^.*\.\s*/', '', $bare );
+            if ( strcasecmp( trim( $bare, '"' ), $pk ) === 0 ) return $pg;
+        }
+        $dir = preg_match( '/\bDESC\s*$/i', trim( end( $parts ) ) ) ? 'DESC' : 'ASC';
+        $add = ', ' . $qual . '"' . $pk . '" ' . $dir;
+
+        // Appended at the end of the terms and before whatever followed them, keeping the spacing that was
+        // there. A clause that ran to the end of the statement has no trailing space to preserve.
+        $tail = rtrim( $list );
+        $gap = substr( $list, strlen( $tail ) );
+        $res['order tie-break'] = "appended $qual$pk $dir to an ORDER BY that was not total";
+        return substr( $pg, 0, $ob ) . $bm[0] . $tail . $add . $gap . substr( $pg, $end );
+    }
+
+    /**
+     * Make an UPDATE report the number of rows it changed, which is the number MySQL reports.
+     *
+     * The two engines count differently and neither is wrong. MySQL's affected-rows is rows *changed*:
+     * setting a column to the value it already holds counts nothing, because the client library does not
+     * ask for CLIENT_FOUND_ROWS. PostgreSQL's is rows *matched*: it rewrites the row and counts it.
+     *
+     * Nobody would notice except that WordPress branches on the number. update_option() calls
+     * $wpdb->update() and returns false when it reports zero, which is how "nothing to do" is told apart
+     * from "written". On PostgreSQL every such write reported one, so update_option() returned true and
+     * went on to overwrite the options cache with the value it had just sanitised -- an integer where the
+     * database had a string. The next reader compared it with === against '1' and got false. Three of
+     * core's check_comment() tests failed on that, reporting that a comment was approved when the option
+     * said to hold it, and the statements all ran without an error.
+     *
+     * The fix is a predicate: only touch the rows whose values would actually change. ROW(...) IS DISTINCT
+     * FROM ROW(...) is null-safe, which matters because setting a column to NULL that is already NULL is
+     * one of the cases MySQL counts as nothing. It also stops PostgreSQL rewriting a row for no reason,
+     * which is a smaller version of the same saving.
+     *
+     * Left alone: an UPDATE whose SET list is not a list of plain column assignments, and one carrying
+     * RETURNING, because then the caller is reading rows rather than counting them.
+     */
+    private static function update_changed_rows( string $pg, array &$res ): string {
+        if ( ! preg_match( '/^\s*UPDATE\s+/i', $pg, $um ) ) return $pg;
+        if ( self::top_level( $pg, 'RETURNING' ) !== false ) return $pg;
+        // MySQL's UPDATE ... ORDER BY ... LIMIT has no PostgreSQL form and fails on its own merits.
+        // Wrapping its condition would only change which error it fails with.
+        if ( self::top_level( $pg, 'LIMIT' ) !== false || self::top_level( $pg, 'ORDER' ) !== false ) return $pg;
+        $set = self::top_level( $pg, 'SET', strlen( $um[0] ) );
+        if ( $set === false ) return $pg;
+
+        // The SET list runs to whichever comes first of PostgreSQL's FROM and WHERE, or to the end.
+        $end = strlen( $pg );
+        $where = self::top_level( $pg, 'WHERE', $set );
+        $from = self::top_level( $pg, 'FROM', $set );
+        foreach ( [ $where, $from ] as $at ) if ( $at !== false && $at < $end ) $end = $at;
+
+        // With a FROM clause the guard's column names have to say which table they come from, because the
+        // joined table may carry a column of the same name and an unqualified name would be ambiguous.
+        $qual = '';
+        if ( $from !== false && preg_match( '/\G\s*("?)([A-Za-z_][\w$]*)\1(?:\s+(?:AS\s+)?("?)([A-Za-z_][\w$]*)\3)?/iA',
+                                            $pg, $tm, 0, strlen( $um[0] ) ) ) {
+            $qual = '"' . strtolower( $tm[4] !== '' ? $tm[4] : $tm[2] ) . '".';
+        }
+
+        $lhs = []; $rhs = [];
+        foreach ( self::split_commas( substr( $pg, $set + 3, $end - $set - 3 ) ) as $a ) {
+            // col = expr, with the qualifier taken separately rather than stripped afterwards: a greedy
+            // strip turns the quoted column "my.col" into col" and writes a broken statement. Anything
+            // that does not match -- a (a, b) = (subquery) assignment, for one -- is left alone.
+            if ( ! preg_match( '/^\s*(?:("[^"]+"|[A-Za-z_][\w$]*)\s*\.\s*)?("[^"]+"|[A-Za-z_][\w$]*)\s*=\s*(.+)$/s', $a, $m ) ) {
+                return $pg;
+            }
+            if ( trim( $m[3] ) === '' ) return $pg;
+            $col = $qual . $m[2];
+            // Both sides read as text. Without the cast a row comparison between a text column and a
+            // numeric expression -- which is what a meta_value arithmetic update becomes -- is an error:
+            // "operator does not exist: text = numeric". Text has an output form for every type, so the
+            // comparison always resolves. It is coarser than MySQL's: 1 and 1.0 read as different text and
+            // the row is written where MySQL would have skipped it, which is the direction that is safe,
+            // because it counts a change that did not happen rather than missing one that did.
+            $lhs[] = $col . '::text';
+            $rhs[] = '(' . trim( $m[3] ) . ')::text';
+        }
+        if ( ! $lhs ) return $pg;
+
+        $guard = 'ROW(' . implode( ', ', $lhs ) . ') IS DISTINCT FROM ROW(' . implode( ', ', $rhs ) . ')';
+        $res['update counts changed rows'] = 'an UPDATE was limited to the rows whose values change, as MySQL counts them';
+
+        if ( $where !== false ) {
+            // The existing condition is wrapped rather than extended. A condition ending in an OR would
+            // take the new term as its last alternative and the guard would stop guarding.
+            $cond = substr( $pg, $where + 5 );
+            return substr( $pg, 0, $where ) . 'WHERE (' . trim( $cond ) . ') AND ' . $guard;
+        }
+        return rtrim( $pg ) . ' WHERE ' . $guard;
+    }
+
     private static function split_commas( string $s ): array {
         $out = []; $cur = ''; $depth = 0; $q = false;
         for ( $i = 0; $i < strlen( $s ); $i++ ) {

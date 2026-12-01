@@ -1254,3 +1254,134 @@ the rest is the suite or this host.
 100 of the 120 units are no worse on PostgreSQL than on MariaDB. Sixty-eight of the remaining 133 is
 `db.php` and `db`, which cannot close from here. `rest-api` holds 22 as a tail of distinct tests with no
 errors behind them. The rest is 43 spread over 17 units in ones to fives.
+
+## Affected rows: MySQL counts changed rows, PostgreSQL counts matched rows
+
+Three of core's `check_comment()` tests reported that a comment was approved where the site had been set
+to hold it. Nothing errored. The statements all ran and all returned rows.
+
+The cause is one number. MySQL's affected-rows for an UPDATE is the number of rows it *changed*: setting a
+column to the value it already holds counts nothing, because the client library does not ask for
+`CLIENT_FOUND_ROWS`. PostgreSQL's is the number of rows it *matched*: it rewrites the row and counts it.
+Both are defensible and the manuals say so.
+
+WordPress branches on the number. `update_option()` calls `$wpdb->update()` and returns false when it
+reports zero, which is how the function tells "nothing to do" from "written". It only writes the options
+cache on the second. So on PostgreSQL a no-op write looked like a write, and `update_option()` went on to
+put the value it had just sanitised into the cache — an integer, where the database holds a string. The
+next reader compared it against `'1'` with `===` and got false, which skipped the whole
+`comment_previously_approved` branch, and `check_comment()` fell through to its default answer of true.
+
+The probe, run twice on the same code:
+
+```
+MariaDB      before='1'  update=false  after='1'
+PostgreSQL   before='1'  update=true   after=1
+```
+
+The fix is a predicate that limits the UPDATE to the rows whose values would actually change:
+
+```sql
+UPDATE "wptests_options" SET "option_value" = '1'
+ WHERE ("option_name" = 'comment_previously_approved')
+   AND ROW("option_value"::text) IS DISTINCT FROM ROW(('1')::text)
+```
+
+`IS DISTINCT FROM` is null-safe, which the case needs: setting a column to NULL that is already NULL is
+one of the writes MySQL counts as nothing. Both sides read as text because a row comparison between a text
+column and a numeric expression is an error — `operator does not exist: text = numeric` — and a
+`meta_value` arithmetic update is exactly that. The text comparison is coarser than MySQL's, so `1` and
+`1.0` read as different and the row is written where MySQL would have skipped it. That is the safe
+direction: it counts a change that did not happen rather than missing one that did.
+
+The existing condition is wrapped rather than extended, because a condition ending in `OR` would take the
+new term as its last alternative and the guard would stop guarding.
+
+Two things follow from this that are worth saying. First, the class of fault: a difference of one in a
+count, with no error anywhere, changing a branch three function calls away. The suite found it; reading the
+translator would not have. Second, the statement is now cheaper as well as more faithful — PostgreSQL no
+longer rewrites a row to the value it already has.
+
+## Tied sort keys
+
+Five posts created in the same second have no order of their own. `ORDER BY post_date DESC` leaves the tie
+to the engine, and neither engine promises anything: MySQL hands back descending primary key, because that
+is the index being read backwards, and PostgreSQL hands back the order the rows sit in the heap, which
+after a fresh insert is ascending.
+
+Core's suite asserts the MySQL order. `Test_Query_CacheResults::test_query_sticky_posts_change` expects
+`[8, 7, 6, 5]` and PostgreSQL gave `[4, 5, 6]`. The V3 oracle found the same class on the bed's own front
+page.
+
+This is not a translation fault. Both answers are correct and a reader sees the same five posts in a
+different sequence. It is a decision about what the site shows, so it is a switch and not a rule:
+`BED_PG_TIEBREAK=1` appends the leading table's primary key to an ORDER BY that is not already total, in
+the direction of the last ordering term.
+
+Four shapes are left alone. A GROUP BY query cannot order by a column it does not group. DISTINCT requires
+every ordering term in the select list, so adding one is an error rather than a tie-break. A UNION's ORDER
+BY sees the result's columns and not a table's. And a statement whose ORDER BY already names the key is
+total already.
+
+Measured on six units, PostgreSQL leg, switch off and on:
+
+| unit | off | on |
+|---|---|---|
+| query | 4 failures | clean |
+| post | 4 failures | 3 failures |
+| comment, option, canonical, term | unchanged | unchanged |
+
+Nothing regressed. The switch stays off by default: turning it on changes what a site shows, and that is
+not a change to make on a test's behalf.
+
+One tie remains out of reach. `Tests_Post_GetAvailablePostMimeTypes` expects `['image/jpeg',
+'application/pdf']` from a DISTINCT with no ORDER BY at all. MySQL returns first-seen order out of its
+temporary table and PostgreSQL returns hash order. There is no key to break the tie with, because the
+statement never asked for an order, and inventing one would be writing the query for the caller.
+
+## The query filter
+
+Core's transient tests assert that priming a transient and its timeout takes one statement, and they read
+the statements through the `query` filter:
+
+```php
+add_filter( 'query', function ( $query ) use ( &$queries ) { $queries[] = $query; return $query; } );
+```
+
+`wpdb::query()` applies that filter. A driver that overrides the execution and never calls
+`wpdb::query()` skips it, and the PostgreSQL driver is such a driver. So the filter never ran: the tests'
+array stayed empty, Query Monitor and the debug bar would have collected nothing, and a plugin that
+rewrites statements through the filter would have been ignored without a word.
+
+The broker now applies it, once. The MySQL driver's `execute()` is `parent::query()`, which applies the
+filter itself, so the broker asks the subclass which of the two is the case — `execute_applies_query_filter()`
+— and filters only when nothing downstream will. An empty return means "do not run this", which is how a
+plugin cancels a statement, and the broker answers false and reports no insert id, as `wpdb` does.
+
+This is the same shape of fault as the placeholder sentinel found earlier: `wpdb::query()` does work
+besides running the statement, and a driver that replaces it inherits the obligation to do that work.
+`remove_placeholder_escape` is itself hooked on `query` at priority 0, so the explicit call the broker
+already made is now belt as well as braces — the hook is registered lazily, the first time `prepare()`
+builds a placeholder, and the statements before that would pass unfiltered.
+
+The same reasoning gives the driver `$wpdb->queries` under `SAVEQUERIES`, which was also empty for the same
+reason. What goes in is the statement the caller wrote and not the PostgreSQL it became, because
+everything that reads that array reads MySQL.
+
+## A limit worth stating: column lengths for a MySQL TEXT family
+
+One of core's comment tests submits an author name longer than the column and expects a `WP_Error`.
+WordPress produces that error itself, before the statement runs: `sanitize_option()` and
+`wp_handle_comment_submission()` call `$wpdb->strip_invalid_text_for_column()`, which reads the column's
+length out of `SHOW FULL COLUMNS`.
+
+The driver answers `SHOW FULL COLUMNS` from PostgreSQL's catalogue, and `comment_author` reads back as
+`text`. In MySQL it is `tinytext`, which holds 255 bytes. PostgreSQL's `text` is unbounded, so there is no
+length to find, no error is raised, and the comment is written — the opposite of MySQL's answer and a
+difference a plugin would feel.
+
+The four MySQL TEXT types all map to one PostgreSQL type, so the length cannot be recovered from the
+PostgreSQL schema: `text` may have been `tinytext` at 255 bytes or `longtext` at four gigabytes, and
+guessing the small one would reject values MySQL accepts. Closing this needs the declared MySQL type
+carried forward — a comment on the column at CREATE TABLE time, which `dump-schema.py` could then read
+back into the schema map. That is a change to the DDL path and the dump together, and it is not made here.

@@ -174,6 +174,17 @@ class Bed_Attribution_DB extends wpdb {
      */
     protected function execute( $sql ) { return parent::query( $sql ); }
 
+    /**
+     * Whether execute() reaches wpdb::query(), which applies the query filter on its own.
+     *
+     * True here, because the default execute() is wpdb::query(). A driver that runs the statement itself
+     * says false and the broker applies the filter instead, so a plugin's filter runs exactly once either
+     * way. The MySQL path sees the statement with the broker's tag on it, which is one application too
+     * late to be tidy but is what it has always done; the PostgreSQL path sees the statement the caller
+     * wrote, which is what a filter is for.
+     */
+    protected static function execute_applies_query_filter(): bool { return true; }
+
     /** Rule 7, and the request span's end: commit when the request ended well, roll back otherwise. */
     public static function end_request() {
         global $wpdb;
@@ -248,6 +259,21 @@ class Bed_Attribution_DB extends wpdb {
         // WordPress meant, and the tag and the capture record that rather than the sentinel.
         if ( method_exists( $this, 'remove_placeholder_escape' ) ) {
             $query = $this->remove_placeholder_escape( $query );
+        }
+        // The query filter, which wpdb::query() applies and which a driver that overrides the execution
+        // therefore skips. It is not a detail: core's own transient tests read the statements through it,
+        // Query Monitor and the debug bar collect them through it, and a caching plugin rewrites them
+        // through it. Skipping it made the site quietly different from the one the plugin was written for.
+        //
+        // It is also where wpdb puts remove_placeholder_escape, at priority 0, so the explicit call above
+        // is now belt as well as braces: the filter is registered lazily, the first time prepare() builds
+        // a placeholder, and the statements before that would otherwise pass unfiltered.
+        //
+        // An empty return means "do not run this", which is how a plugin cancels a statement. wpdb answers
+        // false and reports no insert id, and so does this.
+        if ( function_exists( 'apply_filters' ) && ! static::execute_applies_query_filter() ) {
+            $query = apply_filters( 'query', $query );
+            if ( ! $query ) { $this->insert_id = 0; return false; }
         }
         $t = hrtime( true );
         $stack = self::participants();

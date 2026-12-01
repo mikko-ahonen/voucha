@@ -44,6 +44,7 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         $this->has_connected = true;
         $this->ready = true;
         $this->set_charset( null );
+        Bed_PG_Translator::$tiebreak = (bool) getenv( 'BED_PG_TIEBREAK' );
         if ( $schema = getenv( 'BED_PG_SCHEMA' ) ) {
             $j = json_decode( (string) file_get_contents( $schema ), true );
             if ( is_array( $j ) ) {
@@ -227,6 +228,9 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         return $st === PGSQL_TRANSACTION_INTRANS || $st === PGSQL_TRANSACTION_INERROR;
     }
 
+    /** This driver runs the statement itself and never reaches wpdb::query(), so the broker filters. */
+    protected static function execute_applies_query_filter(): bool { return false; }
+
     protected function execute( $query ) {
         if ( ! $this->ready ) return false;
         $this->flush();
@@ -235,6 +239,7 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         // monitor or a debug bar reads it and where core's own tests compare it against what they asked
         // for, so it is taken off again here.
         $this->last_query = preg_replace( '{\s*/\* bed [^*]*\*/\s*$}', '', $query );
+        $this->timer_start();
         // MySQL answers FOUND_ROWS() from the server's memory of the preceding query. PostgreSQL has no
         // such memory, so the driver keeps it: the count is taken when the query runs, and handed back here.
         // the broker's tag is a trailing comment, so the statement has to be read without it
@@ -370,6 +375,18 @@ class Bed_PG_DB extends Bed_Attribution_DB {
             return false;
         }
         $this->num_queries++;
+        // The query log wpdb keeps under SAVEQUERIES. The driver runs the statement itself and so never
+        // reaches wpdb's own logging, which left $wpdb->queries empty: a query monitor or a debug bar
+        // showed a page with no queries on it, and any test or tool that counts what a page costs read
+        // zero.
+        //
+        // What goes in is the statement the caller wrote, not the PostgreSQL it became. Everything that
+        // reads this array reads MySQL -- core's tests compare against the SQL they asked for -- and the
+        // translation is already in the trace log for anyone who wants it.
+        if ( defined( 'SAVEQUERIES' ) && SAVEQUERIES ) {
+            $this->log_query( $this->last_query, $this->timer_stop(), $this->get_caller(),
+                              $this->time_start, [] );
+        }
         if ( $trace = getenv( 'BED_PG_TRACE' ) ) {
             // every statement with the rows it returned or touched, for comparing a page against MySQL
             file_put_contents( $trace, pg_affected_rows( $res ) . "\t" . ( @pg_num_rows( $res ) ?: 0 ) . "\t"
