@@ -373,9 +373,28 @@ class Bed_PG_DB extends Bed_Attribution_DB {
             $rename = $this->case_map( $res );
             $bytes = $this->bytea_fields( $res );
             $bools = $this->bool_fields( $res );
-            while ( $row = pg_fetch_assoc( $res ) ) {
+            // Rows are read by position, not by name. PostgreSQL names every unaliased expression column
+            // "count", and MySQL names each one after the expression text, so count_users' query of eleven
+            // COUNT(NULLIF(...)) columns arrives from pg_fetch_assoc as one. WordPress reads that row by
+            // position and asked for key 1 of an array with a single element.
+            //
+            // A name that repeats keeps the plain spelling on its last occurrence and gets a suffix on the
+            // earlier ones, which is what mysqli does: fetch_object overwrites, so the last column wins the
+            // name. The count and the order are then both right.
+            $names = [];
+            $n = pg_num_fields( $res );
+            for ( $i = 0; $i < $n; $i++ ) $names[ $i ] = pg_field_name( $res, $i );
+            $seen = array_count_values( $names );
+            $used = [];
+            foreach ( $names as $i => $nm ) {
+                if ( ( $seen[ $nm ] ?? 1 ) < 2 ) continue;
+                $used[ $nm ] = ( $used[ $nm ] ?? 0 ) + 1;
+                if ( $used[ $nm ] < $seen[ $nm ] ) $names[ $i ] = $nm . '_' . $used[ $nm ];
+            }
+            while ( $row = pg_fetch_row( $res ) ) {
                 $out = [];
-                foreach ( $row as $k => $v ) {
+                foreach ( $row as $i => $v ) {
+                    $k = $names[ $i ];
                     if ( $v !== null && isset( $bytes[ $k ] ) ) $v = pg_unescape_bytea( $v );
                     if ( $v !== null && isset( $bools[ $k ] ) ) $v = ( $v === 't' ? '1' : '0' );
                     $out[ $rename[ $k ] ?? $k ] = $this->unsentinel( $v );
