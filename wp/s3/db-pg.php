@@ -104,7 +104,23 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         // the backslashes it contains are then doubled along with the value's own.
         $str = str_replace( "\0", self::NUL_SENTINEL, $str );
         $str = str_replace( '\\', '\\\\', $str );
-        return str_replace( "'", "''", $str );
+        // A quote is escaped MySQL's way, with a backslash, and not doubled. The whole statement is read
+        // by MySQL's lexer before it is translated, and emit() re-quotes every literal in PostgreSQL's
+        // form, so 'O\'Brien' leaves here and arrives as 'O''Brien'. Doubling it here instead was not
+        // wrong on the wire but it was wrong in wpdb::prepare's output, which five of core's own tests
+        // compare against MySQL's text and which a plugin filtering the query reads.
+        $str = str_replace( "'", "\\'", $str );
+        // And the placeholder escape, which wpdb::_real_escape ends with and this override had dropped.
+        //
+        // It replaces every literal percent sign in the escaped value with a {sha256} sentinel, so that a
+        // later prepare() cannot read the value's own percent as one of its placeholders. Without it an
+        // escaped value carrying "%s" was substituted into: esc_sql(' SQLi -- -') interpolated into a
+        // query that then went through prepare() came back with the injected text in place, where
+        // WordPress refuses the query and returns null. Core's test for exactly that passed on MariaDB
+        // and failed here, which is the shape of a security fault rather than a cosmetic one.
+        //
+        // The broker removes the sentinel again at the top of query(), which is what wpdb::query does.
+        return method_exists( $this, 'add_placeholder_escape' ) ? $this->add_placeholder_escape( $str ) : $str;
     }
     private function note( $kind, $what ) {
         if ( $log = getenv( 'BED_PG_LOG' ) ) file_put_contents( $log, "$kind\t$what\n", FILE_APPEND );
@@ -238,7 +254,11 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         // The broker's tag is the broker's, not the caller's. It was reaching last_query, where a query
         // monitor or a debug bar reads it and where core's own tests compare it against what they asked
         // for, so it is taken off again here.
-        $this->last_query = preg_replace( '{\s*/\* bed [^*]*\*/\s*$}', '', $query );
+        // Exactly the tag the broker appended, and not the whitespace in front of it. The pattern used
+        // to eat that too, which took the trailing space off "UPDATE t SET c = 'x' WHERE " -- the SQL
+        // wpdb builds for an update with an empty where clause, and the string one of core's tests
+        // compares against.
+        $this->last_query = preg_replace( '{ /\* bed [^*]*\*/$}', '', $query );
         $this->timer_start();
         // MySQL answers FOUND_ROWS() from the server's memory of the preceding query. PostgreSQL has no
         // such memory, so the driver keeps it: the count is taken when the query runs, and handed back here.
