@@ -99,7 +99,10 @@ run_one() {   # $1 = engine, $2 = "dir:path" or "file:path"
   printf '%s\t%s\t%s\n' "$engine" "$unit" "$(counts "$log")" >> $OUT
 }
 
- [ "$WHICH" = all ] && : > $OUT
+# Only a run of everything may truncate the results. A filtered run adds to them, because --only is how a
+# single unit is re-measured after a fix and a filtered run that truncates throws away every other unit's
+# row. One did, and the table had to be rebuilt from the logs.
+if [ "$WHICH" = all ] && [ -z "$ONLY" ]; then : > $OUT; fi
 n=0
 for unit in $(units); do
   [ -n "$ONLY" ] && case "$unit" in *"$ONLY"*) ;; *) continue ;; esac

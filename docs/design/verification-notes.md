@@ -1001,3 +1001,47 @@ Each needs its own arithmetic, and both were checked against MariaDB on a Monday
 | option | 0e 4f | 0e 4f | 0e 0f |
 
 S3 unchanged: 39 requests, no failures, one order, 50 of 50 spans committed, nothing untranslated.
+
+## What the day's fixes did to the two largest units
+
+`rest-api` and `user` were last measured before the placeholder-escape fix, which touched every `LIKE`
+pattern `prepare` builds, so their numbers were stale.
+
+| unit | before | after | MariaDB | of |
+|---|---|---|---|---|
+| rest-api | 13e 51f | 0e 21f | 0e 1f | 3,086 |
+| user | 4e 36f | 3e 1f | 0e 0f | 1,060 |
+| query | 3e 83f | 0e 10f | 0e 0f | 800 |
+| canonical | 0e 88f | 0e 3f | 0e 1f | 1,048 |
+
+`user` goes from 40 behind MariaDB to 4, and `rest-api` from 63 to 20. Neither was touched directly. The
+same twelve fixes did it, and the percent sentinel did most of it, which is what a fault in `prepare`
+reaches.
+
+What is now worst, over the 101 units whose logs survive: `db.php` at 55, which is mostly tests asserting
+on MySQL the product and on `wpdb`'s private members; `admin` at 39, where MariaDB itself answers with 14
+errors and 23 failures; `db` at 31; `post` at 25; `rest-api` and `rewrite` at 20 each. 55 units are no
+worse on PostgreSQL than on MariaDB.
+
+The totals are not comparable with the morning's. That run covered 120 units and 30,482 tests; this table
+holds 101 units and 28,781, because 19 units have only a log from the first attempt, which reported "No
+tests executed!" and so carries no counts. A full re-run would give a headline figure to set against the
+morning's 632, and has not been done.
+
+### Two faults in the harness, and a way back from the second
+
+A filtered run truncated the results table. `--only` without `--dirs` or `--files` left the mode at "all",
+and the truncation was keyed on the mode rather than on whether a filter was given, so re-measuring one
+unit threw away every other unit's row. Truncation now requires both.
+
+Recovering from that is what `wp/suites/rebuild.py` is for. The table is a convenience and the logs are the
+evidence, so the table can be rebuilt from them rather than by running the tests again. It had a fault of
+its own worth recording, because it produced a plausible wrong answer rather than an error: logs from
+before the name carried the unit's kind sort after the ones that do, `mysql-user.log` after
+`mysql-dir-user.log`, so the older file overwrote the newer and gave the `user` directory the 122 tests of
+`user.php` instead of its own 1,060. The totals fell by 3,590 tests and nothing said so. Two passes, oldest
+naming first, fixes it.
+
+That is the third time today a log or a table has reported something plausible and wrong: the error log
+splitting a record on an embedded newline, the harness appending to a log it never truncated, and this.
+Each was found by a number moving the wrong way rather than by reading the code.
