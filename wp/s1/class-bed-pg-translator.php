@@ -251,13 +251,19 @@ class Bed_PG_Translator {
         $res = [];
         // SHOW [FULL] TABLES [LIKE 'pattern']
         if ( preg_match( "/^SHOW\s+(?:FULL\s+)?TABLES(?:\s+FROM\s+\S+)?(?:\s+LIKE\s+'((?:[^'\\\\]|\\\\.)*)')?$/i", $q, $m ) ) {
-            $w = isset( $m[1] ) && $m[1] !== '' ? " AND tablename LIKE '" . str_replace( "'", "''", $m[1] ) . "'" : '';
-            return [ 'SELECT tablename AS "Tables_in_database" FROM pg_tables WHERE schemaname = current_schema()' . $w, $res ];
+            $w = isset( $m[1] ) && $m[1] !== ''
+                ? " AND tablename LIKE '" . str_replace( "'", "''", self::unescape_mysql_literal( $m[1] ) ) . "'" : '';
+            // The session's temporary schema counts as well as the current one. A temporary table lives in
+            // pg_temp_N, so a list filtered on current_schema() alone does not have it, and WordPress's
+            // test suite -- which makes every table temporary -- was told its tables did not exist.
+            return [ 'SELECT tablename AS "Tables_in_database" FROM pg_tables '
+                . "WHERE schemaname IN (current_schema(), "
+                . "COALESCE((SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema()), ''))" . $w, $res ];
         }
         // SHOW COLUMNS FROM t  /  DESCRIBE t
         if ( preg_match( '/^(?:SHOW\s+(?:FULL\s+)?COLUMNS\s+FROM|DESCRIBE|DESC)\s+`?([\w$]+)`?(?:\s+LIKE\s+\'((?:[^\'\\\\]|\\\\.)*)\')?$/i', $q, $m ) ) {
             $t = strtolower( $m[1] );
-            $w = isset( $m[2] ) && $m[2] !== '' ? " AND c.column_name LIKE '" . str_replace( "'", "''", $m[2] ) . "'" : '';
+            $w = isset( $m[2] ) && $m[2] !== '' ? " AND c.column_name LIKE '" . str_replace( "'", "''", self::unescape_mysql_literal( $m[2] ) ) . "'" : '';
             // The declared name and type if the DDL recorded them, and PostgreSQL's own otherwise.
             return [ "SELECT COALESCE(substring(col_description(format('%I.%I', c.table_schema, c.table_name)::regclass, "
                 . "c.ordinal_position) from 'name:([^|]*)'), c.column_name) AS \"Field\", "
@@ -277,7 +283,11 @@ class Bed_PG_Translator {
                 . "AND tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = c.table_schema "
                 . 'LEFT JOIN information_schema.key_column_usage kc ON kc.constraint_name = tc.constraint_name '
                 . 'AND kc.column_name = c.column_name '
-                . "WHERE c.table_schema = current_schema() AND c.table_name = '" . $t . "'" . $w
+                // The schema PostgreSQL itself would resolve the name to, which honours the search path
+                // and so prefers the session's temporary table over a permanent one of the same name.
+                . "WHERE c.table_name = '" . $t . "' AND c.table_schema = (SELECT n.nspname "
+                . 'FROM pg_class cl JOIN pg_namespace n ON n.oid = cl.relnamespace '
+                . "WHERE cl.oid = to_regclass('" . $t . "'))" . $w
                 . ' ORDER BY c.ordinal_position', $res ];
         }
         // SHOW INDEX FROM t: what dbDelta compares its own index list against
@@ -319,7 +329,7 @@ class Bed_PG_Translator {
                 . "COALESCE(substring(obj_description(i.oid, 'pg_class') from '[|]type:([A-Z]+)'), 'BTREE') AS \"Index_type\" "
                 . 'FROM pg_class t JOIN pg_index ix ON t.oid = ix.indrelid JOIN pg_class i ON i.oid = ix.indexrelid '
                 . 'JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) '
-                . "WHERE t.relname = '" . $t . "' AND t.relnamespace = current_schema()::regnamespace "
+                . "WHERE t.oid = to_regclass('" . $t . "') "
                 . 'ORDER BY i.relname, a.attnum';
             if ( $where !== '' ) $sql = 'SELECT * FROM (' . $sql . ') "bed_idx" WHERE ' . $where;
             return [ $sql, $res ];
@@ -329,6 +339,43 @@ class Bed_PG_Translator {
         return [ 'SELECT NULL AS "Variable_name", NULL AS "Value" WHERE false', $res ];
     }
 
+
+    /**
+     * A MySQL string literal's body with MySQL's escapes resolved.
+     *
+     * The SHOW answers are built from the statement as written, before the lexer has read it, so their
+     * string literals still carry MySQL's escaping where every other literal in this file has had it
+     * resolved by emit(). That matters for exactly one thing and it is not a corner.
+     *
+     * $wpdb->esc_like() escapes an underscore as \_ so that a table name is matched literally, and
+     * _real_escape() then doubles the backslash because MySQL's lexer will halve it again. PostgreSQL's
+     * lexer does not, so SHOW TABLES LIKE 'wptests\\_options' asked PostgreSQL for a literal backslash
+     * followed by any character and matched nothing. Every caller that checks whether its table exists --
+     * core's dbDelta tests and any plugin that guards its own CREATE TABLE -- was told it did not.
+     *
+     * \% and \_ are left alone, because MySQL does not treat them as escapes in a string literal: the
+     * backslash is kept and LIKE is what reads it.
+     */
+    private static function unescape_mysql_literal( string $body ): string {
+        $out = ''; $n = strlen( $body );
+        for ( $i = 0; $i < $n; $i++ ) {
+            $c = $body[ $i ];
+            if ( $c === "'" && ( $body[ $i + 1 ] ?? '' ) === "'" ) { $out .= "'"; $i++; continue; }
+            if ( $c !== '\\' || $i + 1 >= $n ) { $out .= $c; continue; }
+            $next = $body[ ++$i ];
+            switch ( $next ) {
+                case '0': $out .= "\0"; break;
+                case 'n': $out .= "\n"; break;
+                case 'r': $out .= "\r"; break;
+                case 't': $out .= "\t"; break;
+                case 'b': $out .= chr( 8 ); break;
+                case 'Z': $out .= chr( 26 ); break;
+                case '%': case '_': $out .= '\\' . $next; break;   // LIKE's business, not the lexer's
+                default: $out .= $next;                            // \\ and \' and anything else
+            }
+        }
+        return $out;
+    }
 
     /**
      * A grouped query that sorts by a column the grouping does not name. MySQL picks a value from one row
@@ -1581,7 +1628,12 @@ class Bed_PG_Translator {
      * PostgreSQL wants it as a separate statement.
      */
     private static function ddl( string $pg, array &$res ): string {
-        if ( ! preg_match( '/^\s*(CREATE\s+TABLE|ALTER\s+TABLE)/i', $pg ) ) return $pg;
+        // TEMPORARY has to be allowed through here. WordPress's own test suite rewrites every CREATE
+        // TABLE into a temporary one, and a plugin that rebuilds a lookup table does the same, so a gate
+        // that matched only "CREATE TABLE" left the whole DDL pass unrun: bigint(20), auto_increment and
+        // the inline keys all reached PostgreSQL as written and the statement failed. PostgreSQL spells
+        // the keyword the same way, so only the gate was wrong.
+        if ( ! preg_match( '/^\s*(CREATE\s+(?:TEMPORARY\s+|TEMP\s+)?TABLE|ALTER\s+TABLE)/i', $pg ) ) return $pg;
         // The declared MySQL type, recorded before the map below replaces it.
         //
         // MySQL's four TEXT types and four BLOB types all become one PostgreSQL type, which loses the
@@ -1664,7 +1716,7 @@ class Bed_PG_Translator {
         // every run because SHOW INDEX could not see them. Core's own dbDelta tests said so and the cost
         // was in the schema rather than in the tests.
         $table = '';
-        if ( preg_match( '/^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([\w$]+)"?/i', $pg, $tm ) ) {
+        if ( preg_match( '/^\s*CREATE\s+(?:TEMPORARY\s+|TEMP\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([\w$]+)"?/i', $pg, $tm ) ) {
             $table = strtolower( $tm[1] );
         }
         $before = $pg;
@@ -1728,7 +1780,7 @@ class Bed_PG_Translator {
      */
     private static function type_comments( string $pg ): array {
         $out = [];
-        if ( preg_match( '/^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([\w$]+)"?\s*\((.*)\)[^)]*$/is', $pg, $m ) ) {
+        if ( preg_match( '/^\s*CREATE\s+(?:TEMPORARY\s+|TEMP\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([\w$]+)"?\s*\((.*)\)[^)]*$/is', $pg, $m ) ) {
             $table = strtolower( $m[1] );
             foreach ( self::split_commas( $m[2] ) as $def ) {
                 $c = self::column_declaration( $def );
