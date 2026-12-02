@@ -2361,7 +2361,7 @@ estimate of risk.
 
 **Three** — `test_set_sql_mode`, `test_set_incompatible_sql_mode`, `test_set_allowed_incompatible_sql_mode`.
 They require the session's `sql_mode` to read back, and the only honest answer is the set this driver
-honours, which is none. A refusal.
+honours, which is none. A refusal, and it is now evidence rather than principle: see below.
 
 **One** — `test_mysqli_flush_sync`. Needs `CREATE PROCEDURE ... BEGIN ... END` and `CALL`. MySQL's
 stored-procedure language is not SQL. An inability.
@@ -2414,3 +2414,32 @@ not whether to pretend but when. The line is whether the caller's next decision 
 gating on the version gets a feature that works, and a plugin gating on `NO_AUTO_VALUE_ON_ZERO` would skip
 a workaround it still needs. Reporting the modes back passes three tests by giving the second kind of
 answer.
+
+## Who actually reads sql_mode, measured
+
+The refusal to report the session's `sql_mode` rested on "a plugin might read it and adapt wrongly". That
+is a measurable claim, and the bed carries thirty-two plugins, so it was measured instead of argued.
+
+Twenty-five files mention it. Five read it at run time:
+
+```
+updraftplus/backup.php:3084                       get_var('SELECT @@SESSION.sql_mode')
+updraftplus/admin.php:4033                        get_var('SELECT @@GLOBAL.sql_mode')
+updraftplus/includes/class-database-utility.php:327,330
+                                                  get_row('SELECT @@SESSION.sql_mode', ARRAY_N)
+jetpack/vendor/wp-php-toolkit/.../export.php:2342 "@@sql_mode AS sql_mode, "
+```
+
+UpdraftPlus does not merely read it. At `backup.php:3084` it writes the value **into the backup file** as
+site information, and `class-database-utility.php` reads it to decide how to handle a restore. WooCommerce's
+Action Scheduler branches on it too, in prose that says why: "the NOT NULL constraint causes a conflict
+with some versions of MySQL configured with sql_mode=NO_ZERO_DATE, which can for instance lead to tables
+not being created".
+
+So reporting back modes this driver does not enforce would put a false claim in a backup file and change
+how a restore is attempted. That settles the three tests: they ask for an answer that would mislead real
+software, and the speculation behind the refusal turned out to be understated rather than overstated.
+
+The measurement also showed what the earlier fix was worth. Before the case-insensitive flag,
+`SELECT @@SESSION.sql_mode` became `SELECT NULL.sql_mode` — a syntax error. All five of those plugin reads
+were failing statements, not null results. Three plugins were affected and none of them was a test.
