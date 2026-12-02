@@ -213,7 +213,15 @@ class Bed_PG_Translator {
                                   'UNION_SYMBOL', 'SELECT_SYMBOL', 'SET_SYMBOL' ], true ) ) { $in_from = false; continue; }
             if ( $nm !== 'AS_SYMBOL' ) continue;
             $a = $toks[ $k + 1 ] ?? null;
-            if ( ! $a || ! in_array( $a->get_name(), [ 'IDENTIFIER', 'BACK_TICK_QUOTED_ID' ], true ) ) continue;
+            // A quoted string counts as an alias here. MySQL accepts a string literal where an identifier
+            // belongs -- "SELECT TABLE_NAME AS 'table'" is core's own SQL, in
+            // WP_Site_Health::should_suggest_persistent_object_cache() -- and PostgreSQL answers "syntax
+            // error at or near 'table'". So the whole statement failed, the caller read an empty array by
+            // table name, and the admin Site Health page broke on a key it was sure would be there.
+            if ( ! $a || ! in_array( $a->get_name(),
+                    [ 'IDENTIFIER', 'BACK_TICK_QUOTED_ID', 'SINGLE_QUOTED_TEXT', 'DOUBLE_QUOTED_TEXT' ], true ) ) {
+                continue;
+            }
             if ( $in_from ) continue;                        // a table alias, which columns are qualified by
             $v = $a->get_value();
             self::$col_alias_at[ $k ] = true;
@@ -1596,7 +1604,13 @@ class Bed_PG_Translator {
     private const IS_TABLES = [
         'table_catalog' => "current_database()", 'table_schema' => 'current_database()::text',   // MySQL's schema is its database
         'table_name' => 'c.relname::text', 'table_type' => "'BASE TABLE'", 'engine' => "'InnoDB'",
-        'version' => '10', 'row_format' => "'Dynamic'", 'table_rows' => 'c.reltuples::bigint',
+        'version' => '10', 'row_format' => "'Dynamic'",
+        // PostgreSQL reports reltuples as -1 for a table it has never analysed, meaning "unknown". MySQL's
+        // TABLE_ROWS is an estimate too but is never negative, and WordPress compares it against a
+        // threshold: WP_Site_Health::should_suggest_persistent_object_cache() asks whether the row count
+        // has passed 1,000, and -1 answered no for every table on a fresh database. Unknown becomes 0,
+        // which is what MySQL reports for a table with nothing in it.
+        'table_rows' => 'GREATEST(c.reltuples::bigint, 0)',
         'avg_row_length' => '0', 'data_length' => 'pg_table_size(c.oid)',
         'index_length' => 'pg_indexes_size(c.oid)', 'data_free' => '0',
         // The next identifier the table would hand out, which MySQL keeps in this column and WordPress

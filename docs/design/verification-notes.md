@@ -2297,3 +2297,36 @@ needed a type name; two tests in `db.php` classified without being read, one of 
 at all; and the term split, named three different wrong ways before the capture showed it was an unordered
 join. The lesson is not that everything is closable. It is that "cannot" is a claim about the world and
 deserves the same evidence as any other, and that reading the test beats reasoning about its name.
+
+## The unit I called noise for a day
+
+`admin` sat at +1 for the whole of this work and was written off each time as MariaDB's own, because
+MariaDB fails 14 tests and 23 assertions there itself on this host. That was true and it was not an excuse:
+our one extra failure was a specific test with two real faults behind it, and neither had anything to do
+with MariaDB's problems.
+
+`Tests_Admin_wpSiteHealth::test_object_cache_thresholds` exercises
+`WP_Site_Health::should_suggest_persistent_object_cache()`, which runs:
+
+```sql
+SELECT TABLE_NAME AS 'table', TABLE_ROWS AS 'rows', SUM(data_length + index_length) as 'bytes'
+  FROM information_schema.TABLES
+  WHERE TABLE_SCHEMA = %s AND TABLE_NAME IN (...) GROUP BY TABLE_NAME
+```
+
+**A string literal where an identifier belongs.** MySQL accepts `AS 'table'`. PostgreSQL answers "syntax
+error at or near 'table'", so the statement failed outright, the caller indexed an empty array by table
+name, and the page died on `Undefined array key "wptests_comments"`. The lexer knows it is a string and the
+emitter now writes it as an identifier. This is a broken admin page, not a broken test.
+
+**And a count that is negative.** With the statement running, the comparison still failed: `TABLE_ROWS` maps
+to `reltuples`, which PostgreSQL sets to `-1` for a table it has never analysed. MySQL's estimate is never
+negative, and WordPress compares it against a threshold, so `-1` answered "fewer than a thousand rows" for
+every table on a fresh database. Unknown is reported as 0 now.
+
+With both fixed, `admin` matches exactly: 886 tests, 2,395 assertions, 14 errors, 23 failures, 10 warnings
+and 1 skipped on each engine.
+
+The process failure is worth more than the fix. A unit where the baseline is dirty is the easiest place to
+stop looking, and the difference was not noise — it was two faults in the catalogue answers, one of which
+breaks a page a user visits. "The baseline fails there too" explains the 37; it never explained the one.
