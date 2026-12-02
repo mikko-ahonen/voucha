@@ -117,7 +117,27 @@ class Bed_PG_DB extends Bed_Attribution_DB {
      * reproduces -- and answering "STRICT_TRANS_TABLES" while truncating silently is worse than
      * answering nothing. wpdb's own list treats that mode as incompatible with WordPress anyway.
      */
-    public function set_sql_mode( $modes = array() ) { /* no equivalent, and not pretended */ }
+    /**
+     * Set the session's sql_mode, keeping the modes this driver actually exhibits.
+     *
+     * wpdb filters out the modes it knows break WordPress and then writes the rest with mysqli_query, so
+     * this never reached the driver and the value was lost. The filtering is wpdb's; the second filter is
+     * this driver's, and it drops any mode whose behaviour is not here rather than report it. What comes
+     * back from @@SESSION.sql_mode is then true of the database the caller is talking to.
+     */
+    public function set_sql_mode( $modes = array() ) {
+        if ( empty( $modes ) ) {
+            $modes = Bed_PG_Translator::$sql_mode === '' ? [] : explode( ',', Bed_PG_Translator::$sql_mode );
+        }
+        $modes = array_change_key_case( (array) $modes, CASE_UPPER );
+        $incompatible = array_map( 'strtoupper', (array) apply_filters( 'incompatible_sql_modes', $this->incompatible_modes ) );
+        foreach ( $modes as $i => $mode ) {
+            if ( in_array( strtoupper( (string) $mode ), $incompatible, true ) ) unset( $modes[ $i ] );
+        }
+        $res = [];
+        Bed_PG_Translator::$sql_mode = Bed_PG_Translator::vouched_modes( $modes, $res );
+        foreach ( array_keys( $res ) as $why ) $this->note( 'SQLMODE', $why );
+    }
 
     /**
      * WordPress asks whether it is talking to MySQL before it will check a value's length or charset.
@@ -403,10 +423,15 @@ class Bed_PG_DB extends Bed_Attribution_DB {
                 if ( $this->span_open() ) { self::$span_failed = true; $this->note( 'BOUNDARYFAIL', trim( $err ) ); }
             }
         }
-        if ( false === $res && str_contains( $err, 'must appear in the GROUP BY clause' ) ) {
+        if ( false === $res && str_contains( $err, 'must appear in the GROUP BY clause' )
+             && ! in_array( 'ONLY_FULL_GROUP_BY', explode( ',', Bed_PG_Translator::$sql_mode ), true ) ) {
             // MySQL returns a column from one row of the group; PostgreSQL refuses it unless it depends on
             // a grouped key. Only now, with the refusal in hand, is it worth aggregating the column: doing
             // it to every statement would change answers PostgreSQL was willing to give.
+            //
+            // Unless the session asked for ONLY_FULL_GROUP_BY, in which case refusing is the answer. That
+            // mode is PostgreSQL's own behaviour, so honouring it costs nothing but this check -- and it
+            // is what lets the driver report the mode truthfully when a caller sets it.
             Bed_PG_Translator::$repair_group_by = true;
             try { [ $repaired, $r2 ] = Bed_PG_Translator::translate( $query ); } catch ( Throwable $e ) { $repaired = null; }
             Bed_PG_Translator::$repair_group_by = false;

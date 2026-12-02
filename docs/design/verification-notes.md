@@ -2359,9 +2359,7 @@ passing these twelve would change the behaviour of no real caller — the thing 
 compatibility surface. That is the refusal, and it rests on WordPress's own decision rather than on an
 estimate of risk.
 
-**Three** — `test_set_sql_mode`, `test_set_incompatible_sql_mode`, `test_set_allowed_incompatible_sql_mode`.
-They require the session's `sql_mode` to read back, and the only honest answer is the set this driver
-honours, which is none. A refusal, and it is now evidence rather than principle: see below.
+**Three** — the `sql_mode` tests. Closed, and the refusal was wrong: see below.
 
 **One** — `test_mysqli_flush_sync`. Needs `CREATE PROCEDURE ... BEGIN ... END` and `CALL`. MySQL's
 stored-procedure language is not SQL. An inability.
@@ -2443,3 +2441,41 @@ software, and the speculation behind the refusal turned out to be understated ra
 The measurement also showed what the earlier fix was worth. Before the case-insensitive flag,
 `SELECT @@SESSION.sql_mode` became `SELECT NULL.sql_mode` — a syntax error. All five of those plugin reads
 were failing statements, not null results. Three plugins were affected and none of them was a test.
+
+## The sql_mode refusal was the wrong question
+
+I declined the three `sql_mode` tests twice, and the second time with evidence: UpdraftPlus writes the
+value into a backup file and reads it back to decide how to restore, so naming a mode this driver does not
+honour would mislead real software. That evidence was right and the conclusion did not follow from it.
+
+The question I was answering was "should the driver report what WordPress asked for?", and the answer to
+that is no. The question I should have asked is "which modes does this driver actually exhibit?" — and the
+answer turns out to be several.
+
+**`NO_AUTO_VALUE_ON_ZERO`, measured.** An explicit `0` for an identity column:
+
+```
+PostgreSQL           id=0    the zero is kept
+MariaDB, mode off    id=1    the zero generates a value
+MariaDB, mode on     id=0    the zero is kept
+```
+
+So this driver is always in that mode. Reporting it is accurate, and the inaccuracy was leaving it out — a
+caller asking whether a zero will survive was being told the wrong thing.
+
+**`IGNORE_SPACE` and `PIPES_AS_CONCAT`** are likewise always true here: a space before a parenthesis is
+accepted, and `||` concatenates.
+
+**`NO_ZERO_DATE`, `NO_ZERO_IN_DATE`, `ALLOW_INVALID_DATES`** change only whether a warning is raised when
+no STRICT mode is set alongside them. The stored value is the same either way, so neither claim is false.
+
+**`ONLY_FULL_GROUP_BY` is honoured rather than reported**, which is the part worth having. It is
+PostgreSQL's own behaviour, so the driver only has to stop repairing: with the mode set, a query selecting
+a column the grouping does not name is refused instead of having the column aggregated. A site that asks
+for it now gets it.
+
+Everything else — `STRICT_TRANS_TABLES` and the rest — is dropped and recorded as residue, so the value a
+caller reads never names a behaviour that is not here. UpdraftPlus's backup gets the truth, which was the
+whole point of the refusal; it just turned out the truth was not "nothing".
+
+All three tests pass, and `tests/db.php` is at thirteen.

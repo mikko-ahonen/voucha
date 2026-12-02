@@ -52,6 +52,59 @@ class Bed_PG_Translator {
      * a matching expression index beside each one that matters.
      */
     public static $ci_equality = true;
+
+    /**
+     * The session's sql_mode, as a string, holding only modes this driver actually exhibits.
+     *
+     * Set through the driver's set_sql_mode() and read back by the rewrite below, so a caller that sets
+     * modes and reads them gets the pair MySQL gives. What it must never do is name a mode whose behaviour
+     * is not here: UpdraftPlus writes this value into a backup file and reads it back to decide how to
+     * restore, and WooCommerce's Action Scheduler changes how it creates tables on the strength of it.
+     */
+    public static $sql_mode = '';
+
+    /**
+     * The modes this driver can vouch for, each checked rather than assumed.
+     *
+     * NO_AUTO_VALUE_ON_ZERO: measured. An explicit 0 for an identity column is stored as 0 here, which is
+     * what MySQL does with the mode on and not what it does with the mode off, where 0 generates a value.
+     * So this driver is always in that mode and saying so is the accurate answer.
+     *
+     * IGNORE_SPACE: a space between a function name and its parenthesis is accepted, always.
+     *
+     * PIPES_AS_CONCAT: || concatenates rather than meaning OR, always.
+     *
+     * NO_ZERO_DATE, NO_ZERO_IN_DATE, ALLOW_INVALID_DATES: without a STRICT mode alongside them these only
+     * change whether a warning is raised, and the value stored is the same either way. Nothing observable
+     * here differs, so neither claim is false.
+     *
+     * NO_ENGINE_SUBSTITUTION and NO_DIR_IN_CREATE: there are no storage engines and no DATA DIRECTORY
+     * clause to substitute or honour.
+     *
+     * ONLY_FULL_GROUP_BY: honoured rather than merely reported. It is PostgreSQL's own behaviour, so the
+     * driver only has to stop repairing: with the mode set, a query that selects a column the grouping
+     * does not name is refused instead of having the column aggregated. A site that asks for it gets it.
+     *
+     * Everything else is dropped and recorded. A caller asking for STRICT_TRANS_TABLES gets it back
+     * absent, which is the truth: the implicit defaults and the value truncation are this driver's
+     * non-strict behaviour and a flag would not change them.
+     */
+    private const VOUCHED_MODES = [
+        'IGNORE_SPACE', 'NO_AUTO_VALUE_ON_ZERO', 'PIPES_AS_CONCAT', 'NO_ZERO_DATE', 'NO_ZERO_IN_DATE',
+        'ALLOW_INVALID_DATES', 'NO_ENGINE_SUBSTITUTION', 'NO_DIR_IN_CREATE', 'ONLY_FULL_GROUP_BY',
+    ];
+
+    /** The subset of a caller's modes this driver exhibits, with the rest reported as the residue it is. */
+    public static function vouched_modes( array $modes, array &$res ): string {
+        $keep = [];
+        foreach ( $modes as $m ) {
+            $m = strtoupper( trim( (string) $m ) );
+            if ( $m === '' ) continue;
+            if ( in_array( $m, self::VOUCHED_MODES, true ) ) { $keep[] = $m; continue; }
+            $res[ 'sql_mode ' . $m . ' not reported: this driver does not behave that way' ] = 1;
+        }
+        return implode( ',', array_unique( $keep ) );
+    }
     private static $col_alias_at = []; // token index of each AS that introduces a column alias
 
     /** The rewriters, built from the spec: each takes the argument list and returns the PostgreSQL call. */
@@ -199,7 +252,8 @@ class Bed_PG_Translator {
             // this driver does make -- db_version(), has_cap() -- and this one is whether the caller's
             // next decision comes out right: a plugin gating on the version gets a feature that works,
             // and a plugin gating on NO_AUTO_VALUE_ON_ZERO would skip a workaround it still needs.
-            $sql = preg_replace( '/@@(?:global\.|session\.|local\.)?sql_mode\b/i', "''", $sql );
+            $sql = preg_replace( '/@@(?:global\.|session\.|local\.)?sql_mode\b/i',
+                                 "'" . str_replace( "'", "''", self::$sql_mode ) . "'", $sql );
             // The flag matters: without it "@@SESSION.foo" left ".foo" behind, because the optional
             // qualifier is lower case in the pattern and the suffix then matched only "SESSION". The
             // result was "SELECT NULL.sql_mode", a syntax error, so a plugin reading any session variable
