@@ -154,8 +154,15 @@ not happen.
 
 One table's key does not break a tie across a join: both rows carry the same `term_id`, and it is
 `term_taxonomy`'s own key that decides. So every joined table's key is appended, in the order the statement
-names them, which is the order a nested loop produces. Under `BED_PG_TIEBREAK`. A bare aggregate is left
-alone — it returns one row and PostgreSQL would refuse to order by a column it does not group.
+names them, which is the order a nested loop produces. Under `BED_PG_TIEBREAK`.
+
+**Only when the statement looks the table up by that key**, which is the narrow case where MySQL's order is
+knowable. InnoDB walks the primary key for a key lookup, so the rows arrive in it. Under any other
+restriction MySQL uses whichever index suits — a `meta_key` lookup follows that index — and ordering by the
+primary key invents an order MySQL did not use. `Tests_Image_Header::test_check_get_previous_crop` found
+that: ordering an unrelated lookup by the key changed which attachment came back, and the test saw a crop
+that is not there. A bare aggregate is skipped too — it returns one row, and PostgreSQL will not order by a
+column it does not group.
 
 **Ties in an ORDER BY come back in descending primary-key order.** That is InnoDB reading an index
 backwards, not a promise. PostgreSQL returns the order the rows sit in the heap, which after a fresh

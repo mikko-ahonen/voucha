@@ -826,6 +826,19 @@ class Bed_PG_Translator {
                  && preg_match( '/\b(?:count|sum|avg|min|max|group_concat|string_agg|array_agg)\s*\(/i', $select_list ) ) {
                 return $pg;
             }
+            // Only when the statement looks the leading table up by its own primary key. That is the one
+            // case where MySQL's order is knowable: InnoDB walks the primary key, so the rows come back in
+            // it. Any other restriction and MySQL uses whichever index suits -- a meta_key lookup follows
+            // that index, not the key -- and ordering by the primary key then invents an order MySQL did
+            // not use. Tests_Image_Header::test_check_get_previous_crop found that the hard way: ordering
+            // an unrelated lookup by the key changed which attachment came back and the test saw a crop
+            // that is not there.
+            $where_at = self::top_level( $pg, 'WHERE' );
+            if ( $where_at === false ) return $pg;
+            $cond = substr( $pg, $where_at, $end - $where_at );
+            $keyref = '(?:"?' . preg_quote( $alias, '/' ) . '"?\s*\.\s*)?"?' . preg_quote( $pk, '/' ) . '"?';
+            if ( ! preg_match( '/(?<![\w$.])' . $keyref . '\s*(?:=|IN\b)/i', $cond ) ) return $pg;
+
             // Every joined table's key, in the order the statement names them, because one table's key
             // does not break a tie across a join: get_term() reads a shared term's two term_taxonomy rows
             // through wptests_terms, where both rows carry the same term_id, and it is term_taxonomy's own

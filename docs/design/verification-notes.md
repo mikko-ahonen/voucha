@@ -2048,3 +2048,24 @@ one row and PostgreSQL will not order by a column it does not group.
 Measured across nine units with both switches on: `term` clean, and `post`, `query`, `comment` and
 `taxonomy` clean with it; `option` and `user` warnings only; `canonical`'s one failure is MariaDB's own;
 `db`'s one error is the test that builds its own `wpdb`.
+
+### The rule was too broad, and a test said so
+
+The first version of the no-ORDER-BY rule appended the keys to every unordered SELECT. That closed `term`
+and broke `Tests_Image_Header::test_check_get_previous_crop`, which looks for a previously cropped header
+and found one that is not there.
+
+The reason is that the rule's premise was only half true. MySQL returns rows in primary-key order when it
+*walks the primary key* — a key lookup or a full scan. Under any other restriction it uses whichever index
+suits, and a `meta_key` lookup follows that index instead. So ordering such a statement by the primary key
+does not reproduce MySQL's order, it invents one.
+
+Narrowed to the case where the premise holds: the statement must restrict the leading table by its own
+primary key, with `=` or `IN`. `get_term()`'s `WHERE t.term_id IN (1085)` qualifies; a meta lookup does
+not, and is left alone — which is honest, because MySQL's order there belongs to an index this translator
+cannot see.
+
+Measured over ten units with both switches on: `term` clean, `image` back to the single failure MariaDB
+has too, and `post`, `query`, `comment` and `taxonomy` clean. Isolating the switches is what found it —
+the test passes with the tie-break off and fails with it on, and the case-insensitive switch has nothing to
+do with it.
