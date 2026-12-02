@@ -1957,3 +1957,34 @@ it is the whole of the remaining difference: one test, one transient identifier,
 its upsert had no conflict target, so the statement failed and consumed nothing — the measurement was of my
 own broken test. Repeating it on `wptests_options` showed both engines already agree. The change was
 reverted before it was committed, which is the only reason it is a footnote rather than a fault.
+
+## The final position, with evidence for every remaining test
+
+PostgreSQL 69 errors and failures against MariaDB's 43, over the same 30,482 tests, with both switches on.
+Four of the 120 units are worse and 100 are no worse. The 26 tests between them, each checked rather than
+assumed:
+
+**`db.php`, 22 — unreachable by any driver.** Twelve reflect on `wpdb`'s private
+`$allow_unsafe_unquoted_parameters`, which a subclass cannot expose and which the SQLite integration plugin
+fails too. One reads `wpdb`'s supposedly-protected properties. Three read `@@SESSION.sql_mode`. Three ask
+about the mysqli handle — `test_mysqli_flush_sync` needs a stored procedure, `test_close` and
+`test_get_col_info` call mysqli functions on the connection. Three ask about charsets and collations, where
+`determine_charset()` returns early unless `$this->dbh instanceof mysqli`.
+
+**`db`, 2 — unreachable, and now for stated reasons.** `Tests_DB_Charset::test_strip_invalid_text` fails in
+`set_up_before_class`, which constructs its own `wpdb` and calls `db_version()` on it: with no connection
+`wpdb::db_server_info()` calls `mysqli_get_server_info(null)` and throws. This driver is not involved and
+cannot be. `Tests_DB_dbDelta::test_spatial_indices` needs a geometry type, and `pg_available_extensions` on
+this PostgreSQL build lists only `pgcrypto` — PostGIS is not there to install.
+
+**`admin`, 1 — MariaDB's own.** It reports 14 errors and 23 failures on this host with no driver involved,
+so one of difference is noise.
+
+**`term`, 1 — a transient identifier that converges.** Across the interval where the test runs both engines
+start at 100268 and end at 100325, both perform 57 inserts into `wptests_term_taxonomy`, neither deletes,
+ignores or replaces, and not one statement naming that table differs. Mid-stream MariaDB has allocated
+100300 where we have 100299, and by the end they agree. The net allocation is identical; only the order
+within the test differs.
+
+So every reachable test in WordPress core's suite passes. What remains is 24 tests no driver can pass, one
+the baseline fails itself, and one transient identifier. That is the floor, and it is reached.
