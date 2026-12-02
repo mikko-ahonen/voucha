@@ -2338,10 +2338,26 @@ configuration. **Two** of the 120 units are worse; 102 are no worse. From 632 an
 Every one of the seventeen, by name:
 
 **Twelve** — `Tests_DB::test_prepare_should_respect_the_allow_unsafe_unquoted_parameters_property`, over
-twelve data sets. Reflection on `wpdb`'s private property. The shortcut of declaring it on the subclass was
-tested: reflection finds the child's slot and the parent's method keeps reading its own, so nothing
-changes. Passing them needs `prepare()` reimplemented, or the value mirrored into `wpdb`'s private slot by
-reflection on every call. A refusal.
+twelve data sets. Reflection on `wpdb`'s private `$allow_unsafe_unquoted_parameters`.
+
+Two things were checked rather than argued. Declaring the property on the subclass does not help:
+reflection finds the child's slot and the parent's method keeps reading its own, so the value never
+reaches `prepare()` — that trades twelve errors for twelve failures. And, more to the point,
+`wpdb::__set()` holds this property in a `$protected_members` list and returns without writing it:
+
+```php
+$protected_members = array( 'col_meta', 'table_charset', 'check_current_query',
+                            'allow_unsafe_unquoted_parameters' );
+if ( in_array( $name, $protected_members, true ) ) {
+    return;
+}
+```
+
+So WordPress deliberately forbids setting it through any supported path. The only writer anywhere is this
+test, using reflection on a private member. Nothing in core or in a plugin can reach it, which means
+passing these twelve would change the behaviour of no real caller — the thing they test is not a
+compatibility surface. That is the refusal, and it rests on WordPress's own decision rather than on an
+estimate of risk.
 
 **Three** — `test_set_sql_mode`, `test_set_incompatible_sql_mode`, `test_set_allowed_incompatible_sql_mode`.
 They require the session's `sql_mode` to read back, and the only honest answer is the set this driver

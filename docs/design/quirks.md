@@ -334,6 +334,12 @@ drop-in source without reinstalling it.
 buffer while a span is open: a request whose writes were all rolled back must not have already sent a 200
 and a page.
 
+**`wpdb::__set()` silently refuses four properties.** `col_meta`, `table_charset`,
+`check_current_query` and `allow_unsafe_unquoted_parameters` are in a `$protected_members` list and the
+setter returns without writing. They are readable through `__get()` and not writable through anything, so
+the only way to change one is reflection on a private member — which means a driver cannot be expected to
+honour an outside change to them, because WordPress does not permit one.
+
 **Reflection on a `wpdb` subclass cannot see the parent's private members.** Twelve of core's `db.php`
 tests reach for `$allow_unsafe_unquoted_parameters` by reflection and fail for any subclass, the SQLite
 integration plugin included. Not a data fault, and worth knowing before someone reports it as one.
