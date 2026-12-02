@@ -223,6 +223,11 @@ for 85 of the 88 failures in core's `canonical` unit. Undone in the broker.
 `prepare` builds a placeholder. Statements before that would pass unfiltered, so the broker also calls
 `remove_placeholder_escape` directly.
 
+**`mysqli_real_escape_string` escapes seven bytes**: NUL, newline, carriage return, backslash, single
+quote, double quote and Control-Z. A double quote needs no escaping inside a single-quoted literal and
+MySQL escapes it anyway. That does not change what is stored, but it changes `prepare()`'s output, which
+core's tests compare and a plugin filtering the query reads.
+
 **`wpdb::_real_escape` ends with `add_placeholder_escape()`.** The sentinel replaces every literal
 percent sign in an escaped value so that a later `prepare()` cannot read the value's own percent as one of
 its placeholders. An override that drops it lets an escaped value carrying `%s` be substituted into:
@@ -379,6 +384,16 @@ used one most recently. Reading `$wpdb->insert_id` from it gave `wp_insert_post`
 another table: three of ten category assignments in core's canonical fixture named object ids that
 belonged to no post, and five of ten posts silently lost their category. `RETURNING` asks the statement
 what it wrote, and nothing else in the session can change that answer.
+
+**AUTO_INCREMENT advances past a value written by an UPDATE, not only by an INSERT.** Core's shared-term
+tests renumber a row with `UPDATE wptests_term_taxonomy SET term_taxonomy_id = 100004 WHERE
+term_taxonomy_id = 32`, and MySQL's next identifier jumps past it. A sequence left where it was then hands
+out an identifier the table already holds.
+
+**And it never goes backwards.** `setval` moves a PostgreSQL sequence either way, and the table's maximum
+can be lower than where the sequence has reached — a rolled-back insert leaves the sequence advanced,
+because neither engine rolls one back, while the maximum goes back with the rollback. Setting the sequence
+to that maximum hands out an identifier already given away.
 
 **A sequence does not advance when an insert supplies the identifier.** MySQL moves an AUTO_INCREMENT past
 a value that arrives with the row; PostgreSQL leaves the sequence where it was, and the next insert

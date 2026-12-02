@@ -1769,3 +1769,60 @@ a count taken over the limited query so a shop lost a product, a sentinel reachi
 LIKE pattern, and an escaped value's percent sign being substituted into — which is a security fault, and
 the one that most deserved finding. None of them produced an error. Reading the code would have found none
 of them.
+
+## The last test, chased to the bottom
+
+`Tests_Term_WpUpdateTerm::test_wp_update_term_should_split_shared_term` was recorded above as needing
+state another class leaves, with the loose-GROUP-BY repair named as the likely cause. That was wrong, and
+chasing it properly found three real faults.
+
+The method was to capture every statement on both engines and diff the streams. The broker's capture works
+for either driver, which made that possible, and the `query` filter restored earlier is what lets it see
+the statements at all.
+
+**Finding one: the identity drifted.** After the same 68 tests, three of four identities matched exactly
+and one did not:
+
+| | MariaDB | PostgreSQL |
+|---|---|---|
+| terms | 254 | 254 |
+| term_taxonomy | **100226** | **254** |
+| posts | 37 | 37 |
+| options | 186 | 186 |
+
+Core's shared-term tests renumber a row with `UPDATE wptests_term_taxonomy SET term_taxonomy_id = 100004
+WHERE term_taxonomy_id = 32`. MySQL moves AUTO_INCREMENT past any value written to the column, however it
+was written; `advance_identity` only ran for an INSERT. So a later insert would hand out an identifier the
+table already held. With the UPDATE case covered, all four identities agree exactly.
+
+**Finding two: `setval` could move a sequence backwards.** The repair set the sequence to `MAX(col)`, and
+that maximum can be lower than where the sequence has reached: a rolled-back insert leaves the sequence
+advanced — neither engine rolls one back — while the maximum goes back with the rollback. It is
+forward-only now. WordPress's suite rolls back after every test, which is what made this reachable, and it
+is why the failing test's outcome depended on which other tests had run before it.
+
+**Finding three: the escape set was short.** `mysqli_real_escape_string` escapes seven bytes and ours
+escaped three. The capture diff found it on one byte: MariaDB wrote `'Foo \" \\o/'` where we wrote
+`'Foo " \\o/'`. Nothing stored differs; `prepare()`'s output does, and core's tests compare it.
+
+### What is left, stated exactly
+
+With all three fixed, the two statement streams for the whole `term` unit are identical except for the
+22 statements of one branch, and the numbers agree: 1,085 inserts into `wptests_term_taxonomy` on both,
+and the same 7 renumbering updates, byte for byte.
+
+The whole remaining difference is **one** identifier:
+
+```
+MariaDB     UPDATE wptests_term_taxonomy SET count = 1 WHERE term_taxonomy_id = 100300
+PostgreSQL  UPDATE wptests_term_taxonomy SET count = 2 WHERE term_taxonomy_id = 100299
+```
+
+MySQL's next identifier is 100300 where ours is 100299, for an identical stream of statements. A different
+`term_taxonomy_id` is addressed, so the recount answers 2 instead of 1, so `wp_update_term()` decides the
+term is shared differently and skips the split — and the test reads `$t1_terms[0]` of an empty array.
+
+So MySQL consumes one auto-increment value somewhere that our sequence does not, in a range the test suite
+sets artificially by renumbering. That is where this stops. It is one test, it asserts on generated
+identifiers rather than on anything a site does, and the three faults found underneath it were worth more
+than closing it would have been.

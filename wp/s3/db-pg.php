@@ -110,7 +110,14 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         // form, so 'O\'Brien' leaves here and arrives as 'O''Brien'. Doubling it here instead was not
         // wrong on the wire but it was wrong in wpdb::prepare's output, which five of core's own tests
         // compare against MySQL's text and which a plugin filtering the query reads.
-        $str = str_replace( "'", "\\'", $str );
+        // The set mysqli_real_escape_string escapes, which is what prepare()'s output is compared against:
+        // NUL, newline, carriage return, backslash, single quote, double quote and Control-Z. The
+        // backslash is already doubled above; the rest follow. A double quote needs no escaping inside a
+        // single-quoted literal and MySQL escapes it anyway, and core's own captures differ on that byte.
+        $str = str_replace(
+            [ "'",    '"',    "\n",   "\r",   chr( 26 ) ],
+            [ "\\'", '\\"', '\\n', '\\r', '\\Z' ],
+            $str );
         // And the placeholder escape, which wpdb::_real_escape ends with and this override had dropped.
         //
         // It replaces every literal percent sign in the escaped value with a {sha256} sentinel, so that a
@@ -507,6 +514,7 @@ class Bed_PG_DB extends Bed_Attribution_DB {
             return $this->num_rows;
         }
         $this->rows_affected = pg_affected_rows( $res );
+        if ( str_starts_with( $upper, 'UPDATE' ) ) $this->advance_identity( $pg_sql );
         if ( str_starts_with( $upper, 'INSERT' ) || str_starts_with( $upper, 'REPLACE' ) ) {
             // The identity the statement itself returned. This was lastval(), which is the last value
             // taken from ANY sequence in the session and so belongs to whichever table used one most
@@ -549,22 +557,56 @@ class Bed_PG_DB extends Bed_Attribution_DB {
      * an empty table produces no setval rather than an error.
      */
     private function advance_identity( $pg_sql ) {
-        if ( ! preg_match( '/^\s*INSERT\s+INTO\s+"?([\w$]+)"?\s*(\(([^()]*)\))?/i', $pg_sql, $m ) ) return;
-        $table = $m[1];
-        $col = $this->identity_column( $table );
-        if ( ! $col ) return;
-        if ( ! empty( $m[3] ) ) {
-            $named = false;
-            foreach ( explode( ',', $m[3] ) as $c ) {
-                if ( strcasecmp( trim( $c, " \t\r\n\"" ), $col ) === 0 ) { $named = true; break; }
+        // An UPDATE counts as well as an INSERT. MySQL moves an AUTO_INCREMENT past any value written to
+        // the column, however it was written, and core's shared-term tests renumber a row with
+        // "UPDATE wptests_term_taxonomy SET term_taxonomy_id = 100004 WHERE term_taxonomy_id = 32".
+        // MariaDB's next identifier was then 100226 where ours was still 254, so a later insert handed
+        // out an identifier the table already held. That made one test's outcome depend on which other
+        // tests had run before it, and adding or removing any one of them changed the answer -- which is
+        // what a drifting sequence looks like from the outside.
+        if ( preg_match( '/^\s*INSERT\s+INTO\s+"?([\w$]+)"?\s*(\(([^()]*)\))?/i', $pg_sql, $m ) ) {
+            $table = $m[1];
+            $col = $this->identity_column( $table );
+            if ( ! $col ) return;
+            if ( ! empty( $m[3] ) ) {
+                $named = false;
+                foreach ( explode( ',', $m[3] ) as $c ) {
+                    if ( strcasecmp( trim( $c, " \t\r\n\"" ), $col ) === 0 ) { $named = true; break; }
+                }
+                if ( ! $named ) return;
             }
-            if ( ! $named ) return;
+        } elseif ( preg_match( '/^\s*UPDATE\s+"?([\w$]+)"?\s+SET\s+(.*)$/is', $pg_sql, $m ) ) {
+            $table = $m[1];
+            $col = $this->identity_column( $table );
+            if ( ! $col ) return;
+            // The identity has to be one of the columns the statement assigns, not merely mentioned: the
+            // guard this driver appends to every UPDATE names every assigned column on both sides of an
+            // IS DISTINCT FROM, so looking anywhere in the statement would match far too much.
+            $set_end = strlen( $m[2] );
+            foreach ( [ 'WHERE', 'FROM', 'RETURNING' ] as $kw ) {
+                if ( preg_match( '/\b' . $kw . '\b/i', $m[2], $km, PREG_OFFSET_CAPTURE )
+                     && $km[0][1] < $set_end ) $set_end = $km[0][1];
+            }
+            if ( ! preg_match( '/(?:^|,)\s*"?' . preg_quote( $col, '/' ) . '"?\s*=/i',
+                               substr( $m[2], 0, $set_end ) ) ) return;
+        } else {
+            return;
         }
         // No column list at all means the values are positional and the identifier is among them.
         $seq = pg_escape_literal( $this->pg, '"' . $table . '"' );
         $colname = pg_escape_literal( $this->pg, $col );
-        $q = 'SELECT setval(pg_get_serial_sequence(' . $seq . ', ' . $colname . '), m, true) '
-           . 'FROM (SELECT MAX("' . $col . '") m FROM "' . $table . '") s WHERE m IS NOT NULL';
+        // Forward only. setval moves a sequence either way, and MAX(col) can be lower than where the
+        // sequence already is: a rolled-back insert leaves the sequence advanced -- PostgreSQL never rolls
+        // one back, and neither does MySQL's AUTO_INCREMENT -- while the table's maximum goes back with
+        // the rollback. Setting the sequence to that maximum hands out an identifier the sequence has
+        // already given away, so a later insert collides or, worse, succeeds against the wrong row.
+        //
+        // WordPress's test suite rolls back after every test, which is how this surfaced: whether a test
+        // passed depended on which other tests had run before it in the same process, and adding or
+        // removing any one of them changed the answer.
+        $q = 'SELECT setval(sq, m, true) FROM (SELECT pg_get_serial_sequence(' . $seq . ', ' . $colname . ') AS sq, '
+           . 'MAX("' . $col . '") AS m FROM "' . $table . '") s '
+           . 'WHERE m IS NOT NULL AND sq IS NOT NULL AND m > COALESCE(pg_sequence_last_value(sq::regclass), 0)';
         if ( @pg_query( $this->pg, $q ) === false ) {
             $this->note( 'IDENTITY', "could not move the sequence for $table.$col: " . trim( pg_last_error( $this->pg ) ) );
         }
