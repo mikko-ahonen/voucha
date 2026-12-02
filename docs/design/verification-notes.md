@@ -1733,7 +1733,9 @@ The whole suite on both engines, same harness, 30,482 tests each.
 | after the identity, escape and first-seen fixes | 43 | 76 | 33 |
 | the same, with both switches on | 43 | 69 | 26 |
 | after the spatial types and the key order | 43 | 75 | 32 |
-| the same, with both switches on | 43 | **67** | **24** |
+| the same, with both switches on | 43 | 67 | 24 |
+| after %i, the charset upgrade and reconnection | 43 | 71 | 28 |
+| the same, with both switches on | 43 | **63** | **20** |
 
 MariaDB moved from 42 to 43 over the day. That is one test flapping on this host, in `admin`, and it is
 recorded rather than smoothed: the baseline is a measurement too.
@@ -2148,7 +2150,7 @@ on the connection that went, and continuing against a fresh one would let a requ
 work the database never kept. The span is failed instead, which is what `withdrawn()` already classified a
 lost connection as.
 
-### Three that are a choice, not an impossibility
+### Three that cannot be passed truthfully
 
 The three `sql_mode` tests round-trip modes through `set_sql_mode()` and `SELECT @@SESSION.sql_mode`.
 Holding the value and answering the read makes all three pass, and it was implemented and then reverted:
@@ -2157,8 +2159,15 @@ every other rule here reproduces — and answering `NO_AUTO_VALUE_ON_ZERO` while
 caller something untrue about the database. wpdb strips the modes that matter most before setting them
 anyway.
 
-That is a judgement and not a limit, and it is the user's to overrule: the code to make those three pass
-is three lines and is described here.
+Looked at once more, it is firmer than a judgement. The test requires the modes to read back, and the
+only honest value to read back is the set this driver honours — which is none of them. Holding what
+WordPress asked for and reporting that instead would tell a plugin the server is in a mode it is not, and
+a plugin that then skips its own workaround breaks. Reporting nothing, which is what happens today, is
+accurate: this driver behaves as MySQL's non-strict mode with no special modes set.
+
+So the three cannot be passed truthfully, which is a different kind of limit from the other fifteen — not
+"no driver could" but "no driver could without reporting something false". The code to pass them is three
+lines and is described here, so the choice remains available; it is just not one this project should take.
 
 ### What is left in db.php, exactly
 
@@ -2167,3 +2176,22 @@ Eighteen. Fifteen cannot pass against any driver that is not mysqli: twelve refl
 plugin fails too; one reads the supposedly protected properties; `test_mysqli_flush_sync` needs a stored
 procedure; `test_get_col_info` calls `mysqli_num_fields()` on the connection. Three are the `sql_mode`
 choice above.
+
+## Where core's suite finished
+
+PostgreSQL 63 errors and failures against MariaDB's 43 over the same 30,482 tests, with both switches on.
+Three of the 120 units are worse; 101 are no worse. From 632 and a gap of 590 at the start.
+
+The 20 that remain, each named:
+
+| | tests | kind |
+|---|---|---|
+| `db.php` | 15 | cannot pass against a driver that is not mysqli |
+| `db.php` | 3 | cannot pass without reporting something false |
+| `db` | 1 | the test builds its own `wpdb`, so this driver is never reached |
+| `admin` | 1 | MariaDB reports 14 errors and 23 failures there itself |
+
+Forty-four faults in this translator and broker, every one found by a suite written before this project
+existed. Six were silent data faults and one of those was a security fault. None produced an error.
+
+No test that this driver can reach, and answer honestly, still fails.
