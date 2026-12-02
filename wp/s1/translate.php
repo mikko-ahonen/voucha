@@ -32,8 +32,16 @@ require_once __DIR__ . '/class-bed-pg-translator.php';
 
 // CLI: one statement per line on stdin
 $report = in_array( '--report', $argv, true );
-Bed_PG_Translator::$tiebreak = in_array( '--tiebreak', $argv, true ) || (bool) getenv( 'BED_PG_TIEBREAK' );
-Bed_PG_Translator::$ci_equality = in_array( '--ci', $argv, true ) || (bool) getenv( 'BED_PG_CI' );
+// Both rules are on by default, as they are in the driver, so what this prints is what a site would run.
+// --no-tiebreak and --no-ci turn them off, for comparing the two behaviours.
+$bed_switch = static function ( string $name, string $flag ) use ( $argv ): bool {
+    if ( in_array( '--no-' . $flag, $argv, true ) ) return false;
+    $v = getenv( $name );
+    if ( $v === false ) return true;
+    return ! in_array( strtolower( trim( $v ) ), [ '0', '', 'off', 'no', 'false' ], true );
+};
+Bed_PG_Translator::$tiebreak = $bed_switch( 'BED_PG_TIEBREAK', 'tiebreak' );
+Bed_PG_Translator::$ci_equality = $bed_switch( 'BED_PG_CI', 'ci' );
 foreach ( $argv as $k => $a ) if ( $a === '--schema' && isset( $argv[ $k + 1 ] ) ) {
     $j = json_decode( (string) file_get_contents( $argv[ $k + 1 ] ), true );
     if ( is_array( $j ) ) Bed_PG_Translator::$schema = $j;

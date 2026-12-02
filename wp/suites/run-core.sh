@@ -17,8 +17,9 @@ set -u
 source /src/wp/bed/env.sh
 S=/src/tmp/suites
 W=$S/wpdev
-# Both overridable, so a second run under a different setting can be compared against the first instead of
-# replacing it. The tie-break switch needed that: its measurement is only meaningful beside the one without.
+# Both overridable, so a run under a different setting can be compared against another instead of
+# replacing it. The ordering and comparison rules needed that: their measurement is only meaningful beside
+# a run without them. They are on by default now, so the comparison run is the one that sets them to 0.
 OUT=${OUT:-$S/core-results.tsv}
 LOGS=${LOGS:-$S/logs}
 PGDB=${PGDB:-wptests}

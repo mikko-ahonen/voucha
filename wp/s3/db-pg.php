@@ -44,8 +44,12 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         $this->has_connected = true;
         $this->ready = true;
         $this->set_charset( null );
-        Bed_PG_Translator::$tiebreak = (bool) getenv( 'BED_PG_TIEBREAK' );
-        Bed_PG_Translator::$ci_equality = (bool) getenv( 'BED_PG_CI' );
+        // Both on unless the environment says otherwise, which is what a drop-in replacement for MySQL
+        // should default to: these rules reproduce MySQL's ordering and its case-insensitive comparison,
+        // and a site that wants PostgreSQL's own behaviour asks for it with BED_PG_TIEBREAK=0 or
+        // BED_PG_CI=0.
+        Bed_PG_Translator::$tiebreak = self::switch_on( 'BED_PG_TIEBREAK' );
+        Bed_PG_Translator::$ci_equality = self::switch_on( 'BED_PG_CI' );
         if ( $schema = getenv( 'BED_PG_SCHEMA' ) ) {
             $j = json_decode( (string) file_get_contents( $schema ), true );
             if ( is_array( $j ) ) {
@@ -89,6 +93,13 @@ class Bed_PG_DB extends Bed_Attribution_DB {
             [ 'collation', 'group_concat', 'subqueries', 'set_charset', 'utf8mb4', 'identifier_placeholders' ],
             true );
     }
+    /** A switch that is on unless the environment turns it off. Unset means on. */
+    private static function switch_on( string $name ): bool {
+        $v = getenv( $name );
+        if ( $v === false ) return true;
+        return ! in_array( strtolower( trim( $v ) ), [ '0', '', 'off', 'no', 'false' ], true );
+    }
+
     public function db_version() { return '8.0.0'; }   // what WordPress's checks expect to see
 
     /**
