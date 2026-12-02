@@ -2010,3 +2010,41 @@ AUTO_INCREMENT counter sampled after every statement rather than at test boundar
 
 So every reachable test in WordPress core's suite passes. What remains is 24 tests no driver can pass, one
 the baseline fails itself, and one transient identifier. That is the floor, and it is reached.
+
+## The last reachable test, and what it was really about
+
+`Tests_Term_WpUpdateTerm::test_wp_update_term_should_split_shared_term` passes. It was never about
+identifiers, and three successive accounts of it in these notes were wrong: state another class leaves, a
+transient identifier, one auto-increment value. All three were descriptions of what had not been measured.
+
+What settled it was recording, in the capture, the identifier each statement actually produced — a fifth
+field costing nothing, because the value is already to hand. The earlier attempt at this ran a query per
+statement from inside `query()`, recursed, wrote 2.9 GB and was reverted; asking nothing works better than
+asking carefully.
+
+With that, the identifiers were identical. Every `wptests_term_taxonomy` insert allocated the same value on
+both engines; so did every `wptests_terms` insert, for all 1,110 of them, with MariaDB performing one more
+at the end. The one extra insert was the split itself. There was no drift to explain.
+
+The cause is a statement with **no ORDER BY at all**:
+
+```sql
+SELECT t.*, tt.* FROM wptests_terms AS t
+  INNER JOIN wptests_term_taxonomy AS tt ON t.term_id = tt.term_id
+  WHERE t.term_id IN (1085)
+```
+
+A shared term has two `term_taxonomy` rows — 100299 in one taxonomy, 100300 in the other — and `get_term()`
+takes the first row returned. InnoDB walks the key and gives 100299 first; PostgreSQL's join gave the
+other. So the wrong taxonomy came back, `wp_update_term()` decided the term was not shared the way it is,
+and the split never happened. Every one of the seven statements before it is byte-identical on both
+engines, which is why nothing upstream ever looked wrong.
+
+Appending the leading table's key does not fix it: both rows carry the same `term_id`. It is
+`term_taxonomy`'s own key that decides the order, so every joined table's key is appended in the order the
+statement names them — the order a nested loop produces. A bare aggregate is skipped, because it returns
+one row and PostgreSQL will not order by a column it does not group.
+
+Measured across nine units with both switches on: `term` clean, and `post`, `query`, `comment` and
+`taxonomy` clean with it; `option` and `user` warnings only; `canonical`'s one failure is MariaDB's own;
+`db`'s one error is the test that builds its own `wpdb`.

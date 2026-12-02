@@ -353,7 +353,12 @@ class Bed_Attribution_DB extends wpdb {
             // written carries tabs of its own and the line stops being four fields: one shop page put 29
             // of them on a line, and every tool that reads the fourth field got the first few words of
             // the statement and nothing else.
-            file_put_contents( getenv( 'BED_CAPTURE' ), self::$request_id . "\t" . implode( ',', $stack ) . "\t" . sprintf( '%.2f', $ms ) . "\t" . str_replace( [ "\r", "\n", "\t" ], ' ', $query ) . "\n", FILE_APPEND | LOCK_EX );
+            // The identifier the statement produced goes on the end, as a fifth field, so a reader that
+            // takes the first four is unaffected. It costs nothing -- the value is already to hand -- and
+            // it is the only way to compare what two engines actually allocated rather than what they
+            // report afterwards. An earlier attempt at this ran a query per statement from inside query()
+            // and recursed; this asks nothing.
+            file_put_contents( getenv( 'BED_CAPTURE' ), self::$request_id . "\t" . implode( ',', $stack ) . "\t" . sprintf( '%.2f', $ms ) . "\t" . str_replace( [ "\r", "\n", "\t" ], ' ', $query ) . "\t" . (int) $this->insert_id . "\n", FILE_APPEND | LOCK_EX );
         }
         return $r;
     }

@@ -752,8 +752,18 @@ class Bed_PG_Translator {
         if ( ! preg_match( '/^\s*SELECT\b/i', $pg ) ) return $pg;
         if ( self::top_level( $pg, 'UNION' ) !== false ) return $pg;
         if ( preg_match( '/^\s*SELECT\s+DISTINCT\b/i', $pg ) ) return $pg;
+        // A DISTINCT with no ORDER BY is distinct_first_seen()'s question, and it has a better answer
+        // than the primary key: the position each value was first met at.
         $ob = self::top_level( $pg, 'ORDER' );
-        if ( $ob === false ) return $pg;
+        // A statement with no ORDER BY at all is the harder half of the same question, and the one that
+        // cost the most to find. InnoDB answers a simple lookup in primary-key order, so MySQL's callers
+        // get used to it: get_term() reads "SELECT t.*, tt.* ... WHERE t.term_id IN (1085)" for a shared
+        // term, which has two term_taxonomy rows, and takes the first. PostgreSQL's join order put the
+        // other one first, so the wrong taxonomy came back and a term split silently did not happen.
+        //
+        // So the key is appended ascending, which is the order a primary-key scan returns. Marked here and
+        // handled below, because the clause has to be created rather than extended.
+        $no_order = ( $ob === false );
         // A GROUP BY used to stop this pass outright, on the grounds that a grouped query cannot order by
         // a column it does not group. True, but WordPress's own tax queries group by the primary key --
         // "GROUP BY wptests_posts.ID ORDER BY max(post_date) DESC" is what a tags_exclude request becomes
@@ -777,7 +787,9 @@ class Bed_PG_Translator {
             }
         }
         $from = self::top_level( $pg, 'FROM' );
-        if ( $from === false || $from > $ob ) return $pg;
+        // top_level answers false, not null, when the keyword is absent -- so comparing the FROM against
+        // an absent ORDER BY read as "$from > 0" and refused every statement that had no ordering at all.
+        if ( $from === false || ( ! $no_order && $from > $ob ) ) return $pg;
 
         // The leading table, and the name the rest of the statement calls it by. Anything that is not a
         // plain name is not a table whose key we can look up: a subquery in the FROM has no primary key.
@@ -798,8 +810,39 @@ class Bed_PG_Translator {
         // Where the ORDER BY clause ends. Everything that may follow it, so the key goes inside it.
         $end = strlen( $pg );
         foreach ( [ 'LIMIT', 'OFFSET', 'FOR', 'FETCH' ] as $kw ) {
-            $at = self::top_level( $pg, $kw, $ob );
+            $at = self::top_level( $pg, $kw, $no_order ? 0 : $ob );
             if ( $at !== false && $at < $end ) $end = $at;
+        }
+        // Always qualified, and computed before either branch needs it. An unqualified "id" in a join is
+        // ambiguous the moment the other table has one too.
+        $qual = '"' . strtolower( $alias !== '' ? $alias : $table ) . '".';
+        if ( $no_order ) {
+            // An aggregate with nothing to group by has no row to order: PostgreSQL would answer "column
+            // must appear in the GROUP BY clause". Those statements return one row anyway, so there is
+            // no order to fix.
+            $list_end = self::top_level( $pg, 'FROM' );
+            $select_list = substr( $pg, 0, $list_end === false ? strlen( $pg ) : $list_end );
+            if ( $grouped === null
+                 && preg_match( '/\b(?:count|sum|avg|min|max|group_concat|string_agg|array_agg)\s*\(/i', $select_list ) ) {
+                return $pg;
+            }
+            // Every joined table's key, in the order the statement names them, because one table's key
+            // does not break a tie across a join: get_term() reads a shared term's two term_taxonomy rows
+            // through wptests_terms, where both rows carry the same term_id, and it is term_taxonomy's own
+            // key that decides which comes first. MySQL's nested loop gives the driving table then the
+            // joined one, which is what this reproduces.
+            $keys = [];
+            foreach ( self::from_tables( $pg, $from ) as $t ) {
+                $sp = self::$schema[ '@unique:' . $t['table'] ] ?? null;
+                if ( ! $sp ) continue;
+                $k = trim( explode( '|', $sp )[0] );
+                if ( $k === '' || str_contains( $k, ',' ) ) continue;
+                $keys[] = '"' . $t['alias'] . '"."' . strtolower( $k ) . '" ASC';
+            }
+            if ( ! $keys ) return $pg;
+            $res['an ORDER BY added on the keys, the order a key scan returns'] = 1;
+            return rtrim( substr( $pg, 0, $end ) ) . ' ORDER BY ' . implode( ', ', $keys ) . ' '
+                . ltrim( substr( $pg, $end ) );
         }
         $terms = substr( $pg, $ob, $end - $ob );
         if ( ! preg_match( '/^\s*ORDER\s+BY\s+/i', $terms, $bm ) ) return $pg;
@@ -807,9 +850,6 @@ class Bed_PG_Translator {
 
         $parts = self::split_commas( $list );
         if ( ! $parts ) return $pg;
-        // Always qualified. An unqualified "id" in a join is ambiguous the moment the other table has
-        // one too, and which tables those are is the plugin's business rather than something to assume.
-        $qual = '"' . strtolower( $alias !== '' ? $alias : $table ) . '".';
         // Already total: an ordering term that is exactly the key, qualified or not.
         foreach ( $parts as $t ) {
             $bare = trim( preg_replace( '/\s+(ASC|DESC)\s*$/i', '', trim( $t ) ) );
@@ -1290,6 +1330,33 @@ class Bed_PG_Translator {
         return $dm[1] . 'SELECT ' . $outer . ' FROM (SELECT ' . $inner
             . ', min("' . $alias . '"."' . strtolower( $pk ) . '") AS "bed_first" ' . $rest
             . ' GROUP BY ' . $inner . ') "bed_seen" ORDER BY "bed_first"';
+    }
+
+    /**
+     * The tables a statement reads, with the name each is referred to by, in the order they appear.
+     *
+     * tables_of() cannot be used: it wants quoted names and WordPress writes bare ones. This reads the
+     * FROM and the JOINs only, so a table named inside a subquery is not mistaken for one of them.
+     */
+    private static function from_tables( string $pg, int $from ): array {
+        $end = strlen( $pg );
+        foreach ( [ 'WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT', 'OFFSET', 'WINDOW', 'UNION' ] as $kw ) {
+            $at = self::top_level( $pg, $kw, $from );
+            if ( $at !== false && $at < $end ) $end = $at;
+        }
+        $section = substr( $pg, $from, $end - $from );
+        $out = [];
+        preg_match_all( '/\b(?:FROM|JOIN)\s+("?)([A-Za-z_][\w$]*)\1(?:\s+(?:AS\s+)?("?)([A-Za-z_][\w$]*)\3)?/i',
+                        $section, $ms, PREG_SET_ORDER );
+        foreach ( $ms as $m ) {
+            $table = strtolower( $m[2] );
+            $alias = isset( $m[4] ) && $m[4] !== '' ? strtolower( $m[4] ) : $table;
+            if ( preg_match( '/^(ON|USING|WHERE|ORDER|LIMIT|GROUP|HAVING|LEFT|RIGHT|INNER|CROSS|JOIN|UNION|OFFSET|FOR|AS)$/i', $alias ) ) {
+                $alias = $table;
+            }
+            $out[] = [ 'table' => $table, 'alias' => $alias ];
+        }
+        return $out;
     }
 
     /**

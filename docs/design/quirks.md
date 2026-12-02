@@ -145,6 +145,18 @@ query runs and handed back when `FOUND_ROWS()` is asked for. The expression that
 tolerate the broker's trailing tag, which it did not at first — WooCommerce's shop then reported "Showing
 all 16 results" where MySQL said "1-16 of 17", with no error anywhere.
 
+**A statement with no ORDER BY comes back in primary-key order, and callers rely on it.** InnoDB answers
+a simple lookup by walking the key, so MySQL's callers get used to the result. `get_term()` reads a shared
+term with `SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id
+WHERE t.term_id IN (1085)` — two rows, because a shared term has one per taxonomy — and takes the first.
+PostgreSQL's join order put the other first, so the wrong taxonomy came back and a term split silently did
+not happen.
+
+One table's key does not break a tie across a join: both rows carry the same `term_id`, and it is
+`term_taxonomy`'s own key that decides. So every joined table's key is appended, in the order the statement
+names them, which is the order a nested loop produces. Under `BED_PG_TIEBREAK`. A bare aggregate is left
+alone — it returns one row and PostgreSQL would refuse to order by a column it does not group.
+
 **Ties in an ORDER BY come back in descending primary-key order.** That is InnoDB reading an index
 backwards, not a promise. PostgreSQL returns the order the rows sit in the heap, which after a fresh
 insert is ascending. Core's suite asserts the MySQL order. Reproduced only when
