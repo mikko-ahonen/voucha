@@ -1735,7 +1735,8 @@ The whole suite on both engines, same harness, 30,482 tests each.
 | after the spatial types and the key order | 43 | 75 | 32 |
 | the same, with both switches on | 43 | 67 | 24 |
 | after %i, the charset upgrade and reconnection | 43 | 71 | 28 |
-| the same, with both switches on | 43 | **63** | **20** |
+| the same, with both switches on | 43 | 63 | 20 |
+| after the Site Health, charset and sql_mode work | 43 | **57** | **14** |
 
 MariaDB moved from 42 to 43 over the day. That is one test flapping on this host, in `admin`, and it is
 recorded rather than smoothed: the baseline is a measurement too.
@@ -2210,7 +2211,7 @@ shaped to the test rather than to the problem.
 
 ## Where core's suite finished
 
-PostgreSQL 60 errors and failures against MariaDB's 43 over the same 30,482 tests, **in the default
+PostgreSQL 57 errors and failures against MariaDB's 43 over the same 30,482 tests, **in the default
 configuration**.
 Three of the 120 units are worse; 101 are no worse. From 632 and a gap of 590 at the start.
 
@@ -2332,7 +2333,7 @@ breaks a page a user visits. "The baseline fails there too" explains the 37; it 
 
 ## Two units, seventeen tests, and what each of them is
 
-PostgreSQL 60 errors and failures against MariaDB's 43 over the same 30,482 tests in the default
+PostgreSQL 57 errors and failures against MariaDB's 43 over the same 30,482 tests in the default
 configuration. **Two** of the 120 units are worse; 102 are no worse. From 632 and a gap of 590.
 
 Every one of the seventeen, by name:
@@ -2479,3 +2480,25 @@ caller reads never names a behaviour that is not here. UpdraftPlus's backup gets
 whole point of the refusal; it just turned out the truth was not "nothing".
 
 All three tests pass, and `tests/db.php` is at thirteen.
+
+## Fourteen, measured
+
+PostgreSQL 57 errors and failures against MariaDB's 43 over the same 30,482 tests in the default
+configuration. Two of the 120 units are worse, 102 are no worse, and the gap is 14 where it began at 590.
+
+| | tests | what it is |
+|---|---|---|
+| `db.php` | 12 | one test over twelve data sets, setting a property `wpdb::__set()` seals |
+| `db.php` | 1 | needs MySQL's stored-procedure language, which is not SQL |
+| `db` | 1 | the test constructs its own `wpdb`; nothing here is reached |
+
+The twelve are a single refusal and it rests on one thing only, the other grounds having been dropped as
+they were examined. It is not that reimplementing `prepare()` is risky — true, and beside the point. It is
+not that mirroring the value by reflection would cost too much — that was asserted and never measured. It
+is that `wpdb::__set()` lists `allow_unsafe_unquoted_parameters` among four sealed properties and returns
+without writing, so **no supported caller can set it**. The only setter in existence is this test, using
+reflection on a private member. Code whose sole consumer is a test, mirroring a value WordPress
+deliberately made unwritable, is a worse product in exchange for a smaller number.
+
+If that reasoning is wrong the change is six lines, and it is described here so the decision can be taken
+on the facts.
