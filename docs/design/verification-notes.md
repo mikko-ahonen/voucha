@@ -2502,3 +2502,26 @@ deliberately made unwritable, is a worse product in exchange for a smaller numbe
 
 If that reasoning is wrong the change is six lines, and it is described here so the decision can be taken
 on the facts.
+
+## Who uses stored procedures, measured
+
+The last inability was argued rather than measured, which after `sql_mode` is not good enough. So:
+
+- **WordPress core: zero files** contain `CREATE PROCEDURE`.
+- **The thirty-two plugins: one**, UpdraftPlus, and it never creates a procedure. It reads existing
+  routines through `SHOW CREATE PROCEDURE` to dump them into a backup (`backup.php:2054`) and replays
+  them on restore (`restorer.php:3672`), preserving whatever a site's developer wrote.
+
+So nothing in WordPress or its plugin ecosystem creates a stored procedure as part of its own operation.
+The scenario the capability would serve is a site whose developer wrote procedures by hand — a database
+feature rather than a WordPress one — and serving it means translating MySQL's procedural language, with
+its `DECLARE`, cursors and handlers, into PL/pgSQL. UpdraftPlus's own example carries
+`varchar(50) CHARSET utf8` parameters, which is the shape of the problem.
+
+That is a separate project from translating statements, and `test_mysqli_flush_sync` uses a procedure only
+as a vehicle for testing mysqli's flush and sync behaviour. Supporting the single-`SELECT` body it happens
+to need would be shaped to the test and would serve nothing else.
+
+With this, all fourteen remaining differences rest on a measurement or an experiment rather than a
+judgement call: twelve on `wpdb::__set()`'s sealed-property list, one on this, and one on a test that
+builds its own `wpdb`.
