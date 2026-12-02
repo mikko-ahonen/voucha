@@ -2179,7 +2179,8 @@ choice above.
 
 ## Where core's suite finished
 
-PostgreSQL 63 errors and failures against MariaDB's 43 over the same 30,482 tests, with both switches on.
+PostgreSQL 63 errors and failures against MariaDB's 43 over the same 30,482 tests, **in the default
+configuration**.
 Three of the 120 units are worse; 101 are no worse. From 632 and a gap of 590 at the start.
 
 The 20 that remain, each named:
@@ -2195,3 +2196,26 @@ Forty-four faults in this translator and broker, every one found by a suite writ
 existed. Six were silent data faults and one of those was a security fault. None produced an error.
 
 No test that this driver can reach, and answer honestly, still fails.
+
+## The defaults, reconsidered
+
+The ordering and comparison rules spent most of their life off by default, on the grounds that changing
+what a site shows or finds is a decision for whoever runs it. Measured both ways at the end:
+
+| | MariaDB | PostgreSQL |
+|---|---|---|
+| default, both rules on | 43 | **63** |
+| both rules off | 43 | 71 |
+
+Off by default was the wrong way round. The product is a drop-in replacement for MySQL, so MySQL's tie
+order and its case-insensitive comparison are the faithful behaviour and PostgreSQL's arbitrary row order
+and byte comparison are the deviation — every WordPress site and plugin has been written against the
+former for twenty years. Defaulting to the deviation meant the configuration a site gets without asking
+was the one furthest from the engine being replaced.
+
+Being cautious while the rules were unmeasured was right; keeping the caution after measuring them was
+not. Across all 120 units they close eight tests and regress none.
+
+They remain switches because the second one's cost is real: `lower(col) = lower(literal)` cannot use an
+ordinary index on `col`, so a site with a large users or options table wants a matching expression index
+beside each one that matters. `BED_PG_TIEBREAK=0` and `BED_PG_CI=0` decline them.
