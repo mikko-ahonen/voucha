@@ -1533,7 +1533,12 @@ class Bed_PG_Translator {
         foreach ( self::IS_TABLES as $name => $expr ) $cols[] = $expr . ' AS "' . strtoupper( $name ) . '"';
         $sub = '(SELECT ' . implode( ', ', $cols )
              . ' FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace'
-             . " WHERE c.relkind = 'r' AND n.nspname = current_schema()) AS t_is_tables";
+             // The session's temporary schema counts as well as the current one, as it does for the SHOW
+             // answers. WordPress's test suite makes every table temporary, so a view filtered on
+             // current_schema() alone reported nothing about any of them -- including the next
+             // AUTO_INCREMENT value, which reads as NULL for a table that is not listed.
+             . " WHERE c.relkind = 'r' AND n.nspname IN (current_schema(), "
+             . "COALESCE((SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema()), ''))) AS t_is_tables";
         return preg_replace( '/"?information_schema"?\s*\.\s*"?tables"?/i', $sub, $pg );
     }
 

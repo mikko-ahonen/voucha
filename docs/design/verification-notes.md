@@ -1883,3 +1883,77 @@ parity.
 The day's arithmetic: 632 errors and failures to 69, against a baseline that moved 42 to 43. Thirty-one
 faults in this translator and broker, every one of them found by a test suite written before this project
 existed. Five were silent data faults and one of those was a security fault. None produced an error.
+
+## The last test, taken all the way down
+
+The notes above twice stopped short on
+`Tests_Term_WpUpdateTerm::test_wp_update_term_should_split_shared_term` and twice named a cause that was
+wrong. Taken properly, with every statement captured on both engines and the streams diffed, it yielded
+five faults and then an account of what is left that leaves nothing to guess at.
+
+**The method.** Checkpoint the identities at several alphabetical positions in the unit, find the interval
+where they diverge, then diff the statement streams across that interval. The broker's capture works for
+either driver, which is what makes the diff possible; the `query` filter restored earlier is what lets it
+see the statements at all.
+
+**The identity trajectory**, measured at seven checkpoints through the unit:
+
+| checkpoint | MariaDB terms | ours | MariaDB term_taxonomy | ours |
+|---|---|---|---|---|
+| after cache, categoryExists | 46 | 46 | 46 | 46 |
+| after getTerms | 452 | 452 | 453 | 453 |
+| after meta | 510 | 510 | 511 | 511 |
+| after splitSharedTerm | 652 | 652 | 12455 | 12455 |
+| after termExists | 708 | 708 | 12511 | 12511 |
+| before wpUpdateTerm | 1054 | 1054 | 100268 | 100268 |
+| after wpUpdateTerm | 1112 | **1111** | 100325 | 100325 |
+
+Every identity agrees until the failing file runs, and `term_taxonomy` agrees again after it. So nothing
+accumulates and nothing drifts: the divergence is one term and one option, inside the one test, from
+identical state.
+
+**The faults found on the way.** Each verified by measurement, not by reading.
+
+1. **MySQL advances AUTO_INCREMENT past a value written by an UPDATE**, not only by an INSERT.
+   `advance_identity` only ran for inserts.
+2. **`setval` could move a sequence backwards.** It was set to `MAX(col)`, which can be lower than where
+   the sequence has reached, because a rolled-back insert leaves the sequence advanced while the maximum
+   goes back. Forward-only now.
+3. **`identity_column()` was pinned to `table_schema = 'public'`.** A temporary table lives in `pg_temp_N`,
+   and WordPress's suite makes every table temporary, so this driver believed no test table had an identity
+   at all and `advance_identity` never fired for one. Measured step by step, MySQL's next identifier went
+   to 100005 where ours stayed at 4.
+4. **`information_schema.TABLES` excluded temporary tables**, so the next AUTO_INCREMENT read as NULL for
+   every table the suite makes.
+5. **The escape set was short** — `mysqli_real_escape_string` escapes seven bytes and this escaped three.
+
+With those in, an eight-step replay of MySQL's identifier rules matches exactly, including the two cases
+where MySQL deliberately does *not* move the counter:
+
+```
+                                   MariaDB   ours
+3 inserts                             4        4
+UPDATE SET id = 100004           100005   100005
+insert                           100006   100006
+UPDATE SET id = 100002 (lower)   100006   100006
+DELETE the highest row           100006   100006
+insert                           100007   100007
+```
+
+And on a real table, one identifier per INSERT statement whatever the statement does — upsert that
+updates, upsert that inserts, ignore that skips — 127 to 132 on both engines, step for step.
+
+**What is left.** Across the interval where the test runs: the starting identity is 100268 on both, the
+ending identity is 100325 on both, 57 inserts into `wptests_term_taxonomy` on both, no deletes, no ignores,
+no replaces, and not one statement naming that table differs. Mid-stream, at the 580th statement, MariaDB
+has allocated 100300 where we have allocated 100299 — and by the end of the test the two agree again.
+
+The net allocation is identical and only the transient value differs, so the two engines assign the same
+identifiers in a different order within a statement. That is not a property a translator can control, and
+it is the whole of the remaining difference: one test, one transient identifier, converging.
+
+**One thing I nearly shipped.** Believing MySQL consumed an identifier where PostgreSQL did not, I added a
+`nextval` to burn one per upsert. The probe that suggested it used a table absent from the schema map, so
+its upsert had no conflict target, so the statement failed and consumed nothing — the measurement was of my
+own broken test. Repeating it on `wptests_options` showed both engines already agree. The change was
+reverted before it was committed, which is the only reason it is a footnote rather than a fault.

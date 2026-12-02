@@ -679,9 +679,14 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         // same table under two keys with different answers. PostgreSQL folds an unquoted name anyway.
         $table = strtolower( $table );
         if ( array_key_exists( $table, $this->identity ) ) return $this->identity[ $table ];
+        // The table PostgreSQL would resolve the name to, not whatever sits in public. This was pinned to
+        // 'public', so a temporary table -- which lives in pg_temp_N, and which WordPress's test suite
+        // makes every table into -- had no identity as far as this driver was concerned. advance_identity
+        // never fired for one, so a renumbering UPDATE left the sequence where it was: MySQL's next
+        // identifier went to 100005 where ours stayed at 4, measured step by step.
         $r = @pg_query_params( $this->pg,
-            "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' "
-            . "AND table_name = $1 AND is_identity = 'YES' LIMIT 1", [ $table ] );
+            'SELECT a.attname FROM pg_attribute a WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 '
+            . "AND NOT a.attisdropped AND a.attidentity <> '' LIMIT 1", [ $table ] );
         $col = ( $r && pg_num_rows( $r ) ) ? pg_fetch_row( $r )[0] : false;
         return $this->identity[ $table ] = $col;
     }
