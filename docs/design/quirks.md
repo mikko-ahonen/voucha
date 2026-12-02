@@ -420,9 +420,13 @@ The quoted value is what makes the repair for MySQL's lenient parse safe rather 
 **The escaper throws on two values MySQL accepts**: a NUL byte, which a text column cannot hold, and a byte
 sequence that is not valid UTF-8.
 
-**HashAggregate returns DISTINCT rows in hash order.** MySQL returns them in the order it first saw them,
-out of its temporary table. A DISTINCT with no ORDER BY therefore differs, and there is no key to break the
-tie with, because the statement never asked for an order.
+**HashAggregate returns DISTINCT rows in hash order.** MySQL reports each distinct value the first time
+it meets it while scanning, and a scan in primary-key order is insertion order:
+`get_available_post_mime_types()` returns the types in upload order and core's test asserts it. The
+first-seen position is computable rather than lost — group by the selected columns, take the smallest
+primary key in each group, order by that — and on an append-only table, which every WordPress table is,
+the smallest key is the first row inserted. So this is MySQL's answer and not an approximation of it. Under
+`BED_PG_TIEBREAK`, with the rest of the ordering decisions.
 
 ## Plugins
 

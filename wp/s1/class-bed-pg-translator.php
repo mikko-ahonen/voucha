@@ -242,6 +242,7 @@ class Bed_PG_Translator {
         $out = self::text_arithmetic( $out, $res );
         $out = self::date_arithmetic( $out, $res );
         $out = self::distinct_with_group_by( $out, $res );
+        if ( self::$tiebreak ) $out = self::distinct_first_seen( $out, $res );
         if ( self::$repair_group_by ) $out = self::group_by_select( $out, $res );
         if ( self::$tiebreak ) $out = self::order_tiebreak( $out, $res );
         $out = self::alias_case( $out );
@@ -1230,6 +1231,66 @@ class Bed_PG_Translator {
             }, $pg );
     }
 
+
+    /**
+     * A DISTINCT with no ORDER BY, returned in the order MySQL returns it: first seen first.
+     *
+     * get_available_post_mime_types() asks for SELECT DISTINCT post_mime_type with no ordering at all, and
+     * core's test asserts the answer is ['image/jpeg', 'application/pdf'] -- the order the attachments
+     * were uploaded. MySQL gives that because it reports each distinct value the first time it meets it
+     * while scanning, and a scan in primary-key order is insertion order. PostgreSQL hash-aggregates and
+     * answers in hash order, which is a correct answer to a question that did not ask.
+     *
+     * So the first-seen position is computed rather than hoped for: group by the selected columns, take
+     * the smallest primary key in each group, and order by that. On an append-only table -- which every
+     * WordPress table is -- the smallest key is the first row inserted, so this is MySQL's answer and not
+     * an approximation of it.
+     *
+     * Only where every selected item is a plain column and the key is not among them, because then the
+     * grouping returns exactly the rows the DISTINCT would and the ordering is the only thing added. A
+     * DISTINCT carrying its own LIMIT is left alone: that is unordered on both engines and picking a
+     * window of an unordered result is not a question with an answer.
+     */
+    private static function distinct_first_seen( string $pg, array &$res ): string {
+        if ( ! preg_match( '/^(\s*)SELECT\s+DISTINCT\s+/i', $pg, $dm ) ) return $pg;
+        foreach ( [ 'ORDER', 'GROUP', 'UNION', 'LIMIT', 'OFFSET', 'HAVING' ] as $kw ) {
+            if ( self::top_level( $pg, $kw ) !== false ) return $pg;
+        }
+        $from = self::top_level( $pg, 'FROM' );
+        if ( $from === false || $from <= strlen( $dm[0] ) ) return $pg;
+        $list = substr( $pg, strlen( $dm[0] ), $from - strlen( $dm[0] ) );
+        $rest = substr( $pg, $from );
+
+        $cols = [];
+        foreach ( self::split_commas( $list ) as $c ) {
+            $c = trim( $c );
+            if ( ! preg_match( '/^(?:("[^"]+"|[A-Za-z_][\w$]*)\s*\.\s*)?("[^"]+"|[A-Za-z_][\w$]*)$/', $c, $cm ) ) {
+                return $pg;                              // an expression, or an alias: not this pass's business
+            }
+            $cols[] = [ 'ref' => $c, 'name' => strtolower( trim( $cm[2], '"' ) ) ];
+        }
+        if ( ! $cols ) return $pg;
+
+        // The leading table and its key, the same way the tie-break finds them.
+        if ( ! preg_match( '/\G\s*FROM\s+("?)([A-Za-z_][\w$]*)\1(?:\s+(?:AS\s+)?("?)([A-Za-z_][\w$]*)\3)?/iA', $pg, $tm, 0, $from ) ) return $pg;
+        $table = strtolower( $tm[2] );
+        $alias = isset( $tm[4] ) && $tm[4] !== '' ? strtolower( $tm[4] ) : $table;
+        if ( preg_match( '/^(ON|USING|WHERE|ORDER|LIMIT|GROUP|HAVING|LEFT|RIGHT|INNER|CROSS|JOIN|UNION|OFFSET|FOR)$/i', $alias ) ) {
+            $alias = $table;
+        }
+        $spec = self::$schema[ '@unique:' . $table ] ?? null;
+        if ( ! $spec ) return $pg;
+        $pk = trim( explode( '|', $spec )[0] );
+        if ( $pk === '' || str_contains( $pk, ',' ) ) return $pg;
+        foreach ( $cols as $c ) if ( $c['name'] === strtolower( $pk ) ) return $pg;   // already total
+
+        $inner = implode( ', ', array_column( $cols, 'ref' ) );
+        $outer = implode( ', ', array_map( static fn( $c ) => '"' . $c['name'] . '"', $cols ) );
+        $res['a DISTINCT with no ORDER BY returned first-seen first, as MySQL returns it'] = 1;
+        return $dm[1] . 'SELECT ' . $outer . ' FROM (SELECT ' . $inner
+            . ', min("' . $alias . '"."' . strtolower( $pk ) . '") AS "bed_first" ' . $rest
+            . ' GROUP BY ' . $inner . ') "bed_seen" ORDER BY "bed_first"';
+    }
 
     /**
      * Drop a DISTINCT that a GROUP BY has already made redundant.

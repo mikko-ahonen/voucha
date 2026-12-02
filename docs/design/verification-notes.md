@@ -1826,3 +1826,37 @@ So MySQL consumes one auto-increment value somewhere that our sequence does not,
 sets artificially by renumbering. That is where this stops. It is one test, it asserts on generated
 identifiers rather than on anything a site does, and the three faults found underneath it were worth more
 than closing it would have been.
+
+## The DISTINCT with no ORDER BY, which turned out to be reachable
+
+This was recorded twice as something that could not close: "there is no key to break the tie with, because
+the statement never asked for an order". That was wrong, and the mistake was to think of it as a tie.
+
+`get_available_post_mime_types()` asks for `SELECT DISTINCT post_mime_type FROM wp_posts WHERE post_type =
+'attachment'` with no ordering, and core's test asserts `['image/jpeg', 'application/pdf']` — the order the
+attachments were uploaded. MySQL answers that because it reports each distinct value the first time it
+meets it while scanning, and a scan in primary-key order is insertion order.
+
+First-seen is not a tie, it is a position, and a position can be computed: group by the selected columns,
+take the smallest primary key in each group, and order by that.
+
+```sql
+SELECT "post_mime_type" FROM (
+  SELECT post_mime_type, min("wptests_posts"."id") AS "bed_first"
+  FROM wptests_posts WHERE post_type = 'attachment' AND post_mime_type != ''
+  GROUP BY post_mime_type
+) "bed_seen" ORDER BY "bed_first"
+```
+
+On an append-only table — which every WordPress table is — the smallest key is the first row inserted, so
+this is MySQL's answer rather than an approximation of it. It applies only where every selected item is a
+plain column and the key is not among them, because then the grouping returns exactly the rows the DISTINCT
+would and the ordering is the only thing added. A DISTINCT carrying its own LIMIT is left alone: that is
+unordered on both engines, and a window of an unordered result is not a question with an answer.
+
+`post` goes clean, and `query`, `taxonomy`, `comment`, `user` and `option` are unchanged.
+
+The lesson is the one worth keeping from the whole exercise: twice I wrote down that something could not
+close, and twice the reason was that I had named the problem wrongly. "No key to break the tie" and "needs
+state another class leaves" were both descriptions of my own uncertainty dressed as properties of the
+system.
