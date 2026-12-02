@@ -41,6 +41,12 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         $dsn = getenv( 'BED_PG_DSN' ) ?: 'host=127.0.0.1 port=5433 dbname=wordpress user=postgres';
         $this->pg = @pg_connect( $dsn );
         if ( ! $this->pg ) { if ( $allow_bail ) wp_die( 'bed: cannot connect to PostgreSQL' ); return false; }
+        // wpdb keeps the connection in dbh and a plugin reads it to find out whether there is one. This
+        // driver kept it only in its own property, so $wpdb->dbh was null and anything checking it
+        // concluded the database was not there. It is not a mysqli handle and nothing can make it one --
+        // the tests that call mysqli functions on it still fail, and should -- but it is a connection, and
+        // saying so is better than saying nothing.
+        $this->dbh = $this->pg;
         $this->has_connected = true;
         $this->ready = true;
         $this->set_charset( null );
@@ -527,6 +533,24 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         if ( str_starts_with( $upper, 'SELECT' ) || str_starts_with( $upper, 'SHOW' ) || str_starts_with( $upper, 'DESC' ) || str_starts_with( $upper, 'WITH' ) ) {
             $this->last_result = [];
             $rename = $this->case_map( $res );
+            // The column metadata wpdb exposes through get_col_info(), which a plugin uses to find out
+            // what it just selected. wpdb fills this from mysqli_fetch_field, which this driver can never
+            // reach, so it was empty and get_col_info() answered nothing. Filled here from the result
+            // itself: the name in the case the caller asked for, and the table the column came from.
+            // load_col_info() returns early when it is already set, so wpdb's own path is not entered.
+            $this->col_info = [];
+            $nf = pg_num_fields( $res );
+            for ( $i = 0; $i < $nf; $i++ ) {
+                $nm = pg_field_name( $res, $i );
+                $this->col_info[ $i ] = (object) [
+                    'name'       => $rename[ $nm ] ?? $nm,
+                    'table'      => (string) @pg_field_table( $res, $i ),
+                    'type'       => pg_field_type( $res, $i ),
+                    'max_length' => max( 0, (int) pg_field_size( $res, $i ) ),
+                    'not_null'   => 0,
+                    'def'        => '',
+                ];
+            }
             $bytes = $this->bytea_fields( $res );
             $bools = $this->bool_fields( $res );
             $dates = $this->date_fields( $res );
@@ -763,6 +787,7 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         if ( ! $this->pg ) return false;
         pg_close( $this->pg );
         $this->pg = null;
+        $this->dbh = null;
         $this->ready = false;
         $this->has_connected = false;
         return true;
@@ -780,6 +805,20 @@ class Bed_PG_DB extends Bed_Attribution_DB {
      * database never kept -- the exact failure the broker exists to prevent. So the span is failed instead
      * and rule 7 ends the request, which is what withdrawn() already classifies this as.
      */
+    /**
+     * wpdb's own connection check, answered without mysqli.
+     *
+     * wpdb::check_connection() pings the handle with mysqli_ping, which a PostgreSQL connection is not.
+     * It mattered only once dbh carried the connection: before that the method saw nothing and gave up
+     * quietly. The reconnection below is the same decision made for a statement, so it is reused -- and
+     * inside a span it correctly answers false rather than reconnecting over lost writes.
+     */
+    public function check_connection( $allow_bail = true ) {
+        if ( $this->reconnect_if_gone() ) return true;
+        if ( $allow_bail ) wp_die( 'bed: the PostgreSQL connection has gone and cannot be reopened' );
+        return false;
+    }
+
     private function reconnect_if_gone(): bool {
         if ( $this->pg && pg_connection_status( $this->pg ) === PGSQL_CONNECTION_OK ) return true;
         if ( self::$levels ) {
@@ -788,6 +827,7 @@ class Bed_PG_DB extends Bed_Attribution_DB {
             return false;
         }
         $this->pg = null;
+        $this->dbh = null;
         $this->note( 'RECONNECT', 'the connection had gone; opening another' );
         return (bool) $this->db_connect( false );
     }

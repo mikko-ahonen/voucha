@@ -2169,13 +2169,44 @@ So the three cannot be passed truthfully, which is a different kind of limit fro
 "no driver could" but "no driver could without reporting something false". The code to pass them is three
 lines and is described here, so the choice remains available; it is just not one this project should take.
 
+### Two more, after reading the two I had only classified
+
+`test_wpdb_supposedly_protected_properties` checks that `$wpdb->dbh` is not empty, that `isset()` and
+`unset()` work on it, and that it can be put back. This driver kept its connection only in a property of
+its own, so `$wpdb->dbh` was null and anything checking it concluded the database was not there. It
+carries the connection now. It is not a mysqli handle and nothing can make it one — the tests that call
+mysqli functions on it still fail, and should — but it is a connection, and saying so beats saying nothing.
+
+`test_get_col_info` does not touch mysqli at all, which is what I had assumed without reading it. It
+selects a column and asks `get_col_info()` for the name and the table. wpdb fills that from
+`mysqli_fetch_field`, which this driver cannot reach, so it was empty and the method answered nothing. It
+is filled from the PostgreSQL result now — the name in the case the caller asked for, and the table the
+column came from — and `load_col_info()` returns early when it is already set, so wpdb's own path is never
+entered.
+
+Setting `dbh` broke `test_check_connection_returns_true_when_there_is_a_connection` on the way, because
+wpdb's `check_connection()` then pinged the handle with `mysqli_ping`. Overriding it to use the
+reconnection added earlier fixed that, and the override is the right shape anyway: inside a span it
+answers false rather than reconnecting over lost writes.
+
 ### What is left in db.php, exactly
 
-Eighteen. Fifteen cannot pass against any driver that is not mysqli: twelve reflect on `wpdb`'s private
-`$allow_unsafe_unquoted_parameters`, which a subclass cannot expose and which the SQLite integration
-plugin fails too; one reads the supposedly protected properties; `test_mysqli_flush_sync` needs a stored
-procedure; `test_get_col_info` calls `mysqli_num_fields()` on the connection. Three are the `sql_mode`
-choice above.
+Sixteen, in three kinds.
+
+**Twelve** reflect on `wpdb`'s private `$allow_unsafe_unquoted_parameters`. PHP does not expose a parent's
+private property through a child class, so `new ReflectionProperty( $wpdb, ... )` throws; the SQLite
+integration plugin fails these too. Declaring the property on the subclass would let reflection find it
+and change nothing, because `prepare()` reads the parent's slot. Passing them means reimplementing
+`prepare()`, which is a hundred and fifty lines of placeholder handling and the most security-sensitive
+method in `wpdb`. Reimplementing it to satisfy a reflection test would be a bad trade, and this is a
+refusal rather than an inability.
+
+**Three** are the `sql_mode` round-trip, which cannot be answered truthfully: see above.
+
+**One**, `test_mysqli_flush_sync`, needs `CREATE PROCEDURE ... BEGIN ... END`, `SHOW CREATE PROCEDURE` and
+`CALL`. MySQL's stored-procedure language is not SQL, and translating it is a different project from
+translating statements. Rewriting only the single-SELECT body this test happens to use would be a hack
+shaped to the test rather than to the problem.
 
 ## Where core's suite finished
 
