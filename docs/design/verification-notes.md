@@ -2210,7 +2210,7 @@ shaped to the test rather than to the problem.
 
 ## Where core's suite finished
 
-PostgreSQL 61 errors and failures against MariaDB's 43 over the same 30,482 tests, **in the default
+PostgreSQL 60 errors and failures against MariaDB's 43 over the same 30,482 tests, **in the default
 configuration**.
 Three of the 120 units are worse; 101 are no worse. From 632 and a gap of 590 at the start.
 
@@ -2222,7 +2222,6 @@ The 20 that remain, each named:
 | `db.php` | 3 | cannot be answered truthfully |
 | `db.php` | 1 | needs MySQL's stored-procedure language, which is not SQL |
 | `db` | 1 | the test builds its own `wpdb`, so this driver is never reached |
-| `admin` | 1 | MariaDB reports 14 errors and 23 failures there itself |
 
 The `db` one was checked rather than inferred this time: `Tests_DB_Charset::set_up_before_class()` does
 `self::$_wpdb = new WpdbExposedMethodsForTesting()`, which extends `wpdb` and not this driver, so
@@ -2330,3 +2329,43 @@ and 1 skipped on each engine.
 The process failure is worth more than the fix. A unit where the baseline is dirty is the easiest place to
 stop looking, and the difference was not noise — it was two faults in the catalogue answers, one of which
 breaks a page a user visits. "The baseline fails there too" explains the 37; it never explained the one.
+
+## Two units, seventeen tests, and what each of them is
+
+PostgreSQL 60 errors and failures against MariaDB's 43 over the same 30,482 tests in the default
+configuration. **Two** of the 120 units are worse; 102 are no worse. From 632 and a gap of 590.
+
+Every one of the seventeen, by name:
+
+**Twelve** — `Tests_DB::test_prepare_should_respect_the_allow_unsafe_unquoted_parameters_property`, over
+twelve data sets. Reflection on `wpdb`'s private property. The shortcut of declaring it on the subclass was
+tested: reflection finds the child's slot and the parent's method keeps reading its own, so nothing
+changes. Passing them needs `prepare()` reimplemented, or the value mirrored into `wpdb`'s private slot by
+reflection on every call. A refusal.
+
+**Three** — `test_set_sql_mode`, `test_set_incompatible_sql_mode`, `test_set_allowed_incompatible_sql_mode`.
+They require the session's `sql_mode` to read back, and the only honest answer is the set this driver
+honours, which is none. A refusal.
+
+**One** — `test_mysqli_flush_sync`. Needs `CREATE PROCEDURE ... BEGIN ... END` and `CALL`. MySQL's
+stored-procedure language is not SQL. An inability.
+
+**One** — `Tests_DB_Charset::test_strip_invalid_text`. Its `set_up_before_class()` constructs
+`WpdbExposedMethodsForTesting`, which extends `wpdb` and not this driver, so `mysqli_get_server_info(null)`
+throws before anything here runs. Not about this driver.
+
+Fifteen of the seventeen are things this project declines to do, and both declines are reversible in
+minutes if someone decides the test count matters more than the reason. The notes say what each would cost
+so that the decision can be made on the facts.
+
+### The count
+
+Forty-eight faults in this translator and broker, every one found by a test suite written before this
+project existed. Six were silent data faults and one of those was a security fault. None produced an error.
+
+Four tests recorded as unable to close were later closed. One unit was dismissed as the baseline's noise
+for a day and then turned out to hold two faults, one of which broke an admin page. Two rules had to be
+narrowed after a test contradicted them. One diagnostic recursed and wrote 2.9 GB. One fix was reverted
+after its probe turned out to be measuring nothing.
+
+The pattern in all of it: the suite caught what reasoning did not, every time.
