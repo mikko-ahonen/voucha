@@ -1715,3 +1715,57 @@ differ, and a differing value changes which term an earlier test reused. That is
 MySQL's loose GROUP BY rather than a new fault, and it is where this stops: bisecting a cross-class
 dependency further would cost more than the one test is worth, and a guess dressed as a diagnosis would be
 worse than saying this much.
+
+## Where core's suite ended up
+
+The whole suite on both engines, same harness, 30,482 tests each.
+
+| | MariaDB | PostgreSQL | gap |
+|---|---|---|---|
+| morning | 42 | 632 | 590 |
+| after the first batch | 42 | 186 | 144 |
+| after the ORDER BY, INSERT IGNORE and implicit defaults | 42 | 175 | 133 |
+| after the affected-rows guard and the query filter | 42 | 139 | 97 |
+| after the identity read from the statement | 42 | 124 | 82 |
+| after the catalogue answers and dbDelta | 43 | 87 | 44 |
+| after the escape, invalid-text and REPLACE fixes | 43 | 76 | 33 |
+| the same, with both switches on | 43 | **70** | **27** |
+
+MariaDB moved from 42 to 43 over the day. That is one test flapping on this host, in `admin`, and it is
+recorded rather than smoothed: the baseline is a measurement too.
+
+Ninety-nine of the 120 units are no worse on PostgreSQL than on MariaDB. Five are worse, and the 27 tests
+between them decompose completely:
+
+**Twenty-four cannot close for any driver.** `db.php` holds 22: twelve tests reflect on a `wpdb` private
+property, which a subclass cannot expose and which the SQLite integration plugin fails too; three read
+`@@SESSION.sql_mode`; the rest ask about the mysqli handle, charsets and collations, and
+`determine_charset()` returns early unless `dbh` is a mysqli instance. `db` holds 2: a spatial index,
+which needs a geometry type PostgreSQL has only with PostGIS, and one charset test.
+
+**One is MariaDB's own.** `admin` reports 14 errors and 23 failures on MariaDB on this host, so a difference
+of one there is noise and not signal.
+
+**Two are explained and bounded.** `Tests_Post_GetAvailablePostMimeTypes` asks for a DISTINCT with no
+ORDER BY at all: MySQL returns first-seen order from its temporary table, PostgreSQL returns hash order,
+and there is no key to break the tie with because the statement never asked for an order. Inventing one
+would be writing the query for the caller. And
+`Tests_Term_WpUpdateTerm::test_wp_update_term_should_split_shared_term` is the loose-GROUP-BY residue
+described above.
+
+### The two switches, and why they are switches
+
+`BED_PG_TIEBREAK=1` appends the leading table's primary key to an ORDER BY that is not already total.
+`BED_PG_CI=1` compares a text column without regard to case, as MySQL's `_ci` collations do. Together they
+are worth six tests — `fonts` 2, `rest-api` 1, `term` 1, `post` 1, `admin` 1 — and both change what a site
+shows or finds rather than whether a statement works. That makes them decisions about the product, so they
+are measured and offered rather than taken.
+
+### What the suite was worth
+
+Twenty-six faults in this translator and broker, found by a test suite written before this project existed.
+Four of them were silent data faults: category assignments written against object ids belonging to no post,
+a count taken over the limited query so a shop lost a product, a sentinel reaching the database in every
+LIKE pattern, and an escaped value's percent sign being substituted into — which is a security fault, and
+the one that most deserved finding. None of them produced an error. Reading the code would have found none
+of them.
