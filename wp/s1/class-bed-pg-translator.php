@@ -189,7 +189,22 @@ class Bed_PG_Translator {
         // gets null rather than a failed statement.
         if ( str_contains( $sql, '@@' ) ) {
             $sql = preg_replace( '/@@(?:global\.|session\.|local\.)?time_zone\b/i', "current_setting('TimeZone')", $sql );
-            $sql = preg_replace( '/@@(?:global\.|session\.|local\.)?[\w$]+/', 'NULL', $sql );
+            // sql_mode answers an empty string, not null. MySQL always returns a string here -- an engine
+            // with no modes set answers '' and never NULL -- and the honest value for this driver is the
+            // set of modes it enforces, which is none of them. Returning null instead said nothing at all,
+            // which is a third answer neither engine gives.
+            //
+            // Reporting back whatever WordPress asked for would make core's three sql_mode tests pass and
+            // is not done, because the modes would not be enforced. The line between the impersonations
+            // this driver does make -- db_version(), has_cap() -- and this one is whether the caller's
+            // next decision comes out right: a plugin gating on the version gets a feature that works,
+            // and a plugin gating on NO_AUTO_VALUE_ON_ZERO would skip a workaround it still needs.
+            $sql = preg_replace( '/@@(?:global\.|session\.|local\.)?sql_mode\b/i', "''", $sql );
+            // The flag matters: without it "@@SESSION.foo" left ".foo" behind, because the optional
+            // qualifier is lower case in the pattern and the suffix then matched only "SESSION". The
+            // result was "SELECT NULL.sql_mode", a syntax error, so a plugin reading any session variable
+            // in upper case got a failed statement where it should have got null.
+            $sql = preg_replace( '/@@(?:global\.|session\.|local\.)?[\w$]+/i', 'NULL', $sql );
         }
         $is_tables = (bool) preg_match( '/\binformation_schema\s*\.\s*`?tables`?/i', $sql );
         self::$is_tables_q = $is_tables;

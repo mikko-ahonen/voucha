@@ -2369,3 +2369,32 @@ narrowed after a test contradicted them. One diagnostic recursed and wrote 2.9 G
 after its probe turned out to be measuring nothing.
 
 The pattern in all of it: the suite caught what reasoning did not, every time.
+
+## Re-reading the sql_mode refusal, and finding two faults under it
+
+Pressed on the refusal rather than the tests, the refusal survived and two faults underneath it did not.
+
+**The rewrite was producing invalid SQL.** The pattern that turns a MySQL system variable into NULL had no
+case-insensitive flag, and its optional qualifier is written in lower case. So `@@SESSION.sql_mode` matched
+only as far as `@@SESSION`, leaving `.sql_mode` behind:
+
+```
+SELECT @@SESSION.sql_mode   ->   SELECT NULL.sql_mode
+```
+
+which PostgreSQL refuses. Any plugin reading any session variable in upper case got a failed statement
+where it should have got null. That has nothing to do with the three tests and would have been worth
+fixing on its own.
+
+**And NULL was the wrong answer anyway.** MariaDB with no modes set answers an empty string and
+`@@SESSION.sql_mode IS NULL` is false. NULL is a third answer neither engine gives, and a caller doing
+`explode( ',', $modes )` on it gets a deprecation rather than an empty list — which is exactly how core's
+test reported the problem. `sql_mode` now answers `''`, which is both what MySQL answers for an engine with
+no modes and what is true of this driver.
+
+The refusal itself stands, and re-reading it produced the principle worth keeping. This driver does
+impersonate MySQL in places — `db_version()` says 8.0.0, `has_cap()` claims utf8mb4 — so the question is
+not whether to pretend but when. The line is whether the caller's next decision comes out right: a plugin
+gating on the version gets a feature that works, and a plugin gating on `NO_AUTO_VALUE_ON_ZERO` would skip
+a workaround it still needs. Reporting the modes back passes three tests by giving the second kind of
+answer.

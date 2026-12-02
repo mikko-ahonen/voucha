@@ -241,6 +241,10 @@ in a comment on the PostgreSQL column — `COMMENT ON COLUMN "t"."c" IS 'mysql:t
 DDL and read back by `SHOW FULL COLUMNS`. The loader records the same thing, so a migrated site keeps the
 check a freshly installed one has.
 
+**`@@SESSION.sql_mode` answers an empty string, never NULL.** An engine with no modes set returns `''`.
+A driver that answers NULL gives a third answer neither engine gives, and a caller that does
+`explode( ',', $modes )` on it gets a deprecation rather than an empty list.
+
 **There are no transaction-scoped roles.** MySQL has no way to change the acting role for the duration of
 a transaction and put it back. An isolation design that assumed one would not work, which is why the hook
 policy answers the isolation question instead.
