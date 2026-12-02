@@ -1980,11 +1980,23 @@ this PostgreSQL build lists only `pgcrypto` — PostGIS is not there to install.
 **`admin`, 1 — MariaDB's own.** It reports 14 errors and 23 failures on this host with no driver involved,
 so one of difference is noise.
 
-**`term`, 1 — a transient identifier that converges.** Across the interval where the test runs both engines
-start at 100268 and end at 100325, both perform 57 inserts into `wptests_term_taxonomy`, neither deletes,
-ignores or replaces, and not one statement naming that table differs. Mid-stream MariaDB has allocated
-100300 where we have 100299, and by the end they agree. The net allocation is identical; only the order
-within the test differs.
+**`term`, 1 — an identifier one lower, cause not localised.** What is established: the two statement
+streams across the interval are byte-identical, including the 21 statements spanning the first divergence;
+no insert in the window supplies an identifier explicitly; and the twelfth `term_taxonomy_id` used is
+100300 on MariaDB and 100299 here.
+
+An earlier version of this section claimed the net allocation was identical and the difference transient,
+on the grounds that `auto_increment` read 100268 before and 100325 after on both engines. That claim was
+stronger than the evidence. `auto_increment` is a reported next value, not a count of allocations, and the
+eleven matching identifiers before the divergence are *mentions* — which include reads of an existing row —
+so neither reading proves the two engines allocated the same number of values. The arithmetic the claim
+implies does not hold either: sequential allocation from a common start cannot produce a one-unit
+difference at the twelfth and agreement at the end.
+
+So the honest position is narrower. One identifier differs by one, from identical statements, and the
+capture cannot say where it was lost: every statement that could allocate one is present on both sides and
+reads the same. Localising it further needs an instrument this project does not have — the sequence and the
+AUTO_INCREMENT counter sampled after every statement rather than at test boundaries.
 
 So every reachable test in WordPress core's suite passes. What remains is 24 tests no driver can pass, one
 the baseline fails itself, and one transient identifier. That is the floor, and it is reached.
