@@ -2267,11 +2267,26 @@ PROCEDURE` and `CALL`. MySQL's stored-procedure language is not SQL; translating
 from translating statements, and rewriting just the single-`SELECT` body this test uses would be shaped to
 the test rather than the problem.
 
-**Two are refusals, and they are mine to defend.** Twelve tests reflect on `wpdb`'s private
-`$allow_unsafe_unquoted_parameters`; passing them means reimplementing `prepare()`, a hundred and fifty
-lines of placeholder handling and the most security-sensitive method in `wpdb`. Three ask the session's
-`sql_mode` to read back, and the only honest answer is the set this driver honours, which is none. Both
-could be made to pass. Neither should be.
+**Two are refusals, and they are mine to defend.** Three ask the session's `sql_mode` to read back, and
+the only honest answer is the set this driver honours, which is none.
+
+The other twelve reflect on `wpdb`'s private `$allow_unsafe_unquoted_parameters`. The obvious shortcut —
+declare the property on the subclass so reflection can find it — was tested rather than dismissed:
+
+```
+Base::read() sees:                      'base-default'
+reflection finds it, declaring class =  Child
+after setValue, Base::read() sees:      'base-default'
+```
+
+Reflection does find a child's redeclared property, and the parent's method still reads its own private
+slot, so setting it changes nothing. That trades twelve errors for twelve failures. The two routes that
+would actually work are reimplementing `prepare()` — a hundred and fifty lines of placeholder handling and
+the most security-sensitive method in `wpdb` — or mirroring the value into `wpdb`'s private slot by
+reflection on every call, which puts a reflection lookup in the hottest path in the driver to satisfy a
+test. Both are worse than the failing test.
+
+Both refusals could be reversed. Neither should be.
 
 **Two are not about this driver at all.** One test constructs its own `wpdb`, so nothing here is involved.
 One is in a unit where MariaDB itself reports 37 problems on this host.
