@@ -1729,7 +1729,9 @@ The whole suite on both engines, same harness, 30,482 tests each.
 | after the identity read from the statement | 42 | 124 | 82 |
 | after the catalogue answers and dbDelta | 43 | 87 | 44 |
 | after the escape, invalid-text and REPLACE fixes | 43 | 76 | 33 |
-| the same, with both switches on | 43 | **70** | **27** |
+| the same, with both switches on | 43 | 70 | 27 |
+| after the identity, escape and first-seen fixes | 43 | 76 | 33 |
+| the same, with both switches on | 43 | **69** | **26** |
 
 MariaDB moved from 42 to 43 over the day. That is one test flapping on this host, in `admin`, and it is
 recorded rather than smoothed: the baseline is a measurement too.
@@ -1860,3 +1862,24 @@ The lesson is the one worth keeping from the whole exercise: twice I wrote down 
 close, and twice the reason was that I had named the problem wrongly. "No key to break the tie" and "needs
 state another class leaves" were both descriptions of my own uncertainty dressed as properties of the
 system.
+
+## The end state
+
+With both switches on, four of the 120 units are worse on PostgreSQL than on MariaDB and 100 are no worse.
+The 26 tests between them are now accounted for individually:
+
+| | tests | what they are |
+|---|---|---|
+| `db.php` | 22 | unreachable by any driver |
+| `db` | 2 | a spatial index needing PostGIS, and one charset test |
+| `admin` | 1 | MariaDB reports 14 errors and 23 failures there itself |
+| `term` | 1 | one auto-increment value, characterised above |
+
+Every reachable test in core's suite passes except one, and that one is understood down to a single
+sequence value in a range the suite sets artificially by renumbering. `rest-api`, `canonical`, `query`,
+`post`, `comment`, `option`, `general`, `user`, `fonts`, `customize`, `editor` and `taxonomy` are all at
+parity.
+
+The day's arithmetic: 632 errors and failures to 69, against a baseline that moved 42 to 43. Thirty-one
+faults in this translator and broker, every one of them found by a test suite written before this project
+existed. Five were silent data faults and one of those was a security fault. None produced an error.
