@@ -197,6 +197,12 @@ the sequence is first used and the next value is one past it otherwise.
 **information_schema names its columns in upper case.** A query over it has to keep that case, which is
 why `information_schema` is a separate pass rather than part of the identifier rule.
 
+**The spatial types are binary blobs with functions over them.** `geometry`, `geometrycollection`,
+`point`, `polygon` and the rest are stored as bytes; PostgreSQL has real geometry only with PostGIS, which
+is not in every build. Mapping them to `bytea` makes a schema declaring one work, and recording the
+declared name keeps dbDelta from altering the column. The functions are a different problem and are not
+translated.
+
 **All four TEXT types are one PostgreSQL type, and the length goes with them.** `tinytext` holds 255
 bytes, `longtext` four gigabytes, and both become `text`, which is unbounded. WordPress needs the length:
 it reads it out of `SHOW FULL COLUMNS` and raises its own error before the statement runs, which is how a

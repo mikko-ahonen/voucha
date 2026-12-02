@@ -1971,11 +1971,21 @@ about the mysqli handle — `test_mysqli_flush_sync` needs a stored procedure, `
 `test_get_col_info` call mysqli functions on the connection. Three ask about charsets and collations, where
 `determine_charset()` returns early unless `$this->dbh instanceof mysqli`.
 
-**`db`, 2 — unreachable, and now for stated reasons.** `Tests_DB_Charset::test_strip_invalid_text` fails in
+**`db`, 1 — unreachable, for a stated reason.** `Tests_DB_Charset::test_strip_invalid_text` fails in
 `set_up_before_class`, which constructs its own `wpdb` and calls `db_version()` on it: with no connection
 `wpdb::db_server_info()` calls `mysqli_get_server_info(null)` and throws. This driver is not involved and
-cannot be. `Tests_DB_dbDelta::test_spatial_indices` needs a geometry type, and `pg_available_extensions` on
-this PostgreSQL build lists only `pgcrypto` — PostGIS is not there to install.
+cannot be. `Tests_DB_dbDelta::test_spatial_indices` now passes: it needed the type
+*name*, not PostGIS. MySQL's spatial types are binary blobs with functions over them, so `geometry`,
+`geometrycollection`, `point` and the rest map to `bytea` — what they are on the wire — and the declared
+name is recorded like every other, so `SHOW FULL COLUMNS` reports `geometrycollection` and dbDelta leaves
+the column alone. The `SPATIAL KEY` becomes an ordinary index recording `type:SPATIAL`, which the index
+machinery already did. The functions are not translated: a plugin doing real geometry needs PostGIS, and
+this makes its schema work rather than its queries.
+
+That was the third time a test recorded as unable to close turned out to be a problem I had named wrongly.
+The first was the DISTINCT with no ORDER BY, called a tie when it was a position. The second was this
+test's neighbour in the term unit, called state another class leaves. Each time the phrase that stopped the
+work was a description of my own uncertainty.
 
 **`admin`, 1 — MariaDB's own.** It reports 14 errors and 23 failures on this host with no driver involved,
 so one of difference is noise.

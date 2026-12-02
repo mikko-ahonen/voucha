@@ -1832,6 +1832,17 @@ class Bed_PG_Translator {
         'float' => 'real', 'tinyblob' => 'bytea', 'blob' => 'bytea', 'mediumblob' => 'bytea',
         'longblob' => 'bytea', 'binary' => 'bytea', 'varbinary' => 'bytea', 'json' => 'jsonb',
         'enum' => 'text', 'set' => 'text', 'year' => 'smallint', 'bit' => 'bit',
+        // MySQL's spatial types are binary blobs with functions over them, and PostgreSQL has them only
+        // with PostGIS, which is not in every build -- pg_available_extensions on this one lists pgcrypto
+        // and nothing else. Mapped to bytea, which is what they are on the wire, so a CREATE TABLE
+        // declaring one succeeds and the column round-trips. The declared name is recorded like every
+        // other, so SHOW FULL COLUMNS reports "geometrycollection" and dbDelta leaves the column alone.
+        //
+        // The functions are a different matter and are not translated: a plugin doing real geometry needs
+        // PostGIS and this makes its schema work, not its queries. Core's own use is the dbDelta test.
+        'geometry' => 'bytea', 'geometrycollection' => 'bytea', 'geomcollection' => 'bytea',
+        'point' => 'bytea', 'linestring' => 'bytea', 'polygon' => 'bytea',
+        'multipoint' => 'bytea', 'multilinestring' => 'bytea', 'multipolygon' => 'bytea',
     ];
 
     /**
