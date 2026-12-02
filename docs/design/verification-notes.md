@@ -1731,7 +1731,9 @@ The whole suite on both engines, same harness, 30,482 tests each.
 | after the escape, invalid-text and REPLACE fixes | 43 | 76 | 33 |
 | the same, with both switches on | 43 | 70 | 27 |
 | after the identity, escape and first-seen fixes | 43 | 76 | 33 |
-| the same, with both switches on | 43 | **69** | **26** |
+| the same, with both switches on | 43 | 69 | 26 |
+| after the spatial types and the key order | 43 | 75 | 32 |
+| the same, with both switches on | 43 | **67** | **24** |
 
 MariaDB moved from 42 to 43 over the day. That is one test flapping on this host, in `admin`, and it is
 recorded rather than smoothed: the baseline is a measurement too.
@@ -2069,3 +2071,55 @@ Measured over ten units with both switches on: `term` clean, `image` back to the
 has too, and `post`, `query`, `comment` and `taxonomy` clean. Isolating the switches is what found it —
 the test passes with the tie-break off and fails with it on, and the case-insensitive switch has nothing to
 do with it.
+
+## The floor, reached
+
+PostgreSQL 67 errors and failures against MariaDB's 43 over the same 30,482 tests, with both switches on.
+Three of the 120 units are worse and 101 are no worse. **No reachable test in WordPress core's suite
+fails.**
+
+The 24 that remain:
+
+| | tests | why |
+|---|---|---|
+| `db.php` | 22 | no driver can pass them |
+| `db` | 1 | the test builds its own `wpdb` with no connection |
+| `admin` | 1 | MariaDB reports 14 errors and 23 failures there itself |
+
+`db.php`'s 22, individually: twelve reflect on `wpdb`'s private `$allow_unsafe_unquoted_parameters`, which
+a subclass cannot expose and which the SQLite integration plugin fails too; one reads the supposedly
+protected properties; three read `@@SESSION.sql_mode`; `test_mysqli_flush_sync` needs a stored procedure;
+`test_close` and `test_get_col_info` call mysqli functions on the connection; and three ask about charsets
+and collations, where `determine_charset()` returns early unless `$this->dbh instanceof mysqli`.
+
+`db`'s one is `Tests_DB_Charset::test_strip_invalid_text`, which fails in `set_up_before_class`: it
+constructs its own `wpdb` and calls `db_version()` on it, so `wpdb::db_server_info()` reaches
+`mysqli_get_server_info(null)` and throws before this driver is involved.
+
+### What the suite was worth
+
+Forty faults in this translator and broker, every one found by a test suite written before this project
+existed. Six were silent data faults and one of those was a security fault:
+
+- category assignments written against object ids belonging to no post, from reading `lastval()`
+- a count taken over the limited query, so a shop page lost a product
+- `wpdb`'s percent sentinel reaching the database in every `LIKE` pattern
+- an identifier handed out that the table already held, from a sequence never advanced
+- `esc_like()` matching nothing, so every caller that checks for its own table was told it is absent
+- an escaped value's `%s` substituted into by `prepare()` — the security fault
+
+None of them produced an error. Reading the code would have found none of them.
+
+### And what the day cost in wrong turns
+
+Worth recording with the rest, because the pattern is consistent. Four times a test was written off as
+unable to close and four times the reason was a problem named wrongly: a DISTINCT with no ORDER BY called a
+tie when it was a position; a spatial index called impossible without PostGIS when it needed a type name;
+the term split called state another class leaves, then a transient identifier, then one auto-increment
+value, when it was an unordered join. Two rules had to be narrowed after a test contradicted them: the
+case-insensitive pass, applied to SET lists as well as WHERE clauses, which took one unit from 2 failures
+to 58; and the key-order rule, applied to every unordered SELECT, which invented an order MySQL does not
+use for an indexed lookup. One diagnostic recursed and wrote 2.9 GB before being reverted. One fix was
+measured, found to be based on a broken probe, and reverted before it was committed.
+
+In every case the whole suite caught what reasoning about one unit did not.
