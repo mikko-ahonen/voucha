@@ -2123,3 +2123,47 @@ use for an indexed lookup. One diagnostic recursed and wrote 2.9 GB before being
 measured, found to be based on a broken probe, and reverted before it was committed.
 
 In every case the whole suite caught what reasoning about one unit did not.
+
+## Four of db.php's 22 were not unreachable after all
+
+Pushed to look again rather than reclassify, four of the twenty-two closed, and the exercise sharpened
+what the rest are.
+
+**`has_cap('identifier_placeholders')`** was simply missing from the list. It is `prepare()`'s `%i`, which
+needs nothing of the database beyond quoting an identifier, and this driver does that — so WordPress was
+being told to avoid a feature that works.
+
+**`determine_charset()`** returns its arguments untouched unless `$this->dbh instanceof mysqli`, so on this
+driver the utf8-to-utf8mb4 upgrade never happened: a site configured for utf8 stayed there and every table
+announced a charset WordPress decided against years ago. The logic is wpdb's, applied where wpdb declines
+to. The first attempt dropped wpdb's disconnected guard and broke
+`test_charset_not_determined_when_disconnected`, which is a separate test for exactly that, so the guard
+is back.
+
+**`close()`** answered true whether or not there was a connection to close. Reporting that truthfully broke
+every test after it in the process, because this driver had no reconnection — and that was the real
+finding. wpdb survives the same test through `check_connection()`, which reconnects on the next statement.
+So the driver reconnects now, and the interesting part is where it must not: inside a span the writes were
+on the connection that went, and continuing against a fresh one would let a request report success for
+work the database never kept. The span is failed instead, which is what `withdrawn()` already classified a
+lost connection as.
+
+### Three that are a choice, not an impossibility
+
+The three `sql_mode` tests round-trip modes through `set_sql_mode()` and `SELECT @@SESSION.sql_mode`.
+Holding the value and answering the read makes all three pass, and it was implemented and then reverted:
+this driver does not enforce the modes. It behaves as MySQL's non-strict mode throughout — that is what
+every other rule here reproduces — and answering `NO_AUTO_VALUE_ON_ZERO` while not honouring it tells the
+caller something untrue about the database. wpdb strips the modes that matter most before setting them
+anyway.
+
+That is a judgement and not a limit, and it is the user's to overrule: the code to make those three pass
+is three lines and is described here.
+
+### What is left in db.php, exactly
+
+Eighteen. Fifteen cannot pass against any driver that is not mysqli: twelve reflect on `wpdb`'s private
+`$allow_unsafe_unquoted_parameters`, which a subclass cannot expose and which the SQLite integration
+plugin fails too; one reads the supposedly protected properties; `test_mysqli_flush_sync` needs a stored
+procedure; `test_get_col_info` calls `mysqli_num_fields()` on the connection. Three are the `sql_mode`
+choice above.

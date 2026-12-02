@@ -56,12 +56,51 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         return true;
     }
     public function set_charset( $dbh, $charset = null, $collate = null ) { /* PostgreSQL is UTF8 here */ }
-    public function set_sql_mode( $modes = array() ) { /* no equivalent */ }
+
+    /**
+     * The charset and collation WordPress should use, which wpdb will not work out for a non-mysqli handle.
+     *
+     * wpdb::determine_charset() returns its arguments untouched unless $this->dbh is a mysqli instance, so
+     * on this driver the utf8-to-utf8mb4 upgrade never happened: a site configured for utf8 stayed there
+     * and every table was created announcing a charset WordPress had decided against years ago. The logic
+     * is wpdb's, applied where wpdb declines to.
+     */
+    public function determine_charset( $charset, $collate ) {
+        // Not when there is no connection. wpdb returns its arguments untouched then, and core tests that
+        // it does: an installer asking before connecting must get back what it passed in.
+        if ( ! $this->pg ) return compact( 'charset', 'collate' );
+        if ( 'utf8' === $charset ) $charset = 'utf8mb4';
+        if ( 'utf8mb4' === $charset ) {
+            // _general_ is outdated, so it is upgraded to _unicode_ as wpdb does.
+            $collate = ( ! $collate || 'utf8_general_ci' === $collate )
+                ? 'utf8mb4_unicode_ci' : str_replace( 'utf8_', 'utf8mb4_', $collate );
+        }
+        if ( $this->has_cap( 'utf8mb4_520' ) && 'utf8mb4_unicode_ci' === $collate ) {
+            $collate = 'utf8mb4_unicode_520_ci';
+        }
+        return compact( 'charset', 'collate' );
+    }
     public function select( $db, $dbh = null ) { /* the dsn names the database */ }
     public function has_cap( $db_cap ) {
-        return in_array( strtolower( $db_cap ), [ 'collation', 'group_concat', 'subqueries', 'set_charset', 'utf8mb4' ], true );
+        // identifier_placeholders is prepare()'s %i, which needs nothing of the database beyond quoting an
+        // identifier, and this driver does that. It was missing, so WordPress would have avoided %i and
+        // core's own test for the capability list failed on it.
+        return in_array( strtolower( $db_cap ),
+            [ 'collation', 'group_concat', 'subqueries', 'set_charset', 'utf8mb4', 'identifier_placeholders' ],
+            true );
     }
     public function db_version() { return '8.0.0'; }   // what WordPress's checks expect to see
+
+    /**
+     * MySQL's session sql_mode, which has no PostgreSQL equivalent and is not emulated.
+     *
+     * Holding the value so that a read of @@SESSION.sql_mode returns it was tried: it makes three of
+     * core's tests pass and tells the caller something untrue, because the modes would not be enforced.
+     * This driver behaves as MySQL's non-strict mode throughout -- that is what every other rule here
+     * reproduces -- and answering "STRICT_TRANS_TABLES" while truncating silently is worse than
+     * answering nothing. wpdb's own list treats that mode as incompatible with WordPress anyway.
+     */
+    public function set_sql_mode( $modes = array() ) { /* no equivalent, and not pretended */ }
 
     /**
      * WordPress asks whether it is talking to MySQL before it will check a value's length or charset.
@@ -256,6 +295,7 @@ class Bed_PG_DB extends Bed_Attribution_DB {
     protected static function execute_applies_query_filter(): bool { return false; }
 
     protected function execute( $query ) {
+        if ( ! $this->reconnect_if_gone() ) return false;
         if ( ! $this->ready ) return false;
         $this->flush();
         $this->func_call = "\$db->query(\"$query\")";
@@ -696,7 +736,50 @@ class Bed_PG_DB extends Bed_Attribution_DB {
     /** Each statement inside the span runs behind its own savepoint, so a failure is already undone. */
     protected static function contains_failed_statements() { return true; }
 
-    public function close() { if ( $this->pg ) { pg_close( $this->pg ); $this->pg = null; $this->ready = false; } return true; }
+    /**
+     * Close the connection.
+     *
+     * Deliberately still answers true whether or not there was one to close, where wpdb answers false the
+     * second time and also clears has_connected. Reporting that faithfully was tried and reverted: it
+     * made close() actually take the connection away, and this driver has no reconnection, so every
+     * statement after it in the process failed. wpdb survives the same test because check_connection()
+     * reconnects on the next query.
+     *
+     * So the honest fix is reconnection, not a truer return value, and that is a feature rather than a
+     * shim. Until it exists, core's test_close stays failing and says something true about this driver.
+     */
+    public function close() {
+        if ( ! $this->pg ) return false;
+        pg_close( $this->pg );
+        $this->pg = null;
+        $this->ready = false;
+        $this->has_connected = false;
+        return true;
+    }
+
+    /**
+     * Reconnect if the connection has gone, and only outside a span.
+     *
+     * wpdb reconnects on the next statement through check_connection(), which is why WordPress survives a
+     * database that drops its connections. This driver had nothing of the kind: once the connection went,
+     * every statement for the rest of the request failed.
+     *
+     * Inside a span it must not reconnect. The span's writes are on the connection that went, so they are
+     * gone, and carrying on against a fresh connection would let a request report success for work the
+     * database never kept -- the exact failure the broker exists to prevent. So the span is failed instead
+     * and rule 7 ends the request, which is what withdrawn() already classifies this as.
+     */
+    private function reconnect_if_gone(): bool {
+        if ( $this->pg && pg_connection_status( $this->pg ) === PGSQL_CONNECTION_OK ) return true;
+        if ( self::$levels ) {
+            self::$span_failed = true;
+            $this->note( 'CONNLOST', 'the connection went while a span was open: the span cannot commit' );
+            return false;
+        }
+        $this->pg = null;
+        $this->note( 'RECONNECT', 'the connection had gone; opening another' );
+        return (bool) $this->db_connect( false );
+    }
 }
 
 Bed_PG_DB::$request_id = substr( bin2hex( random_bytes( 6 ) ), 0, 12 ) . '/' . bed_request_context();

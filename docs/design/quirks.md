@@ -253,6 +253,16 @@ quote, double quote and Control-Z. A double quote needs no escaping inside a sin
 MySQL escapes it anyway. That does not change what is stored, but it changes `prepare()`'s output, which
 core's tests compare and a plugin filtering the query reads.
 
+**`wpdb` reconnects on the next statement after the connection goes.** `check_connection()` is why
+WordPress survives a database that drops connections. A driver without it fails every statement for the
+rest of the request. Reconnecting is only safe outside a transaction, though: the writes were on the
+connection that went, so a span must be failed rather than continued on a fresh one.
+
+**`wpdb::determine_charset()` gives up unless the handle is a mysqli instance.** So the utf8-to-utf8mb4
+upgrade never happens on another driver, and a site configured for utf8 stays there. The logic has to be
+applied where wpdb declines to — and the disconnected case still has to return its arguments untouched,
+which core tests separately.
+
 **`wpdb::_real_escape` ends with `add_placeholder_escape()`.** The sentinel replaces every literal
 percent sign in an escaped value so that a later `prepare()` cannot read the value's own percent as one of
 its placeholders. An override that drops it lets an escaped value carrying `%s` be substituted into:
