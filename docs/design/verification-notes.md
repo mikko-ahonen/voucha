@@ -2210,7 +2210,7 @@ shaped to the test rather than to the problem.
 
 ## Where core's suite finished
 
-PostgreSQL 63 errors and failures against MariaDB's 43 over the same 30,482 tests, **in the default
+PostgreSQL 61 errors and failures against MariaDB's 43 over the same 30,482 tests, **in the default
 configuration**.
 Three of the 120 units are worse; 101 are no worse. From 632 and a gap of 590 at the start.
 
@@ -2218,10 +2218,16 @@ The 20 that remain, each named:
 
 | | tests | kind |
 |---|---|---|
-| `db.php` | 15 | cannot pass against a driver that is not mysqli |
-| `db.php` | 3 | cannot pass without reporting something false |
+| `db.php` | 12 | a refusal: passing them means reimplementing `prepare()` |
+| `db.php` | 3 | cannot be answered truthfully |
+| `db.php` | 1 | needs MySQL's stored-procedure language, which is not SQL |
 | `db` | 1 | the test builds its own `wpdb`, so this driver is never reached |
 | `admin` | 1 | MariaDB reports 14 errors and 23 failures there itself |
+
+The `db` one was checked rather than inferred this time: `Tests_DB_Charset::set_up_before_class()` does
+`self::$_wpdb = new WpdbExposedMethodsForTesting()`, which extends `wpdb` and not this driver, so
+`db_version()` reaches `wpdb::db_server_info()` and `mysqli_get_server_info(null)` throws before anything
+here runs.
 
 Forty-four faults in this translator and broker, every one found by a suite written before this project
 existed. Six were silent data faults and one of those was a security fault. None produced an error.
@@ -2250,3 +2256,29 @@ not. Across all 120 units they close eight tests and regress none.
 They remain switches because the second one's cost is real: `lower(col) = lower(literal)` cannot use an
 ordinary index on `col`, so a site with a large users or options table wants a matching expression index
 beside each one that matters. `BED_PG_TIEBREAK=0` and `BED_PG_CI=0` decline them.
+
+## The three kinds of thing left, which is the useful way to say it
+
+Eighteen tests separate the two engines, and lumping them together as "unreachable" hid the only
+distinction that matters.
+
+**One is an inability.** `test_mysqli_flush_sync` needs `CREATE PROCEDURE ... BEGIN ... END`, `SHOW CREATE
+PROCEDURE` and `CALL`. MySQL's stored-procedure language is not SQL; translating it is a different project
+from translating statements, and rewriting just the single-`SELECT` body this test uses would be shaped to
+the test rather than the problem.
+
+**Two are refusals, and they are mine to defend.** Twelve tests reflect on `wpdb`'s private
+`$allow_unsafe_unquoted_parameters`; passing them means reimplementing `prepare()`, a hundred and fifty
+lines of placeholder handling and the most security-sensitive method in `wpdb`. Three ask the session's
+`sql_mode` to read back, and the only honest answer is the set this driver honours, which is none. Both
+could be made to pass. Neither should be.
+
+**Two are not about this driver at all.** One test constructs its own `wpdb`, so nothing here is involved.
+One is in a unit where MariaDB itself reports 37 problems on this host.
+
+Four times during this work a test was recorded as unable to close and was then closed: a DISTINCT with no
+ORDER BY, called a tie when it was a position; a spatial index, called impossible without PostGIS when it
+needed a type name; two tests in `db.php` classified without being read, one of which never touched mysqli
+at all; and the term split, named three different wrong ways before the capture showed it was an unordered
+join. The lesson is not that everything is closable. It is that "cannot" is a claim about the world and
+deserves the same evidence as any other, and that reading the test beats reasoning about its name.
