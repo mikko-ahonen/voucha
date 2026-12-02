@@ -208,6 +208,17 @@ the collation that would fix the one breaks the other.
 `test_like_query` fails on ten of its data sets for this reason, and the difference is stated rather than
 closed.
 
+**A string literal is an acceptable column alias.** `SELECT TABLE_NAME AS 'table'` is MySQL, and it is
+core's own SQL in `WP_Site_Health::should_suggest_persistent_object_cache()`. PostgreSQL answers "syntax
+error at or near 'table'", so the whole statement fails, the caller reads an empty array by table name, and
+the Site Health page breaks on a key it was sure would be there. The lexer says it is a string; the emitter
+writes it as an identifier.
+
+**`information_schema.TABLES.TABLE_ROWS` is an estimate but never negative.** PostgreSQL's `reltuples` is
+`-1` for a table it has never analysed, meaning unknown, and WordPress compares the value against a
+threshold — so `-1` answered "fewer than a thousand rows" for every table on a fresh database. Unknown
+becomes 0, which is what MySQL reports for an empty table.
+
 **`information_schema.TABLES` carries the next AUTO_INCREMENT value.** WordPress reads it to find out
 what the next user's id will be before that user exists — `count_user_posts()` is tested on exactly that.
 PostgreSQL keeps the number in the sequence behind the identity column, where `last_value` is NULL until
