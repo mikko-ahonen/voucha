@@ -40,6 +40,20 @@ done
 [ -d "$W" ] || { echo "the develop checkout is missing: see wp/suites/README.md" >&2; exit 1; }
 export PATH=$S/bin:$PATH
 mkdir -p $LOGS
+# The suite's attachment tests upload files and delete them again, and a file left behind by an
+# interrupted run makes a later one fail with "trying to delete a file that doesn't exist" -- five of
+# core's post tests, on whichever engine happened to run second. 392 MB of leftovers once looked like a
+# translation regression. The directory is the suite's to fill, so it starts empty.
+rm -rf $W/src/wp-content/uploads/* 2>/dev/null
+
+# The code this run measures, copied aside before the first unit. The drop-in loads the translator live,
+# so an edit made while a run is in flight otherwise splits the measurement between two translators --
+# which happened, and the first units of that run were not comparable with the rest. The snapshot is also
+# the evidence: the log directory now holds exactly the code that produced it.
+SNAP=$LOGS/code
+mkdir -p $SNAP
+cp /src/wp/s1/class-bed-pg-translator.php /src/wp/s3/db-pg.php /src/wp/e2/class-bed-attribution-db.php $SNAP/
+export BED_PG_TRANSLATOR=$SNAP/class-bed-pg-translator.php
 
 # The units are the entries under tests/phpunit/tests: a directory runs in one process with one install,
 # which is what makes running all of core affordable. A file that sits at the top level is its own unit.
@@ -98,8 +112,8 @@ run_one() {   # $1 = engine, $2 = "dir:path" or "file:path"
     # an hour: post and comment reported zero tests and looked like a parity I had not earned.
     $B/php-bulk/php /src/wp/bed/pgsql.php -d postgres "DROP DATABASE IF EXISTS $PGDB" > /dev/null 2>&1
     $B/php-bulk/php /src/wp/bed/pgsql.php -d postgres "CREATE DATABASE $PGDB" > /dev/null 2>&1
-    cp /src/wp/s3/db-pg.php $W/src/wp-content/db.php
-    cp /src/wp/e2/class-bed-attribution-db.php $W/src/wp-content/
+    cp $SNAP/db-pg.php $W/src/wp-content/db.php
+    cp $SNAP/class-bed-attribution-db.php $W/src/wp-content/
     timeout $TIMEOUT env BED_PG=1 BED_PG_DSN="host=127.0.0.1 port=5433 dbname=$PGDB user=postgres" \
       BED_PG_SCHEMA=$S/wptests-schema.json BED_SDI=$B/sqlite-di/sqlite-database-integration \
       BED_PG_LOG=$LOGS/$engine-$tag.pgerr \
