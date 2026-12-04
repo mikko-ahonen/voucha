@@ -2525,3 +2525,364 @@ to need would be shaped to the test and would serve nothing else.
 With this, all fourteen remaining differences rest on a measurement or an experiment rather than a
 judgement call: twelve on `wpdb::__set()`'s sealed-property list, one on this, and one on a test that
 builds its own `wpdb`.
+
+## WooCommerce's own suite, which had never been run
+
+Core's suite was never the whole oracle. WooCommerce is the plugin the broker was built around, and its
+suite — 1,222 test files — had never been run against either engine here. What follows is the method and
+then the measurement.
+
+### Getting it to start
+
+Three build steps stand between a git checkout and a running suite, and each one fails with an error that
+names something else:
+
+- `composer install --no-plugins` is not enough. The Jetpack autoloader is a Composer *plugin*, and it is
+  what writes `vendor/autoload_packages.php`. Without that file WooCommerce logs "your installation is
+  incomplete" and then dies on `Call to undefined function wc_maybe_define_constant()` — a message about a
+  function, caused by a missing autoloader. `composer.json` already allows the four plugins it needs.
+- `includes/react-admin/feature-config.php` is generated from `client/admin/config/core.json` by
+  `bin/generate-feature-config.php`. Without it the bootstrap dies inside `FeaturePlugin->init()`.
+- The bootstrap takes core's suite from `WP_TESTS_DIR`, defaulting to `sys_get_temp_dir()`.
+
+`wp/suites/run-woo.sh` does all three and refuses to start when one is missing, which is the only way a
+build step gets remembered.
+
+### The unit decomposition, and why it is not per file
+
+57 units: the 42 directories under `tests/legacy/unit-tests`, the ten directories and two files under
+`tests/php/src`, and `tests/php/includes`, `templates` and `framework`. `tests/php/includes` is one unit
+rather than 240 because its files sit at the top level and every process pays for a full WordPress
+install and then a full WooCommerce install before it runs anything. `tests/php/helpers` is left out
+because `phpunit.xml` excludes it from the suite and an explicit path argument does not honour that.
+
+A directory needs `--test-suffix .php`, the same trap core's suite set: WooCommerce names its files
+`class-wc-*-test.php` and PHPUnit looks for `*Test.php`.
+
+### A schema map per database, which was not obvious
+
+The translator reads its `ON DUPLICATE KEY` conflict targets from a dump of the database's unique indexes.
+WooCommerce keeps its own 40-odd tables, so with core's map `REPLACE INTO wc_product_meta_lookup` had no
+conflict target and the statement reached PostgreSQL still in MySQL. `wp/s1/dump-schema.py` has to be run
+against a database where WooCommerce is already installed. This is a property of the approach worth
+stating plainly: the translator's type and key knowledge is per database, and a map of the wrong database
+leaves statements untranslated rather than wrong — which is the right failure, but still a failure.
+
+### The regression check that is not a test suite
+
+Eight translator changes came out of the first WooCommerce run. Before any of them went in, all 56,089
+statements of the bed's recorded traffic — 32 plugins doing ordinary work, `tmp/wpbed/run/capture-e2b.log`
+— were translated by both the old translator and the new one and the outputs set-diffed.
+
+It found a fault the suite would have found later and more expensively. The new "INSERT without INTO" rule
+let its modifier group backtrack, so `INSERT IGNORE INTO wp_mailpoet_subscribers` matched with no
+modifiers consumed and became `INSERT INTO IGNORE INTO ...`. 48 statements of the bed's traffic are that
+shape. The group is atomic now.
+
+After that, 128 of 56,089 statements differ and every one of them is the trailing semicolon below —
+including a `;;` the DDL batch had been emitting all along. Nothing else moved.
+
+This is cheap and worth keeping: a corpus of real statements, translated twice, diffed as sets. It proves
+no collateral damage on traffic that exists, and says nothing about traffic that does not — the corpus has
+no `FOR UPDATE`-with-aggregate and no CASE-used-as-a-condition, because those are WooCommerce paths the
+bed never walked.
+
+### What the first WooCommerce run found, and the direction each fault failed in
+
+Two of the faults are worth separating by direction, because "it failed" is not the same claim as "it did
+the wrong thing quietly".
+
+**The rate limiter failed open.** WooCommerce's QR-login rate limiter carries its verdict out of an upsert
+in MySQL's session value -- `LAST_INSERT_ID(0)` when the limit is reached -- and reads it back with
+`SELECT LAST_INSERT_ID() > 0`. `LAST_INSERT_ID` did not exist in the translation, so the upsert failed
+outright, and a failed upsert leaves the read answering zero for a reason that has nothing to do with the
+limit. The limiter stopped limiting. Nothing said so: it appeared as 169 lines of "function
+last_insert_id(bigint) does not exist" in a log and no test named it.
+
+**The overselling guard failed closed.** `ReserveStock` decides in one statement whether a product has
+enough stock left after existing reservations, and reserves it in the same statement. Three separate
+faults met in that statement: an aggregate under `FOR UPDATE`, a second aggregate under `FOR SHARE` on the
+nullable side of an outer join, and a `COALESCE` over a text column and an integer. It failed, and
+WooCommerce reads a failure as "not enough stock", so checkout refused orders for products that had the
+stock. That is the safer direction to fail in, and it is still wrong.
+
+Both now run. The guard was checked for behaviour and not only for syntax: with stock 9 and nothing
+reserved, a reservation of 9 succeeds; a second reservation of 9 against the same product is refused.
+
+### A trap in reading the logs, worth writing down
+
+The runner reuses one log directory, and a unit's log is only replaced when that unit runs again. So
+part-way through a second run the directory holds run 2's logs for the units already done and **run 1's
+for the units still ahead**. I read `tests/php/src/Gateways` that way and found 228 statements failing on
+a fault that had already been fixed, which is a false alarm of exactly the kind that costs an hour.
+
+Check the modification time against the run's start before believing a log. Run 2 started at 01:45; a log
+older than that belongs to run 1. The results table does not have this problem -- a filtered run appends
+and a full run truncates -- but the logs are the evidence and the evidence has to be dated.
+
+### The measurements, in order
+
+Three runs of WooCommerce's suite, each against both engines, 57 units per run.
+
+| | tests (MariaDB / PostgreSQL) | extra errors+failures on PostgreSQL |
+|---|---|---|
+| baseline, before any fix | 11,167 / 6,610 | 563 |
+| after nine fixes | 18,335 / 18,335 | 425 |
+| …of which the two newly-running units | | 186 |
+| after nine fixes, on the 55 units measured both times | | **239** |
+
+The test counts are part of the result. The baseline could not run `tests/php/src/Internal` on either
+engine -- one test file's base class is declared where nothing requires it -- and could not finish
+`tests/php/includes` on PostgreSQL inside 900 seconds. Both are harness faults rather than translation
+faults, and fixing them added 11,725 tests to the PostgreSQL side. A comparison of the two totals alone
+would read as a smaller improvement than the per-unit comparison shows, which is why both are given.
+
+Twelve units went from differing to identical: admin, attributes, coupon, customer, discounts, exporter,
+order-items, privacy, shipping, tax, templates, totals -- and `src/Database` (14 to 0), `src/Gateways`
+(14 to 0) and `UnitTestCaseTearDownTest`. `rest-api` went 64 to 2 and `Blocks` 89 to 8.
+
+### Core's suite, as the gate on all of it
+
+Seventeen of the twenty-six fixes touch rules that core's suite already measures -- `tables_of` decides
+which column types every cast rule can see, and the GROUP BY repair runs on core's statements constantly
+-- so core's suite was re-run before the WooCommerce numbers were believed.
+
+**PostgreSQL: 57 errors and failures over 30,482 tests, unchanged.** The same two units differ by the same
+amounts (`db.php` +13, `db` +1), and 102 of 120 are no worse. MariaDB moved from 43 to 45, which is a
+MariaDB-side change that PostgreSQL shares, so the difference between the engines is where it was.
+
+That is the claim worth making about these fixes: they repaired 26 faults WooCommerce's suite found, and
+cost nothing measurable on the suite that had already been brought to parity.
+
+### Run three, and a regression that is worth more than the number
+
+Twenty-six fixes in, over the same 57 units and 18,335 tests on each engine:
+
+| | units differing | extra on PostgreSQL, all 57 | extra on the 55 units measured all three times |
+|---|---|---|---|
+| baseline | 27 | 563 | 563 |
+| nine fixes | 14 | 425 | 239 |
+| twenty-six fixes | 9 | 354 | **152** |
+
+48 of 57 units are at exact parity: the same test count, the same assertion count, and no difference in
+errors or failures. What remains is `src/Internal` 119, `src/Admin` 90, `php/includes` 83,
+`woocommerce-admin` 47, `Blocks` 7, and four units with three or fewer.
+
+`src/Internal` is the one that went the wrong way: 78 to 119. Its failing *statements* fell from 1,086 to
+166, so the fixes did what they were for -- and 41 more tests failed anyway.
+
+The trigger is the `SET TRANSACTION` fix. WooCommerce's migration controller reads:
+
+    if ( ! $this->db_query( "SET TRANSACTION ISOLATION LEVEL $level", true ) ) {
+        return null;
+    }
+    return $this->db_query( 'START TRANSACTION' ) ? true : null;
+
+While that statement failed, no transaction was ever started. Once it succeeded, `START TRANSACTION`
+followed -- 221 failures in this unit became zero, and a code path that had never run on PostgreSQL began
+running. That is the category: **a translation fix can uncover behaviour rather than only repair it**, and
+the uncovered behaviour is not covered by the thing that was fixed.
+
+Two explanations were measured and both were wrong, which is why they are written down rather than
+asserted. A nested `START TRANSACTION` on PostgreSQL is accepted and ignored, and the plugin's `COMMIT`
+then commits the suite's wrapping transaction: measured, and both rows survive a teardown `ROLLBACK` that
+should have removed one. But MariaDB does exactly the same -- measured, same result -- so the leak is not
+the difference. And it is not the driver's savepoint machinery: there is no SPFAIL or SPLOST note in the
+log. The bisect is the answer, not another story.
+
+Also measured: none of the 42 new failures fails on MariaDB, and MariaDB has no failures at all in the
+three affected classes. So it is ours.
+
+### The regression, run down to its cause
+
+The bisect: with the `SET TRANSACTION` fix reverted and the other sixteen in place, `src/Internal` is at
+69 -- better than run 2's 78. With it in, 119. So that one fix costs 50 in that unit, and the other
+sixteen are worth 9 there.
+
+Then the cause, on the `DataStores` subtree alone (377 tests):
+
+| | errors | failures |
+|---|---|---|
+| MariaDB | 0 | 0 |
+| PostgreSQL, the fix alone | 25 | 40 |
+| PostgreSQL, the fix plus the autocommit fix below | 3 | 24 |
+
+Four measurements found it, and two of them killed a theory I believed:
+
+1. **No new failing statement.** Comparing the error classes with and without the fix gives an empty
+   diff -- the 42 tests fail silently. So it is behaviour, not translation.
+2. **The test passes alone.** `test_get_order_count` run on its own passes. So the cause is something an
+   earlier test left behind.
+3. **A nested START TRANSACTION is accepted and ignored by PostgreSQL**, and the plugin's COMMIT then
+   commits the suite's wrapping transaction: measured, and both rows survive a teardown ROLLBACK that
+   should have removed one. *But MariaDB does exactly the same* -- measured, same result -- so this was
+   not the difference, and believing it cost an hour.
+4. **`SET autocommit = 0` was the difference.** MySQL's autocommit-off means a transaction is always open:
+   after any COMMIT the next statement implicitly starts another. Measured on MariaDB: with autocommit
+   off, the row written before the plugin's COMMIT survives and the row written *after* it is rolled back
+   by teardown. PostgreSQL has no such mode, and the translator was turning the statement into
+   `SELECT 1`. So on PostgreSQL every statement after that COMMIT committed itself and leaked into every
+   later test in the file.
+
+`WP_UnitTestCase::start_transaction()` issues `SET autocommit = 0` before every one of core's 30,482
+tests, so this setting had been silently discarded from the beginning. It did no visible harm until a
+plugin committed inside the suite's transaction, which is the shape of fault worth naming: **a setting
+dropped as meaningless is a fault waiting for the one caller that depends on it.**
+
+The driver now honours it -- while autocommit is off, a statement that finds no transaction open gets one
+-- which is what MySQL guarantees. The alternative, leaving the isolation statement failing so the
+migration never opens its transaction, would have fixed the number by keeping two faults.
+
+### Two fixes reverted on evidence, and why that is the result rather than a retreat
+
+**`SET TRANSACTION` is left failing.** PostgreSQL cannot honour it once a query has run in the
+transaction, so reporting the failure is truthful rather than a gap. WooCommerce's migration controller is
+written for exactly that -- *"We suppress errors in transaction isolation level setting because it's not
+supported by all DB engines"* -- and its fallback is to run without a transaction. Making the statement
+succeed walked it into `START TRANSACTION` inside the suite's transaction, which PostgreSQL accepts and
+ignores, and the plugin's COMMIT then closed somebody else's transaction. Measured: `src/Internal` sits at
+69 with the statement failing and 119 with it succeeding.
+
+**Autocommit emulation is removed.** Honouring `SET autocommit = 0` -- a transaction always open, as MySQL
+guarantees -- fixed 38 failures in WooCommerce's `DataStores` subtree and broke 20 in core's `post` unit
+alone, with `admin` +12 and `menu` +2 besides. Measured three ways on core's `post` unit with a clean
+uploads directory: MariaDB 0, PostgreSQL 0 without it, PostgreSQL 20 with it. A change that breaks a suite
+already at parity to gain in another is not an improvement, and the driver carries no trace of it now.
+
+What stays recorded is the finding underneath, which is still true and still a fault waiting for its
+caller: **`SET autocommit = 0` is discarded**, WordPress issues it before all 30,482 of core's tests, and
+nothing depends on it until something commits inside the suite's transaction.
+
+### Three faults in the method, not the code
+
+Each cost real time and each is now designed out in `wp/suites/README.md`.
+
+**A log is only evidence once it is dated.** The runner reuses one log directory and replaces a unit's log
+only when that unit runs again, so part-way through a second run the directory holds the new run's logs
+for finished units and the *old* run's for the units ahead. 228 statements were read as failing on a fault
+already fixed.
+
+**A full run truncates the results table and deletes each log as it reaches it.** Copying the previous
+measurement aside *after* launching saves the new run's first two rows, and `rebuild.py` cannot recover
+the rest because the logs are gone. Copy before launching.
+
+**Killing a wrapper does not kill the script.** A run launched as `bash -c '...; echo done > ...'` records
+the wrapper's pid; killing that leaves `run-core.sh` running. One killed run was still going an hour
+later when the next started, so two suites shared one checkout and two databases and both sets of numbers
+were worthless. Launch the script directly, and check `ps` before launching another.
+
+And one environmental trap: 392 MB of leftover files in `wp-content/uploads` from interrupted runs made
+five of core's attachment tests fail with "trying to delete a file that doesn't exist" -- on whichever
+engine ran second, which reads exactly like a translation regression. Both runners clear the directory now.
+
+### Where WooCommerce's suite finished
+
+Four measurements, 57 units each, 18,335 tests on each engine from the second run onwards.
+
+| unit | baseline | 9 fixes | 26 fixes | final |
+|---|---|---|---|---|
+| `src/Admin` | 187 | 155 | 90 | **90** |
+| `php/includes` | n/a | 108 | 83 | **83** |
+| `src/Internal` | n/a | 78 | 119 | **69** |
+| `woocommerce-admin` | 94 | 50 | 47 | **48** |
+| `Blocks` | 89 | 8 | 7 | **7** |
+| `rest-api` | 64 | 2 | 2 | **2** |
+| `order` | 18 | 3 | 1 | **1** |
+| `product` | 13 | 3 | 0 | **0** |
+| `Database`, `Gateways` | 14, 14 | 0, 0 | 0, 0 | **0, 0** |
+| `templates` | 11 | 0 | 0 | **0** |
+| `cart` | 10 | 2 | 2 | **2** |
+| `checkout` | 9 | 5 | 0 | **0** |
+| `customer` | 6 | 0 | 0 | **0** |
+| `order-items` | 5 | 0 | 0 | **0** |
+| `attributes`, `totals` | 4, 4 | 0, 0 | 0, 0 | **0, 0** |
+| `admin`, `session`, `util` | 3, 3, 3 | 0, 3, 3 | 0, 0, 3 | **0, 0, 3** |
+| nine units of 1 or 2 | 11 | 1 | 1 | **1** |
+| **all 57 units** | **563** | **425** | **354** | **305** |
+| **the 55 run every time** | **563** | **239** | **152** | **153** |
+
+**48 of 57 units are at exact parity** -- the same test count, the same assertion count, and no difference
+in errors or failures. `src/Internal` landed at 69, which is what the bisect predicted before the run was
+made, and the one point between 152 and 153 is `woocommerce-admin` moving 47 to 48 between runs of the
+same code.
+
+Core's suite, measured against the same tree: 120 units, 30,482 tests on each engine, PostgreSQL 56
+against MariaDB 44, the same two units differing by the same amounts, 102 no worse. Unchanged.
+
+Four units hold 290 of the remaining 305, and all four are WooCommerce Analytics and HPOS:
+`src/Admin` 90, `php/includes` 83, `src/Internal` 69, `woocommerce-admin` 48. `Blocks` 7 is near its
+ceiling -- an unbuilt checkout has no block assets and MariaDB fails 438 of those tests itself. The rest is
+`util` 3, `cart` 2, `rest-api` 2 and `order` 1, each already traced to a named cause in this file.
+
+### The repair that declined, and a conclusion of mine that was too broad
+
+`src/Admin` went from 62 extra failures to 6 on one fix, and the way it was found is the point.
+
+Earlier in this work I noticed that the driver logs a statement's *first* attempt as an error before the
+GROUP BY repair retries it, and that `src/Admin` showed 57 successful repairs against 1 failure. I
+concluded that the "must appear in the GROUP BY clause" entries in that log were first attempts the repair
+had then fixed, and stopped counting them as faults. That was true of some statements and I generalised it
+to all of them.
+
+Checking one statement instead of the counts showed the repair was not touching it at all. WooCommerce's
+order statistics query is a dozen SUMs over a whole period with **no GROUP BY**, plus one bare
+`COALESCE(coupons_count, 0)` from a joined derived table. MySQL outside strict mode answers a bare column
+in that select list from some row of the set; PostgreSQL refuses the query. The repair required a GROUP BY
+clause to exist before it would do anything, so it declined, the report came back empty, and the test
+failed on a missing array key three steps from the cause.
+
+The repair now handles the no-grouping case, guarded on the select list actually containing an aggregate --
+without that guard it would wrap an ordinary query's columns in `min()` and turn many rows into one, which
+is the only real risk in this rule. Checked: a plain `SELECT ID, post_title FROM wp_posts` is untouched,
+`COUNT(*)` alone is untouched, and `SUM(total_sales), order_id` becomes `SUM(total_sales), min(order_id)`.
+`DataStoreZeroFillTest` answers `OK (8 tests, 20 assertions)`, the same as MariaDB.
+
+The lesson is about reading logs, and it is the second time this file has had to record it: a count tells
+you how often something happened, not whether the thing you think happened is what happened. The per-unit
+tallies in a `.pgerr` mix three kinds of entry -- a fault, a first attempt that was then repaired, and a
+failure that is the caller's own mechanism -- and only the statement tells you which.
+
+### What a run measures, made impossible to confuse
+
+The drop-in loads the translator live, so editing it during a two-hour run splits the measurement between
+two translators. That happened, after I had written the warning about it in `wp/suites/README.md`. Both
+runners now copy the translator, the driver and the broker into `$LOGS/code/` before the first unit and
+point `BED_PG_TRANSLATOR` at the copy. An edit made mid-run can no longer reach a measurement, and each
+log directory holds exactly the code that produced it.
+
+### A rule disabled by another rule's output
+
+`ci_equality` applies MySQL's case-insensitive comparison from the first **top-level** WHERE onwards. The
+top-level part is not an accident: applied to a whole statement it once turned `SET slug = 'taco'` into
+`SET lower(slug) = lower('taco')`, which PostgreSQL refuses, so 58 of the term unit's tests failed where
+2 had.
+
+But a query whose arms are parenthesised has no WHERE at the top level, so the pass skipped the whole
+statement -- and that includes the statements **this translator writes itself**. `wrap_distinct_order_by`
+rewrites a `SELECT DISTINCT ... ORDER BY` into `SELECT ... FROM (SELECT DISTINCT ... WHERE ...) s`, which
+puts the WHERE one level down. WordPress core's own term queries go through that wrap, so
+`taxonomy IN ('product_type', ...)` was compared case-sensitively where MySQL compares it otherwise. 391
+statements of the bed's recorded traffic.
+
+A SELECT has no SET list to protect, so for one the first WHERE at any depth is a safe start. Core's suite
+is unchanged by the fix.
+
+The general shape is worth keeping in mind: one pass's output can move a statement out of another pass's
+reach, and nothing in the translator notices. A rule that guards itself with "only at the top level" is
+making an assumption about the shape of what reaches it, and the passes above it are free to break that
+assumption.
+
+### The lookup-table cluster, which is not solved
+
+`LookupDataStoreTest` accounts for 23 of the remaining failures and the cause is still unknown. What is
+established:
+
+- it fails in complete isolation -- one test, one assertion, one failure -- so it is not leaked state;
+- every lookup-table statement reaching PostgreSQL is byte-identical to the one MariaDB receives;
+- MariaDB inserts the row for the product under test and PostgreSQL never does;
+- the query that decides -- a UNION of two selects, reading the product's type -- returns one row on both
+  engines.
+
+So the difference is in what that row contains, and the trace records counts rather than values. Finding
+it needs a harness that creates the fixtures and prints the row, which is a different piece of work from
+reading logs. Recorded here rather than guessed at.

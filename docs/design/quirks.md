@@ -249,6 +249,238 @@ A driver that answers NULL gives a third answer neither engine gives, and a call
 a transaction and put it back. An isolation design that assumed one would not work, which is why the hook
 policy answers the isolation question instead.
 
+**`DUAL` is a table that exists so a SELECT can have a WHERE clause.** MySQL requires a FROM clause on a
+SELECT with a WHERE clause, so a statement that computes a row and tests a condition names `DUAL` to
+satisfy the grammar. PostgreSQL has no such table and does not need one: a SELECT with no FROM clause is
+one row. Action Scheduler writes `INSERT INTO ... SELECT ... FROM DUAL WHERE (SELECT NULL FROM DUAL) IS
+NULL`, which is how it inserts an action only if no identical one is pending. On PostgreSQL that was
+"relation dual does not exist", so the insert never happened and the job was never scheduled. Handled by
+`Bed_PG_Translator::from_dual`, which takes the two words out.
+
+**A DELETE can name its table before the FROM clause, and with one name as readily as several.** `DELETE t
+FROM t LEFT JOIN u ON ... WHERE u.id IS NULL` is MySQL's way of deleting the rows of `t` an outer join
+fails to match. PostgreSQL's `USING` does not stand in for it: `USING` joins inwards, so a `USING` rewrite
+of that statement deletes nothing. Both forms become one data-modifying CTE that selects the target rows'
+`ctid`, in `Bed_PG_Translator::multi_delete`. The single-target form was found by WooCommerce's
+`uninstall.php`, which deletes its orphaned rows with five of them.
+
+**MySQL locks the rows an aggregate reads; PostgreSQL will not aggregate and lock in one SELECT.**
+"FOR UPDATE is not allowed with aggregate functions". WooCommerce holds a coupon against its usage limit
+by counting the holds other requests have taken and locking what it counted, in one statement, so two
+checkouts cannot both pass the limit. The count refused, so the insert refused, so the hold was never
+taken and every checkout with a limited coupon failed. The lock moves into a subquery, where PostgreSQL
+allows it and the rows are still locked where they are read: `Bed_PG_Translator::aggregate_for_update`.
+
+**MySQL coerces a text-returning subquery in arithmetic.** `(SELECT meta_value ...) + (SELECT COUNT(...))`
+is "operator does not exist: text + bigint" in PostgreSQL. The same coercion as a text column next to a
+number, one level up, in `Bed_PG_Translator::text_subquery_arithmetic`.
+
+**MySQL has no boolean, so a CASE can return 1 in one branch and an EXISTS in another and be a WHERE
+term.** PostgreSQL refuses twice over: "CASE types boolean and integer cannot be matched", and even
+matched it would not take an integer as a condition. Reading the numbers as what MySQL means by them --
+THEN 1 is true, THEN 0 is false -- makes the whole CASE boolean and a condition.
+`Bed_PG_Translator::case_as_condition`. WooCommerce's Analytics decides whether an order counts towards a
+customer this way; 380 statements of two units are it.
+
+**`IF(cond, a, b)` is a function in MySQL and a CASE in PostgreSQL.** WooCommerce decrements a download
+allowance with it, and WooCommerce's rate limiter nests three of them in one upsert. In FUNCS_SPEC.
+
+**`INTO` is optional after `INSERT`.** Action Scheduler leaves it out, and PostgreSQL answers "syntax
+error at or near" the table name -- so no log of a cancelled action was ever written. The word goes in
+before anything else reads the statement, because every rule for an insert and the driver's `RETURNING`
+look for `INSERT INTO`. Watch the regular expression: letting the modifier group backtrack turns
+`INSERT IGNORE INTO t` into `INSERT INTO IGNORE INTO t`, which is 48 statements of the bed's own traffic.
+
+**MySQL takes a string literal where an identifier belongs, with the AS left out as readily as with it.**
+`round((data_length/1024/1024), 2) 'data'` is WooCommerce's system status report. PostgreSQL answers
+`type "round" does not exist`, because without the AS it reads the literal as a type name applied to the
+expression. The neighbours make it knowable: a literal that follows an expression and precedes a comma or
+the FROM is an alias; one that follows a SELECT or a comma is a value.
+
+**MySQL allows LIMIT on a DELETE.** Action Scheduler trims its log with it and UpdraftPlus clears its
+stale locks with `LIMIT 1000`. PostgreSQL has no such form, so neither happened. Rewritten as a subquery
+that chooses the rows and a delete by `ctid`, in `Bed_PG_Translator::delete_limit`.
+
+**`%x` and `%v` are the ISO week-year and week number**, which `to_char` has exactly as `IYYY` and `IW`.
+Checked against both engines on the 2026 boundaries: `DATE_FORMAT('2026-01-01','%x-%v')` and
+`to_char('2026-01-01'::timestamp,'IYYY-IW')` both answer `2026-01`, and both answer `2026-53` for
+2026-12-31. WooCommerce's Analytics groups by week with these. `%U`, `%u`, `%V` and `%X` are still absent
+on purpose: they number weeks from Sunday or from zero and `to_char` has no template for those.
+
+**MySQL compares a text column to a numeric column by coercing the text.**
+`itemmeta.meta_value = order_tax_lookup.tax_rate_id` is "operator does not exist: text = bigint" in
+PostgreSQL. Not yet handled: the faithful direction is text to number, and MySQL's coercion keeps the
+numeric prefix (`'12abc'` is 12, `'abc'` is 0), so a plain `::numeric` would error where MySQL answers.
+40 statements of the Analytics units.
+
+**MySQL marks a temporary table's DROP as well as its CREATE.** `DROP TEMPORARY TABLE IF EXISTS t` is a
+syntax error in PostgreSQL, which drops a temporary table with a plain `DROP TABLE` -- the name resolves
+to the session's temporary schema first. WooCommerce's installer drops 39 of its tables this way before
+recreating them.
+
+**MySQL drops an index and a primary key through ALTER TABLE.** PostgreSQL does neither that way: an index
+is its own object, dropped by `DROP INDEX` under the name this translator gave it when it created it (the
+table's name then MySQL's, because MySQL's index names are unique per table and PostgreSQL's per schema),
+and a primary key is a constraint dropped by name. The constraint's name is read out of `pg_constraint`
+rather than assumed to be `<table>_pkey`: a table restored from a dump may carry any name, and dropping
+the wrong one leaves two primary keys and an error on the ADD. `Bed_PG_Translator::alter_drop`.
+
+**`information_schema.STATISTICS` is one row per column per index**, and a plugin puts a WHERE clause on
+it where it would otherwise read `SHOW INDEX`. WooCommerce's installer counts the columns of a table's
+PRIMARY index to decide whether to re-key it. With no such view the count came back as a *failed
+statement*, which reads as "fewer than two", so the installer re-keyed two lookup tables on every install
+-- and the ALTER was then blamed on whichever test happened to be running, through the suite's
+DDL-in-transaction guard. The impersonation answers 2 for a two-column primary key and 0 for a table that
+is not there, which is what MariaDB answers.
+
+**`DATABASE()` is the current schema**, because MySQL's schema is its database. In FUNCS_SPEC as
+`current_database()`.
+
+**`LAST_INSERT_ID` is two different things.** `LAST_INSERT_ID()` reads MySQL's session value;
+`LAST_INSERT_ID(expr)` *writes* it and returns expr, which is how a statement carries a flag out to its
+caller. WooCommerce's QR-login rate limiter assigns
+`rate_limit_id = IF(not limited, LAST_INSERT_ID(rate_limit_id), LAST_INSERT_ID(0) + rate_limit_id)` and
+then asks `SELECT LAST_INSERT_ID() > 0` in a separate query, so a zero means "limited". `set_config` is
+the exact PostgreSQL equivalent of the writing form -- it stores a session value and returns its argument
+-- and the reading form is substituted as a literal from the driver, the same arrangement as `@@sql_mode`.
+One difference stays: a PostgreSQL session value is undone by a ROLLBACK where MySQL's survives one.
+
+**`SUBSTRING_INDEX(str, delim, count)`** has no PostgreSQL function. It is built from the array of fields,
+and the count's sign decides the direction. Checked against MariaDB on eight cases including a count
+larger than the number of fields, a negative count and zero. The count is a literal in every call
+WordPress and its plugins make, and knowing the sign halves the expression -- which matters, because these
+calls nest: WooCommerce's tax report wraps one in another, and the sign-agnostic form repeated the inner
+expression six times.
+
+**MySQL rounds a decimal written into an integer column.** `'4.000000'` into an `int(11)` stores 4;
+`'4.5'` stores 5 and `'-4.5'` stores -5. PostgreSQL answers `invalid input syntax for type bigint:
+"4.000000"` and loses the row. PHP's `round()` is the same rule -- half away from zero -- where `sprintf`'s
+`%.0F` is not, so the rounding is done by `round()` and `sprintf` only formats the result. WooCommerce
+keeps a product's total sales as a PHP float and writes it into a bigint column; 150 statements of one
+unit.
+
+**MySQL's MIN and MAX over a text column are lexicographic, and COALESCE will mix that with a number.**
+`COALESCE(MAX(meta_value), 0)` is "COALESCE types text and integer cannot be matched" in PostgreSQL.
+WooCommerce's reserved-stock check -- its guard against overselling -- reads a product's stock out of
+postmeta, where it is text, defaults it with a zero, subtracts the quantity already reserved and compares
+the difference to the quantity wanted. So the text side is coerced rather than the zero quoted: quoting
+would only have moved the failure one operator along. MIN and MAX keep their text semantics and the
+*result* is read as a number, which is the order MySQL does it in.
+
+**A lock on a joined query has to name its table.** PostgreSQL refuses a bare `FOR SHARE` or `FOR UPDATE`
+on the nullable side of an outer join. The reserved-stock check is exactly that shape -- its own rows,
+joined outwards to the orders table only to read a status -- so the lock becomes `FOR SHARE OF
+<its own alias>`, which is also the table whose rows the query is protecting.
+
+**MySQL's tie order under DESC depends on whether there is a LIMIT.** Measured on MariaDB with three
+rows that tie on the sort column and an index on it:
+
+| statement | order returned |
+|---|---|
+| `ORDER BY mo ASC` | 1, 2, 3 |
+| `ORDER BY mo DESC` | 1, 2, 3 |
+| `ORDER BY mo ASC LIMIT 3` | 1, 2, 3 |
+| `ORDER BY mo DESC LIMIT 3` | 3, 2, 1 |
+
+So a DESC sort does not reverse the tie order -- unless a LIMIT turns the sort into a priority queue, and
+then it does. This is a limit of the tie-break rule rather than a fault in it: `order_tiebreak` appends the
+primary key in the last sort term's direction, which matches the DESC-with-LIMIT case and not the one
+without. Nothing in WordPress core's suite distinguishes the two; two of WooCommerce's REST variation
+tests may, and that is not yet measured.
+
+**PostgreSQL's `SET TRANSACTION` must come before any query in the transaction; MySQL's need not.** The
+broker has already opened a span and taken a savepoint by the time a plugin asks, so the statement arrives
+too late: "SET TRANSACTION ISOLATION LEVEL must be called before any query". `SET SESSION CHARACTERISTICS
+AS TRANSACTION ...` may be issued at any time and applies to the transactions that follow, which is also
+what MySQL's unscoped `SET TRANSACTION` means. Verified inside an open transaction for READ COMMITTED and
+SERIALIZABLE alike. WooCommerce's HPOS migration asks for READ UNCOMMITTED before each batch; PostgreSQL
+has no dirty-read level and treats the request as READ COMMITTED, which is the stronger guarantee, so the
+only thing lost is a read MySQL would have let see an uncommitted row. One difference stays: MySQL's
+unscoped form applies to the next transaction only, where SET SESSION CHARACTERISTICS applies to all of
+them until changed.
+
+**MySQL's `TRUE` and `FALSE` are names for 1 and 0, not a type.** So they go wherever an integer goes,
+including into an integer column: WooCommerce's Analytics writes
+`SET returning_customer = CASE WHEN order_id = 121 THEN false ELSE true END` into a smallint. PostgreSQL's
+booleans are a type of their own and cannot be assigned to one. The cast goes at the assignment, where the
+column's declared type says what is wanted. Rewriting every `TRUE` and `FALSE` to 1 and 0 was tried first
+and broke a statement of WordPress's own -- core counts users per role with
+`COUNT(NULLIF(meta_value LIKE '...', FALSE))`, and on PostgreSQL that first argument really is a boolean,
+so the second one has to be. The corpus diff caught it before the suite did.
+
+**A boolean-valued expression inside an aggregate is 1 and 0 to MySQL.** `MAX(x IS NULL)` is an ordinary
+aggregate over numbers there and "function max(boolean) does not exist" in PostgreSQL. WooCommerce's tax
+report asks exactly that to find whether any row in a group is missing its amount. Checked on both
+engines: `MAX(x IS NULL), MIN(x IS NOT NULL), SUM(y > 0)` answers 1, 0, 1 on each. `COUNT` is left alone --
+PostgreSQL's counts any type, and counting a boolean counts the same rows.
+
+**A CASE can be the condition of another CASE.** `CASE WHEN (CASE ... END) THEN ...` is how WooCommerce's
+Analytics decides whether an order counts towards a customer, and the inner CASE mixes integers with an
+`EXISTS`. `WHEN` is a condition's place just as `WHERE` and `AND` are, and leaving it out of that list left
+48 statements of two units failing on "CASE types boolean and integer cannot be matched".
+
+**A multi-table DELETE can write its targets as `alias.*`.** `DELETE n.*, a.* FROM wc_admin_notes n JOIN
+wc_admin_note_actions a ON ...` names the same two tables as `DELETE n, a FROM ...` would.
+
+**Division by zero is NULL in MySQL and an error in PostgreSQL.** Measured on both: `1/0`, `5 DIV 0`,
+`7 % 0` and `SUM(1)/SUM(0)` are all NULL on MariaDB; PostgreSQL raises "division by zero" and loses the
+whole statement. `x / NULLIF(y, 0)` is NULL on PostgreSQL, which is the same answer by the same route.
+
+This is not a corner in a report, where every average is a sum over a count. WooCommerce computes
+`avg_items_per_order` as `SUM(...) / SUM(CASE WHEN parent_id = 0 THEN 1 ELSE 0 END)`, so an interval with
+no orders in it divided by zero, the query died, the report came back empty, and the test failed on a
+missing array key three steps from the cause. WPForms' payments dashboard has it too -- it computes
+percentage deltas as `(a - b) / a * 100`, so a period with no payments loses the dashboard.
+`Bed_PG_Translator::divide_by_zero`.
+
+**MySQL's `BINARY` operator asks for the comparison PostgreSQL makes anyway.** It is how a caller opts out
+of MySQL's case-insensitive collation. PostgreSQL needs no such operator, so the word comes off -- and the
+operand is parenthesised, which is the point: the case-insensitive equality rule matches a bare column
+against a literal, and a parenthesised operand is not that. Without the parentheses this project did the
+opposite of what the statement asked, turning `BINARY meta_value = '...'` into
+`lower(meta_value) = lower('...')`. The untranslated keyword was the only reason that wrong comparison
+never ran.
+
+**MySQL's `GROUP_CONCAT` is `string_agg` with its parts in a different order**: MySQL writes the separator
+inside the call after the word SEPARATOR and defaults it to a comma, PostgreSQL takes it as the second
+argument and insists on one. An ORDER BY inside the call means the same thing in both but goes after the
+separator. Checked on both engines: `GROUP_CONCAT(location_code SEPARATOR ';')` grouped by type answers
+`postcode 99` / `state AB;CD` on each.
+
+**MySQL renames tables with a statement of its own**, and several at once: `RENAME TABLE a TO b, c TO d`.
+PostgreSQL renames one at a time through `ALTER TABLE`.
+
+**A subquery's GROUP BY is not the statement's.** This project found both with `stripos`, so a grouped
+subquery anywhere before the outer ORDER BY counted as the outer query's own grouping and its sort columns
+were aggregated -- which turns a plain SELECT into an aggregate query and makes PostgreSQL refuse the
+select list it had been happy with. WooCommerce's order search is that shape: it sorts by date and id and
+tests three OR'd subqueries, one of which groups by `order_id`. The search returned nothing at all, and 30
+tests across two units asserted on what it returned. Both positions are read at the top level now.
+
+**MySQL answers a bare column in an aggregate select list with no GROUP BY from some row of the set.**
+`SELECT SUM(a), SUM(b), COALESCE(c, 0) FROM ...` with no grouping is WooCommerce's order statistics
+query -- a dozen sums over a period plus one bare column from a joined derived table. PostgreSQL refuses
+it. The repair aggregates the bare column, guarded on the select list containing an aggregate: without
+that guard an ordinary query's columns would be wrapped in `min()` and many rows become one.
+
+**MySQL sorts NULL below every value; PostgreSQL sorts it above.** The defaults differ in both
+directions, measured on three rows with one NULL sort value:
+
+| | MariaDB | PostgreSQL |
+|---|---|---|
+| `ORDER BY v ASC` | A B C (the NULL first) | B C A (the NULL last) |
+| `ORDER BY v DESC` | C B A (the NULL last) | A C B (the NULL first) |
+
+`NULLS FIRST` on an ascending term and `NULLS LAST` on a descending one restores MySQL's order exactly,
+checked against the same rows. Any ordering over a nullable column has this, and WordPress orders by meta
+values constantly: WooCommerce sorts product categories by an `order` meta a category need not have, so a
+category without one came last on PostgreSQL and first on MySQL. A term list in the wrong order is the
+kind of difference a site notices and a test rarely catches.
+
+It is also the broadest rewrite in this translator -- 13,876 of the bed's 56,089 statements -- and most of
+that is a no-op: the volume is the tie-break key and other non-nullable columns, where NULLS FIRST changes
+nothing. Core's 30,482 tests do not notice it. `Bed_PG_Translator::null_ordering`.
+
 ## WordPress core
 
 **`wpdb::prepare` leaves a sentinel in the statement, and `wpdb::query` removes it.** Every literal
@@ -484,6 +716,13 @@ primary key in each group, order by that — and on an append-only table, which 
 the smallest key is the first row inserted. So this is MySQL's answer and not an approximation of it. Under
 `BED_PG_TIEBREAK`, with the rest of the ordering decisions.
 
+**Inside `ON CONFLICT DO UPDATE`, a bare column name is ambiguous.** Both rows are in scope: the stored
+one under the table's name and the proposed one under `EXCLUDED`. MySQL's `ON DUPLICATE KEY UPDATE` reads
+a bare name as the stored row and `VALUES(col)` as the proposed one, so qualifying with the table says
+what MySQL meant. The left of each SET stays bare -- PostgreSQL does not accept a qualified assignment
+target. WooCommerce's rate limiter reads the stored row six times in one SET list; 169 statements of one
+unit are it. `Bed_PG_Translator::qualify_conflict_set`.
+
 ## Plugins
 
 **Elementor runs a bare `CREATE TABLE` that MySQL also errors on.** Twenty-five of the PostgreSQL errors in
@@ -502,6 +741,60 @@ from 12 plugins. contact-form-7 takes 5 class uses from 1. classic-editor and du
 The first measurement of this credited MailPoet with 8,115 calls and Jetpack with 1,931, both false: the
 counter attributed a vendored name to the plugin that declared it and a core-declared name to whichever
 plugin mentioned it. Ownership has to be unique and non-self, and core has to be scanned first.
+
+## WooCommerce, and running its suite
+
+**WooCommerce's suite does not run from a git checkout alone.** Three things have to be built first, and
+each one stops the bootstrap with an error that names something else. `composer install` must run *with*
+its plugins: the Jetpack autoloader writes `vendor/autoload_packages.php`, and without it WooCommerce logs
+"your installation is incomplete" and then dies on `Call to undefined function wc_maybe_define_constant()`.
+`includes/react-admin/feature-config.php` is generated from `client/admin/config/core.json` by
+`bin/generate-feature-config.php`, and without it the bootstrap dies in `FeaturePlugin->init()`. And the
+bootstrap takes core's suite from `WP_TESTS_DIR`, defaulting to `sys_get_temp_dir()`, so it has to be told
+where the develop checkout is. `wp/suites/run-woo.sh` does all three and says so when one is missing.
+
+**WooCommerce's test files are named `class-wc-*-test.php`,** so a directory passed to PHPUnit without
+`--test-suffix .php` reports "No tests executed!" and looks like a unit with nothing in it. The same trap
+as core's suite, for the same reason.
+
+**The core schema map is not enough.** The translator reads its conflict targets for `ON DUPLICATE KEY`
+from a dump of the database's unique indexes. WooCommerce keeps its own tables, so with core's map
+`REPLACE INTO wc_product_meta_lookup` had no conflict target and arrived at PostgreSQL still in MySQL.
+`wp/s1/dump-schema.py` has to be run against a database where WooCommerce is installed; `woo-schema.json`
+is that dump.
+
+**A trailing semicolon inside the statement breaks any rule that appends to it.** WooCommerce writes
+`"UPDATE $wpdb->postmeta SET meta_value = meta_value + 1 WHERE ... post_id = %d;"` — the semicolon is in
+the PHP string. The changed-rows guard wraps the WHERE clause and put its `AND ROW(...)` after the
+semicolon, so the coupon usage count never incremented and `get_usage_count()` stayed 0. Stripped in
+`Bed_PG_Translator::translate` before any rule reads the statement.
+
+**One test file's base class is declared where nothing requires it.**
+`tests/php/src/Internal/StockNotifications/Admin/SettingsControllerTests.php` extends
+`WC_Settings_Unit_Test_Case`, which lives under `tests/php/includes/settings/`. When the whole
+`wc-phpunit-main` suite runs, PHPUnit loads every file under `tests/php` and the class happens to be there
+in time. Running one directory does not, so `tests/php/src/Internal` -- 7,168 tests, the largest unit in
+the suite -- died at load time on both engines with "Class WC_Settings_Unit_Test_Case not found".
+`wp/suites/woo-bootstrap.php` loads the class for it; the accident is upstream's and not ours to fix in
+their tree.
+
+**`tests/php/src/Blocks` fails on MariaDB too** -- 256 errors and 182 failures of 1,874 tests, mostly
+"Undefined array key postId" out of `src/Blocks/BlockTypes/SingleProduct.php`. An unbuilt checkout has no
+block assets. It is not a translation fault, and the comparison is still meaningful because it is measured
+against MariaDB's own result rather than against zero.
+
+**PostgreSQL is slow enough to need its own timeout.** `tests/php/includes` ran 4,557 tests on MariaDB and
+reached 1,890 of them in 900 seconds on PostgreSQL. A unit that does not finish records as zeros, which
+the report reads as "died" -- worse than failing. The runner's default timeout is an hour for that reason.
+
+**The GROUP BY repair could break the statement it repaired.** MySQL returns an ungrouped column from
+some row of the group, so the driver aggregates such a column with `min()` once PostgreSQL has refused the
+statement. But the repair aggregated the select item that *declares* the name the GROUP BY uses, which
+made the grouping term an aggregate: "aggregate functions are not allowed in GROUP BY". WooCommerce's
+Analytics groups by `time_interval`, a `DATE_FORMAT` under an alias, so 54 statements failed in the repair
+rather than in the original — the worst place to break, because the first error is then not the one you
+read. Fixed by checking the alias against the grouping terms in the expression branch as the column
+branch already did.
 
 ## Where to look next
 
