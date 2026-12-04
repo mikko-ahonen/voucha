@@ -8,7 +8,20 @@ class Bed_PG_Translator {
     public static $schema = [];      // "table.column" or "column" => PostgreSQL data type, for the casts
     private static $aliases = [];    // lower-cased alias => the case the statement wrote, per statement
     private static $alias_all = [];  // every output alias of the statement, lower-cased
+
+    /**
+     * The output names the last translated statement declared, lower-cased.
+     *
+     * The driver needs these to leave an alias alone when it restores MySQL's column case. PostgreSQL's
+     * pg_field_table() names the source table of an aliased column just as it does an unaliased one, so
+     * the result alone cannot tell the two apart -- and "SELECT posts.ID as id" then came back keyed ID,
+     * where MySQL keys it by the alias the statement wrote.
+     */
+    public static function declared_aliases(): array {
+        return self::$alias_all;
+    }
     private static $is_tables_q = false;  // is this statement a query over information_schema.TABLES
+    private static $is_stats_q = false;   // is this statement a query over information_schema.STATISTICS
     /**
      * Aggregate a selected column the grouping does not name. Off by default, because PostgreSQL accepts
      * such a column when it depends on a grouped key, and aggregating it then picks a different row than
@@ -64,6 +77,27 @@ class Bed_PG_Translator {
     public static $sql_mode = '';
 
     /**
+     * MySQL's LAST_INSERT_ID, which is a session value and not a column.
+     *
+     * Two forms and they are different things. LAST_INSERT_ID() reads the value, which lives in the
+     * driver, so it is substituted as a literal -- the same arrangement as @@sql_mode above, and for the
+     * same reason: the statement cannot reach PHP. LAST_INSERT_ID(expr) *writes* it and returns expr,
+     * which is MySQL's way of carrying a flag out of a statement, and that needs a session value on the
+     * PostgreSQL side; set_config is exactly it, and returns its argument as MySQL's does.
+     *
+     * WooCommerce's QR-login rate limiter is built on this. Its upsert assigns
+     * `rate_limit_id = IF(not limited, LAST_INSERT_ID(rate_limit_id), LAST_INSERT_ID(0) + rate_limit_id)`
+     * and then asks `SELECT LAST_INSERT_ID() > 0` in a separate query. Untranslated, the function did not
+     * exist, the whole upsert failed, and the limiter never limited -- it failed open, which is the worst
+     * direction for a rate limiter to fail in. 169 statements of one unit.
+     *
+     * One difference stays and is worth stating: a PostgreSQL session value set with is_local false is
+     * still undone by a ROLLBACK, where MySQL's LAST_INSERT_ID survives one.
+     */
+    public static $last_insert_id = 0;
+    public static $used_last_insert_id = false;
+
+    /**
      * The modes this driver can vouch for, each checked rather than assumed.
      *
      * NO_AUTO_VALUE_ON_ZERO: measured. An explicit 0 for an identity column is stored as 0 here, which is
@@ -106,6 +140,7 @@ class Bed_PG_Translator {
         return implode( ',', array_unique( $keep ) );
     }
     private static $col_alias_at = []; // token index of each AS that introduces a column alias
+    private static $bare_alias_at = []; // token index of each string literal standing as a column alias
 
     /** The rewriters, built from the spec: each takes the argument list and returns the PostgreSQL call. */
     private static function funcs(): array {
@@ -119,6 +154,29 @@ class Bed_PG_Translator {
                 return vsprintf( $tmpl, array_slice( $args, 0, $want ) );
             };
         }
+        // MySQL's SUBSTRING_INDEX(str, delim, count): everything before the count'th delimiter, counted
+        // from the right when the count is negative. PostgreSQL has split_part, which returns one field,
+        // so the answer is built from the array of fields. The count's sign is not known here -- it may be
+        // an expression -- so both directions are in the subscript, and an out-of-range count clamps to
+        // the whole string, as MySQL's does. Checked against MariaDB on eight cases including a count
+        // larger than the field count, a negative one, and zero.
+        //
+        // WooCommerce's tax report reads a rate's name out of an order item's name with two nested calls.
+        $f['SUBSTRING_INDEX'] = static function ( array $a ): string {
+            $str = $a[0] ?? 'NULL'; $delim = $a[1] ?? 'NULL'; $n = $a[2] ?? '0';
+            $arr = 'string_to_array(' . $str . ', ' . $delim . ')';
+            // The count is a literal in every call WordPress and its plugins make, and knowing its sign
+            // halves the expression -- which matters, because these calls nest: WooCommerce's tax report
+            // wraps one in another, and the sign-agnostic form repeated the inner one six times.
+            if ( preg_match( '/^(-?)\s*(\d+)$/', trim( $n ), $nm ) ) {
+                if ( $nm[1] !== '-' ) return 'array_to_string((' . $arr . ')[1:' . $nm[2] . '], ' . $delim . ')';
+                return 'array_to_string((' . $arr . ')[greatest(cardinality(' . $arr . ') - '
+                     . $nm[2] . ' + 1, 1):], ' . $delim . ')';
+            }
+            return 'array_to_string((' . $arr . ')['
+                 . 'CASE WHEN (' . $n . ') < 0 THEN greatest(cardinality(' . $arr . ') + (' . $n . ') + 1, 1) ELSE 1 END:'
+                 . 'CASE WHEN (' . $n . ') < 0 THEN cardinality(' . $arr . ') ELSE (' . $n . ') END], ' . $delim . ')';
+        };
         return $f;
     }
 
@@ -147,8 +205,22 @@ class Bed_PG_Translator {
     }
     /** The tables a statement names, so a bare column can be resolved. */
     private static function tables_of( string $pg ): array {
-        preg_match_all( '/\b(?:FROM|JOIN|INTO|UPDATE)\s+"([^"]+)"/i', $pg, $m );
-        return array_unique( $m[1] ?? [] );
+        // Quoted and bare alike. WordPress writes "FROM wptests_terms AS t" with no quotes at all, so a
+        // pattern that insisted on them found no tables and every column type lookup fell through to the
+        // bare column name -- which the schema records only where it is unambiguous across tables. "name"
+        // is not, so "ORDER BY t.name+0" was left uncast, PostgreSQL answered "operator does not exist:
+        // character varying + integer", and get_terms() returned nothing where MySQL returned ten terms.
+        //
+        // The alias needs no map of its own: column_type() tries <each table>.<bare column>, so a column
+        // qualified by an alias resolves against the tables the statement names.
+        preg_match_all( '/\b(?:FROM|JOIN|INTO|UPDATE)\s+"?([A-Za-z_][\w$]*)"?/i', $pg, $m );
+        $out = [];
+        foreach ( $m[1] ?? [] as $t ) {
+            // The keywords that can follow one of these words without a table after them.
+            if ( preg_match( '/^(?:SELECT|DUAL|LATERAL|ONLY|TABLE)$/i', $t ) ) continue;
+            $out[] = strtolower( $t );
+        }
+        return array_unique( $out );
     }
 
     /** The column reference a token run denotes, qualified or bare, or null when it is not a plain column. */
@@ -180,6 +252,12 @@ class Bed_PG_Translator {
         'UTC_TIMESTAMP' => "timezone('UTC', now())",
         'FROM_UNIXTIME' => 'to_timestamp(%s)',
         'CONVERT_TZ'  => 'timezone(%3$s, timezone(%2$s, %1$s))',
+        // MySQL's IF is a three-argument function; PostgreSQL's spelling of it is CASE. WooCommerce
+        // decrements a download allowance with it, and with the function missing the whole UPDATE failed,
+        // so the download count did not rise either: "downloads remaining should be 9" found 10.
+        'IF'          => 'CASE WHEN %s THEN %s ELSE %s END',
+        // MySQL's schema is its database, so this is what DATABASE() means.
+        'DATABASE'    => 'current_database()',
     ];
     private const EXTRACT_OF = [ 'YEAR_SYMBOL' => 'YEAR', 'MONTH_SYMBOL' => 'MONTH', 'DAY_SYMBOL' => 'DAY',
                                  'DAYOFMONTH_SYMBOL' => 'DAY', 'HOUR_SYMBOL' => 'HOUR', 'MINUTE_SYMBOL' => 'MINUTE',
@@ -197,6 +275,12 @@ class Bed_PG_Translator {
         '%H' => 'HH24', '%k' => 'FMHH24', '%h' => 'HH12', '%I' => 'HH12', '%l' => 'FMHH12',
         '%i' => 'MI', '%s' => 'SS', '%S' => 'SS', '%f' => 'US', '%p' => 'AM',
         '%M' => 'FMMonth', '%b' => 'Mon', '%W' => 'FMDay', '%a' => 'Dy', '%j' => 'DDD', '%%' => '%',
+        // The ISO week and its year, which PostgreSQL has exactly: %v is the week numbered 01..53 with
+        // Monday first and %x the year that week belongs to, which is what IW and IYYY are. WooCommerce's
+        // Analytics groups by week with DATE_FORMAT(d, '%x-%v') and the whole report failed without them.
+        // Still absent, and still on purpose: %U, %u, %V and %X number weeks from Sunday or from zero,
+        // and to_char has no template for those.
+        '%x' => 'IYYY', '%v' => 'IW',
     ];
 
     /**
@@ -228,6 +312,12 @@ class Bed_PG_Translator {
             $tag = $tm[0];
             $sql = substr( $sql, 0, strlen( $sql ) - strlen( $tm[0] ) );
         }
+        // A trailing semicolon belongs to nothing here and breaks everything that appends. WooCommerce
+        // writes one inside the PHP string -- "... WHERE post_id = %d;" -- and the changed-rows guard put
+        // its AND ROW(...) after it, the tie-break put its sort key after it, and both became a syntax
+        // error at ";". Fifty-three of the first WooCommerce run's PostgreSQL errors were this one byte.
+        $sql = rtrim( $sql );
+        if ( substr( $sql, -1 ) === ';' ) $sql = rtrim( substr( $sql, 0, -1 ) );
         [ $out, $res ] = self::translate_body( $sql );
         return [ $out . $tag, $res ];
     }
@@ -237,6 +327,35 @@ class Bed_PG_Translator {
         // MySQL session statements have no PostgreSQL equivalent and no effect worth emulating; a plugin
         // setting @@time_zone or sql_mode must not fail the request, so they become a no-op select
         if ( preg_match( '/^\s*SET\s+(?!ROLE|LOCAL|TRANSACTION|CONSTRAINTS)/i', $sql ) ) return [ 'SELECT 1', [ 'MySQL session SET: no-op' => 1 ] ];
+        // MySQL renames with a statement of its own and can rename several tables at once; PostgreSQL
+        // renames one table at a time through ALTER TABLE. WooCommerce's tax-class installer swaps a table
+        // out and back this way.
+        if ( preg_match( '/^\s*RENAME\s+TABLE\s+(.+?)\s*;?\s*$/is', $sql, $rm ) ) {
+            $parts = [];
+            foreach ( explode( ',', $rm[1] ) as $pair ) {
+                if ( ! preg_match( '/^\s*`?([\w$]+)`?\s+TO\s+`?([\w$]+)`?\s*$/i', $pair, $pm ) ) { $parts = []; break; }
+                $parts[] = 'ALTER TABLE "' . strtolower( $pm[1] ) . '" RENAME TO "' . strtolower( $pm[2] ) . '"';
+            }
+            if ( $parts ) return [ implode( '; ', $parts ),
+                [ 'RENAME TABLE as ALTER TABLE RENAME TO, one statement per table' => 1 ] ];
+        }
+        // MySQL marks a temporary table's DROP as well as its CREATE. PostgreSQL drops a temporary table
+        // with a plain DROP TABLE -- the name resolves to the session's temporary schema first -- so the
+        // word comes out. WooCommerce's installer drops 39 of its tables this way before recreating them,
+        // and every one of those was a syntax error.
+        $sql = preg_replace( '/^(\s*DROP\s+)TEMPORARY(\s+TABLE\b)/i', '$1$2', $sql, 1, $ct );
+        if ( $ct ) $res0['DROP TEMPORARY TABLE: the word has no PostgreSQL spelling and no need of one'] = 1;
+        // MySQL's INTO is optional. Action Scheduler writes "INSERT wp_actionscheduler_logs (...) VALUES
+        // (...)" and PostgreSQL answers "syntax error at or near" the table name, so no log of a cancelled
+        // action was ever written. The word goes in before anything else reads the statement: every rule
+        // for an insert, and the driver's RETURNING, looks for INSERT INTO.
+        // The modifier group is atomic. Let it backtrack and "INSERT IGNORE INTO t" matches with no
+        // modifiers consumed, so the word is spliced in front of IGNORE: "INSERT INTO IGNORE INTO t".
+        // 48 statements of the bed's own traffic are that shape, and the corpus diff is what caught it.
+        if ( preg_match( '/^(\s*INSERT\s+(?>(?:(?:LOW_PRIORITY|DELAYED|HIGH_PRIORITY|IGNORE)\s+)*))(?!INTO\b)/i', $sql, $im ) ) {
+            $sql = $im[1] . 'INTO ' . substr( $sql, strlen( $im[1] ) );
+            $res0['INSERT without INTO: MySQL makes the word optional and PostgreSQL does not'] = 1;
+        }
         // MySQL's system variables. The time zone is the one plugins read, to convert a stored UTC value
         // into the server's zone; the rest are settings PostgreSQL does not have, and a plugin reading one
         // gets null rather than a failed statement.
@@ -262,6 +381,9 @@ class Bed_PG_Translator {
         }
         $is_tables = (bool) preg_match( '/\binformation_schema\s*\.\s*`?tables`?/i', $sql );
         self::$is_tables_q = $is_tables;
+        $is_stats = (bool) preg_match( '/\binformation_schema\s*\.\s*`?statistics`?/i', $sql );
+        self::$is_stats_q = $is_stats;
+        if ( $is_stats ) $res0['information_schema.STATISTICS: answered from the catalogue by MySQL\'s column names'] = 1;
         if ( $is_tables ) $res0['information_schema.TABLES: answered from the catalogue by MySQL\'s column names'] = 1;
         $show = self::show( $sql );
         if ( $show !== null ) return $show;
@@ -273,10 +395,30 @@ class Bed_PG_Translator {
         // reads back from the result, so its case is part of the answer; PostgreSQL keeps the case only if
         // the identifier is quoted as written. Every mention of the alias takes the same case, so that an
         // ORDER BY on it still binds.
-        self::$aliases = []; self::$alias_all = []; self::$col_alias_at = [];
-        $in_from = false;
+        self::$used_last_insert_id = false;
+        self::$aliases = []; self::$alias_all = []; self::$col_alias_at = []; self::$bare_alias_at = [];
+        $in_from = false; $in_select = false;
         for ( $k = 0; $k < count( $toks ); $k++ ) {
             $nm = $toks[ $k ]->get_name();
+            // MySQL takes a string literal where an identifier belongs, and with the AS left out as
+            // readily as with it: "round((data_length/1024/1024), 2) 'data'" is WooCommerce's system
+            // status report. PostgreSQL answers 'type "round" does not exist', because without the AS it
+            // reads the literal as a type name applied to the expression. The neighbours are what make
+            // this knowable: a literal that follows an expression and precedes a comma or the FROM is an
+            // alias, and one that follows a SELECT or a comma is a value.
+            if ( $in_select && $nm === 'SINGLE_QUOTED_TEXT'
+                 && in_array( $toks[ $k - 1 ]->get_name() ?? '', [ 'IDENTIFIER', 'BACK_TICK_QUOTED_ID', 'CLOSE_PAR_SYMBOL' ], true )
+                 && in_array( ( $toks[ $k + 1 ] ?? null ) ? $toks[ $k + 1 ]->get_name() : 'COMMA_SYMBOL',
+                              [ 'COMMA_SYMBOL', 'FROM_SYMBOL' ], true ) ) {
+                $v = $toks[ $k ]->get_value();
+                self::$bare_alias_at[ $k ] = true;
+                self::$alias_all[ strtolower( $v ) ] = true;
+                if ( $v !== strtolower( $v ) ) self::$aliases[ strtolower( $v ) ] = $v;
+                continue;
+            }
+            if ( $nm === 'SELECT_SYMBOL' ) $in_select = true;
+            if ( in_array( $nm, [ 'FROM_SYMBOL', 'WHERE_SYMBOL', 'GROUP_SYMBOL', 'ORDER_SYMBOL', 'HAVING_SYMBOL',
+                                  'LIMIT_SYMBOL', 'UNION_SYMBOL' ], true ) ) $in_select = false;
             if ( in_array( $nm, [ 'FROM_SYMBOL', 'JOIN_SYMBOL', 'UPDATE_SYMBOL', 'INTO_SYMBOL' ], true ) ) { $in_from = true; continue; }
             if ( in_array( $nm, [ 'WHERE_SYMBOL', 'GROUP_SYMBOL', 'ORDER_SYMBOL', 'HAVING_SYMBOL', 'LIMIT_SYMBOL',
                                   'UNION_SYMBOL', 'SELECT_SYMBOL', 'SET_SYMBOL' ], true ) ) { $in_from = false; continue; }
@@ -301,20 +443,31 @@ class Bed_PG_Translator {
         $out = self::wrap_distinct_order_by( $out, $toks, $res );
         $out = self::replace_into( $out, $res );
         $out = self::upsert( $out, $toks, $res );
+        $out = self::decimal_into_integer_column( $out, $res );
+        $out = self::boolean_into_numeric_column( $out, $res );
         // Everything below reads the statement as text, so the string literals are put aside first. A
         // value is not SQL: a plugin's option name "w3-total-cache" contains what looks like arithmetic,
         // and rewriting it would corrupt the row. The lexer is what makes the difference knowable.
         [ $out, $lits ] = self::mask_strings( $out );
+        $out = self::case_as_condition( $out, $res );
         $out = self::case_types( $out, $res );
         $out = self::group_by_order( $out, $res );
         $out = self::empty_in( $out, $res );
         $out = self::numeric_empty( $out, $res );
         $out = self::boolean_operand( $out, $res );
         $out = self::cast_types( $out, $res );
+        $out = self::from_dual( $out, $res );
         $out = self::multi_delete( $out, $res );
+        $out = self::delete_limit( $out, $res );
+        $out = self::update_limit( $out, $res );
         $out = self::insert_ignore( $out, $res );
         $out = self::update_changed_rows( $out, $res );
         $out = self::text_compared_to_number( $out, $res );
+        $out = self::text_column_vs_number_column( $out, $res );
+        $out = self::coalesce_types( $out, $res );
+        $out = self::aggregate_boolean( $out, $res );
+        $out = self::group_concat( $out, $res );
+        $out = self::binary_operator( $out, $res );
         if ( self::$ci_equality ) $out = self::ci_equality( $out, $res );
         // MySQL compares a formatted date to a number by coercing the string, which is how WordPress's
         // date_query asks for an hour range: DATE_FORMAT(d, '%H.%i') >= 9.000000. to_char returns text, so
@@ -328,17 +481,28 @@ class Bed_PG_Translator {
                              '$1::text ', $out );
         $out = self::text_arithmetic( $out, $res );
         $out = self::date_arithmetic( $out, $res );
+        $out = self::divide_by_zero( $out, $res );
+        // Again, now that text_arithmetic has made the numeric operands numeric. A CASE whose branches
+        // are an empty string and GREATEST(0, x::numeric - 1) could not be seen as mixed before that cast
+        // existed, and PostgreSQL resolves the pair as numeric and refuses the empty string. The pass is
+        // idempotent: a CASE whose branches already agree is left alone.
+        $out = self::case_types( $out, $res );
         $out = self::distinct_with_group_by( $out, $res );
         if ( self::$tiebreak ) $out = self::distinct_first_seen( $out, $res );
-        if ( self::$repair_group_by ) $out = self::group_by_select( $out, $res );
+        if ( self::$repair_group_by ) $out = self::group_by_select_deep( $out, $res );
         if ( self::$tiebreak ) $out = self::order_tiebreak( $out, $res );
+        $out = self::null_ordering( $out, $res );
+        $out = self::aggregate_for_update( $out, $res );
+        $out = self::text_subquery_arithmetic( $out, $res );
         $out = self::alias_case( $out );
         $out = self::ddl( $out, $res );
         $out = self::alter_column( $out, $res );
         $out = self::alter_add( $out, $res );
+        $out = self::alter_drop( $out, $res );
         $out = self::alias_in_having( $out, $res );
         $out = self::unmask_strings( $out, $lits );
         if ( $is_tables ) $out = self::information_schema( $out );
+        if ( $is_stats ) $out = self::information_schema_statistics( $out );
         return [ $out, $res ];
     }
 
@@ -504,7 +668,14 @@ class Bed_PG_Translator {
      */
     private static function group_by_order( string $pg, array &$res ): string {
         if ( ! preg_match( '/\bORDER\s+BY\b/i', $pg ) ) return $pg;
-        if ( ! preg_match( '/\bGROUP\s+BY\b/i', $pg ) ) {
+        // The statement's own GROUP BY, not one belonging to a subquery. These were found with stripos,
+        // so a grouped subquery anywhere before the outer ORDER BY counted as the outer query's grouping
+        // and its sort columns were aggregated -- which turns a plain SELECT into an aggregate query and
+        // makes PostgreSQL refuse the select list it was happy with. WooCommerce's order search is that
+        // shape: it sorts by date and id and tests three OR'd subqueries, one of which groups. The search
+        // returned nothing, and 30 tests across two units asserted on what it returned.
+        $gb_top = self::top_level( $pg, 'GROUP BY' );
+        if ( $gb_top === false ) {
             // one row, from an aggregate over the whole table: MySQL accepts a sort that cannot apply,
             // PostgreSQL refuses the ungrouped column. Dropping the sort is what MySQL effectively does.
             if ( preg_match( '/^\s*SELECT\s+(COUNT|SUM|MAX|MIN|AVG)\s*\(.*?\)\s*(AS\s+"?[\w$]+"?\s*)?\bFROM\b/is', $pg )
@@ -515,9 +686,9 @@ class Bed_PG_Translator {
             }
             return $pg;
         }
-        $gpos = stripos( $pg, 'GROUP BY' );
-        $opos = stripos( $pg, 'ORDER BY' );
-        if ( $opos < $gpos ) return $pg;
+        $gpos = $gb_top;
+        $opos = self::top_level( $pg, 'ORDER BY' );
+        if ( $opos === false || $opos < $gpos ) return $pg;
         $group = substr( $pg, $gpos, $opos - $gpos );
         $tail = substr( $pg, $opos );
         $end = preg_match( '/\b(LIMIT|OFFSET|FOR\s+SHARE|FOR\s+UPDATE)\b/i', $tail, $mm, PREG_OFFSET_CAPTURE )
@@ -652,27 +823,949 @@ class Bed_PG_Translator {
      * every table and the statement above reports only the last branch's. WordPress ignores it here, and
      * the alternative is a form PostgreSQL does not have.
      *
-     * A FROM clause this cannot read, anything with an explicit JOIN among it, is left alone and recorded.
-     * Deleting from one table and leaving the rest would be worse than a statement that fails.
+     * One name before the FROM is as much MySQL's own syntax as several, and it is the form that reaches
+     * us most: WooCommerce's uninstall.php deletes its orphaned rows with five of them, each a single
+     * target joined to the table that says which rows are orphans.
+     *
+     *   DELETE tr FROM wp_term_relationships tr LEFT JOIN wp_posts posts ON posts.ID = tr.object_id
+     *   WHERE posts.ID IS NULL
+     *
+     * The same CTE carries it, with the FROM clause kept verbatim so the join keeps its meaning. USING
+     * would not: PostgreSQL's USING joins inwards, and an orphan is what an outer join fails to match, so
+     * a USING rewrite of this statement deletes nothing.
+     *
+     * A FROM clause this cannot read is left alone and recorded. Deleting from one table and leaving the
+     * rest would be worse than a statement that fails.
      */
-    private static function multi_delete( string $pg, array &$res ): string {
-        if ( ! preg_match( '/^\s*DELETE\s+((?:[\w"$]+\s*,\s*)+[\w"$]+)\s+FROM\s+/i', $pg, $m ) ) return $pg;
-        $give_up = static function () use ( &$res, $pg ) {
-            $res['a DELETE naming more than one table, in a form this cannot rewrite'] = 1;
-            return $pg;
-        };
-        $aliases = array_map( static fn( $a ) => strtolower( trim( $a, " \t\"" ) ), explode( ',', $m[1] ) );
+    /**
+     * MySQL's one-row table, which PostgreSQL does not have and does not need.
+     *
+     * MySQL requires a FROM clause on a SELECT that has a WHERE clause, so a statement that wants to
+     * compute a row and test a condition names DUAL to satisfy the grammar. Action Scheduler -- which
+     * ships inside WooCommerce and schedules every one of its background jobs -- inserts an action only
+     * if an identical one is not already pending, and writes that as:
+     *
+     *   INSERT INTO wp_actionscheduler_actions (hook, ...) SELECT 'x', ... FROM DUAL
+     *   WHERE (SELECT NULL FROM DUAL) IS NULL
+     *
+     * PostgreSQL answers "relation dual does not exist", so the insert never happens and the job is never
+     * scheduled: WooCommerce's own database updates stop silently. A SELECT with no FROM clause is one
+     * row in PostgreSQL, which is what DUAL means, so taking the words out says the same thing.
+     */
+    private static function from_dual( string $pg, array &$res ): string {
+        if ( ! preg_match( '/\bFROM\s+DUAL\b/i', $pg ) ) return $pg;
+        $out = preg_replace( '/\s*\bFROM\s+DUAL\b/i', '', $pg );
+        $res['FROM DUAL dropped: a SELECT with no FROM clause is the one row DUAL stands for'] = 1;
+        return $out;
+    }
+
+    /**
+     * MySQL locks the rows an aggregate reads. PostgreSQL will not aggregate and lock in one SELECT at all:
+     * "FOR UPDATE is not allowed with aggregate functions".
+     *
+     * This is not a corner. WooCommerce holds a coupon against its usage limit by counting the holds other
+     * requests have taken and locking what it counted, in one statement, so two checkouts cannot both pass
+     * the limit:
+     *
+     *   INSERT INTO wp_postmeta (post_id, meta_key, meta_value)
+     *   SELECT 15, '_coupon_held_...', '' FROM wp_posts
+     *   WHERE ( SELECT meta_value FROM wp_postmeta WHERE meta_key = 'usage_count' ... LIMIT 1 FOR UPDATE )
+     *       + ( SELECT COUNT(meta_id) FROM wp_postmeta WHERE meta_key LIKE '_coupon_held_%' ... FOR UPDATE )
+     *       < 1 LIMIT 1
+     *
+     * The count refused, so the insert refused, so the hold was never taken and every checkout that used a
+     * limited coupon failed outright. Five of the checkout unit's tests are this statement.
+     *
+     * The lock moves inwards, which keeps it: PostgreSQL allows FOR UPDATE in a subquery that does not
+     * aggregate, so the rows are locked where they are read and counted outside.
+     *
+     *   SELECT COUNT(meta_id) FROM (SELECT * FROM wp_postmeta WHERE ... FOR UPDATE) AS "wp_postmeta"
+     *
+     * The subquery takes the table's own name as its alias, because the aggregate qualifies its column
+     * with it -- COUNT(wp_postmeta.meta_id) -- and that name has to go on resolving.
+     *
+     * Only a single-table SELECT whose lock clause ends its own query, and only when the select list
+     * actually aggregates. Anything else is left alone and recorded: a lock put in the wrong place is
+     * worse than a statement that fails, because it fails nothing and holds nothing.
+     */
+    private static function aggregate_for_update( string $pg, array &$res ): string {
+        $lock = '/\bFOR\s+(?:NO\s+KEY\s+UPDATE|KEY\s+SHARE|UPDATE|SHARE)\b/i';
+        // Right to left, so a rewrite never moves an offset this still has to use.
+        $found = [];
+        $at = 0;
+        while ( preg_match( $lock, $pg, $m, PREG_OFFSET_CAPTURE, $at ) ) {
+            $found[] = [ $m[0][1], $m[0][1] + strlen( $m[0][0] ) ];
+            $at = $m[0][1] + strlen( $m[0][0] );
+        }
+        foreach ( array_reverse( $found ) as [ $lstart, $lend ] ) {
+            // The lock has to end its own query: only whitespace, then the group's close or the statement's.
+            $after = ltrim( substr( $pg, $lend ) );
+            if ( $after !== '' && $after[0] !== ')' ) continue;
+
+            // Where the query holding this lock begins: just inside the parenthesis that encloses it, or
+            // at the start of the statement.
+            $gstart = 0; $depth = 0;
+            for ( $i = $lstart - 1; $i >= 0; $i-- ) {
+                $c = $pg[ $i ];
+                if ( $c === ')' ) { $depth++; continue; }
+                if ( $c === '(' ) { if ( $depth === 0 ) { $gstart = $i + 1; break; } $depth--; }
+            }
+            // Its SELECT, and its FROM: the first of each at the group's own depth.
+            $sstart = self::top_level( substr( $pg, $gstart, $lstart - $gstart ), 'SELECT' );
+            if ( $sstart === false ) continue;
+            $sstart += $gstart;
+            $fstart = self::top_level( substr( $pg, $sstart, $lstart - $sstart ), 'FROM' );
+            if ( $fstart === false ) continue;
+            $fstart += $sstart;
+
+            $list = substr( $pg, $sstart + strlen( 'SELECT' ), $fstart - $sstart - strlen( 'SELECT' ) );
+            $body = substr( $pg, $fstart, $lstart - $fstart );
+            if ( ! preg_match( '/\b(?:count|sum|avg|min|max|bool_and|bool_or|string_agg|array_agg)\s*\(/i', $list ) ) continue;
+            // Nothing grouped: a GROUP BY would change what the outer query aggregates over.
+            if ( preg_match( '/\b(?:GROUP|UNION|HAVING|WINDOW)\b/i', $body ) ) continue;
+            // A parenthesis is only a problem in the FROM clause, where it means a subquery this cannot
+            // alias. In the WHERE clause it is an ordinary function call -- and by the time this runs the
+            // case-insensitive equality rule has put several there: "meta_value IN ('a@b.com')" has
+            // become "lower(meta_value) IN (lower('a@b.com'))". Rejecting the statement for that left
+            // WooCommerce's coupon hold failing exactly as before, and the first version of this rule
+            // passed its own test only because the test was written without that earlier pass's output.
+            $wpos = self::top_level( $body, 'WHERE' );
+            $from_part = $wpos === false ? $body : substr( $body, 0, $wpos );
+            if ( strpos( $from_part, '(' ) !== false ) continue;
+            $tables = self::from_tables( $from_part, 0 );
+            if ( ! $tables ) continue;
+
+            // Which table's rows the aggregate reads. One qualifier in the select list names it; none
+            // means the only table there is. Two means an aggregate over two tables at once, which no
+            // single subquery alias can carry, so that is left alone and recorded.
+            // A qualifier starts with a letter or an underscore. Without that, "SUM(x) * 1.5" offered
+            // "1" as a table name and the statement was declined for no reason.
+            preg_match_all( '/"?([A-Za-z_][\w$]*)"?\s*\.\s*"?[\w$]+"?/', $list, $qm );
+            $quals = array_values( array_unique( array_map( 'strtolower', $qm[1] ?? [] ) ) );
+            if ( count( $quals ) > 1 ) { $res['an aggregate with a lock over more than one table'] = 1; continue; }
+            if ( ! $quals && count( $tables ) > 1 ) { $res['an aggregate with a lock over a join, unqualified'] = 1; continue; }
+            $alias = $quals ? $quals[0] : $tables[0]['alias'];
+            $known = false;
+            foreach ( $tables as $t ) if ( $t['alias'] === $alias || $t['table'] === $alias ) { $known = true; break; }
+            if ( ! $known ) continue;
+
+            // With a join, the lock has to name its table. PostgreSQL refuses a bare FOR SHARE or FOR
+            // UPDATE on the nullable side of an outer join -- "cannot be applied to the nullable side of
+            // an outer join" -- and WooCommerce's reserved-stock check is exactly that shape: the rows it
+            // means to lock are its own, joined outwards to the orders table only to read a status.
+            $joined = count( $tables ) > 1;
+            $pick = $joined ? '"' . $alias . '".*' : '*';
+            $keep = trim( substr( $pg, $lstart, $lend - $lstart ) ) . ( $joined ? ' OF "' . $alias . '"' : '' );
+            $inner = 'SELECT ' . $pick . ' ' . trim( $body ) . ' ' . $keep;
+            $new = 'SELECT' . $list . 'FROM (' . $inner . ') AS "' . $alias . '"';
+            $pg = substr( $pg, 0, $sstart ) . $new . substr( $pg, $lend );
+            $res['an aggregate with a row lock: the lock moved into a subquery, where PostgreSQL allows it'] = 1;
+        }
+        return $pg;
+    }
+
+    /**
+     * Arithmetic on a subquery that returns text, which MySQL coerces and PostgreSQL refuses.
+     *
+     * text_arithmetic() casts a text column standing next to a number. This is the same coercion one level
+     * up: the operand is a scalar subquery, and its type is the type of the column it selects. WooCommerce's
+     * coupon hold adds the usage count it reads to the holds it counts --
+     *
+     *   WHERE ( SELECT meta_value FROM wp_postmeta WHERE meta_key = 'usage_count' ... LIMIT 1 FOR UPDATE )
+     *       + ( SELECT COUNT(meta_id) FROM wp_postmeta WHERE ... ) < 1
+     *
+     * -- and meta_value is longtext, so PostgreSQL answers "operator does not exist: text + bigint" and the
+     * hold is never taken. The cast goes on the subquery, exactly where it would go on the column.
+     *
+     * Only a subquery whose select list is one bare column the schema calls text, and only when an
+     * arithmetic operator sits against it. An aggregate already has a numeric type and is left alone.
+     */
+    private static function text_subquery_arithmetic( string $pg, array &$res ): string {
+        if ( ! self::$schema || ! preg_match( '/[+\-*\/]/', $pg ) ) return $pg;
+        $hit = false;
+        // Right to left: wrapping a group moves every offset after it.
+        for ( $i = strlen( $pg ) - 1; $i >= 0; $i-- ) {
+            if ( $pg[ $i ] !== '(' ) continue;
+            if ( ! preg_match( '/^\(\s*SELECT\b/i', substr( $pg, $i, 16 ) ) ) continue;
+            $close = self::matching_paren( $pg, $i );
+            if ( $close === null ) continue;
+            // An arithmetic operator against either end of the group. Nothing else is this coercion.
+            $before = rtrim( substr( $pg, 0, $i ) );
+            $after  = ltrim( substr( $pg, $close + 1 ) );
+            $op = ( $before !== '' && strpos( '+-*/', substr( $before, -1 ) ) !== false )
+                || ( $after !== '' && strpos( '+-*/', $after[0] ) !== false );
+            if ( ! $op ) continue;
+
+            $inner = substr( $pg, $i + 1, $close - $i - 1 );
+            $from = self::top_level( $inner, 'FROM' );
+            if ( $from === false ) continue;
+            $list = trim( substr( $inner, 0, $from ) );
+            if ( ! preg_match( '/^SELECT\s+((?:"?[\w$]+"?\.)?"?[\w$]+"?)$/i', $list, $lm ) ) continue;
+            $tables = self::from_tables( substr( $inner, $from ), 0 );
+            if ( ! self::is_text_in( $lm[1], array_column( $tables, 'table' ) ) ) continue;
+
+            $pg = substr( $pg, 0, $i ) . "NULLIF(" . substr( $pg, $i, $close - $i + 1 ) . ", '')::numeric"
+                . substr( $pg, $close + 1 );
+            $hit = true;
+        }
+        if ( $hit ) $res['arithmetic on a subquery returning text: cast to numeric, as MySQL coerces it'] = 1;
+        return $pg;
+    }
+
+    /** The position of the parenthesis closing the one at $open, string literals skipped. */
+    private static function matching_paren( string $sql, int $open ): ?int {
+        $depth = 0; $q = false;
+        for ( $i = $open; $i < strlen( $sql ); $i++ ) {
+            $c = $sql[ $i ];
+            if ( $q ) { if ( $c === "'" ) $q = false; continue; }
+            if ( $c === "'" ) { $q = true; continue; }
+            if ( $c === '(' ) { $depth++; continue; }
+            if ( $c === ')' ) { $depth--; if ( $depth === 0 ) return $i; }
+        }
+        return null;
+    }
+
+    /**
+     * A CASE standing where a condition belongs, which in MySQL is read as a truth value.
+     *
+     * MySQL has no boolean type: EXISTS gives 1 or 0, and 1 or 0 is a condition. So a CASE can return a
+     * number in one branch and an EXISTS in another and be used as a WHERE term, which is what the
+     * Analytics code in WooCommerce does when it decides whether an order counts towards a customer:
+     *
+     *   WHERE customer_id = 28
+     *     AND ( CASE WHEN parent_id = 0 THEN 1 WHEN parent_id IS NULL THEN 0
+     *                WHEN returning_customer IS NULL THEN 0
+     *                ELSE EXISTS (SELECT 1 FROM wc_orders ...) END )
+     *     AND status NOT IN (...)
+     *
+     * PostgreSQL refuses twice over: "CASE types boolean and integer cannot be matched", and even matched
+     * it would not take an integer as a condition. Both go away by reading the numbers as what MySQL means
+     * by them -- THEN 1 is true, THEN 0 is false -- which makes the whole CASE boolean and a condition.
+     *
+     * Only where the CASE is a condition and nothing else: parenthesised, directly after WHERE, AND, OR or
+     * NOT, and followed by the end of its clause rather than by a comparison. And only when every branch is
+     * a number or an EXISTS, because those are the two things whose truth value MySQL fixes. A branch this
+     * cannot read is recorded and the statement left alone.
+     */
+    private static function case_as_condition( string $pg, array &$res ): string {
+        if ( ! preg_match( '/\bCASE\b/i', $pg ) ) return $pg;
+        for ( $i = strlen( $pg ) - 1; $i >= 0; $i-- ) {
+            if ( $pg[ $i ] !== '(' ) continue;
+            $close = self::matching_paren( $pg, $i );
+            if ( $close === null ) continue;
+            $inner = trim( substr( $pg, $i + 1, $close - $i - 1 ) );
+            if ( ! preg_match( '/^CASE\b/i', $inner ) || ! preg_match( '/\bEND$/i', $inner ) ) continue;
+            if ( preg_match( '/\bCASE\b.*\bCASE\b/is', $inner ) ) { $res['nested CASE used as a condition'] = 1; continue; }
+            // A condition's place: what comes before, and what comes after. WHEN is such a place and was
+            // missing -- a CASE can be the condition of another CASE, and WooCommerce's Analytics nests
+            // them exactly that way: "CASE WHEN (CASE WHEN parent_id = 0 THEN 1 ... ELSE EXISTS (...) END)
+            // THEN ...". The inner one was left mixing integers with an EXISTS, which is "CASE types
+            // boolean and integer cannot be matched", and 48 statements of two units are it.
+            if ( ! preg_match( '/\b(?:WHERE|AND|OR|NOT|WHEN|HAVING)\s*$/i', substr( $pg, 0, $i ) ) ) continue;
+            $after = ltrim( substr( $pg, $close + 1 ) );
+            if ( $after !== '' && ! preg_match( '/^(?:\)|AND\b|OR\b|THEN\b|ORDER\b|GROUP\b|LIMIT\b|HAVING\b)/i', $after ) ) continue;
+
+            // Every branch's value, which is the text between a THEN or ELSE and the next keyword.
+            $parts = preg_split( '/\b(WHEN|THEN|ELSE|END)\b/i', $inner, -1, PREG_SPLIT_DELIM_CAPTURE );
+            $ok = true; $any = false;
+            for ( $k = 1; $k < count( $parts ); $k += 2 ) {
+                if ( ! preg_match( '/^(?:THEN|ELSE)$/i', $parts[ $k ] ) ) continue;
+                $v = trim( $parts[ $k + 1 ] ?? '' );
+                if ( preg_match( '/^-?\d+(?:\.\d+)?$/', $v ) ) { $any = true; continue; }
+                if ( preg_match( '/^(?:NOT\s+)?EXISTS\s*\(/i', $v ) ) continue;
+                $ok = false; break;
+            }
+            if ( ! $ok || ! $any ) { $res['a CASE used as a condition with a branch this cannot read'] = 1; continue; }
+
+            $new = preg_replace_callback( '/\b(THEN|ELSE)(\s+)(-?\d+(?:\.\d+)?)(?=\s*(?:\bWHEN\b|\bELSE\b|\bEND\b))/i',
+                static fn( $m ) => $m[1] . $m[2] . ( (float) $m[3] == 0.0 ? 'false' : 'true' ), $inner );
+            $pg = substr( $pg, 0, $i + 1 ) . $new . substr( $pg, $close );
+            $res['a CASE read as a condition: MySQL has no boolean, so its 1 and 0 become true and false'] = 1;
+        }
+        return $pg;
+    }
+
+    /**
+     * Qualify the columns read by an ON CONFLICT DO UPDATE, which PostgreSQL will not resolve on its own.
+     *
+     * Inside DO UPDATE both rows are in scope: the stored one under the table's name and the proposed one
+     * under EXCLUDED. So a bare column on the right of a SET is ambiguous -- "column reference
+     * rate_limit_expiry is ambiguous" -- where MySQL's ON DUPLICATE KEY UPDATE reads a bare name as the
+     * stored row and VALUES(col) as the proposed one. Qualifying with the table says what MySQL meant.
+     *
+     * WooCommerce's rate limiter is the statement that found this, and it reads the stored row six times
+     * in one SET list. 169 statements of the Admin unit are it.
+     *
+     * The left of each SET stays bare: PostgreSQL does not accept a qualified assignment target.
+     */
+    private static function qualify_conflict_set( string $set, string $table, array &$res ): string {
+        $out = [];
+        foreach ( self::split_commas( $set ) as $item ) {
+            $eq = self::top_level( $item, '=' );
+            if ( $eq === false ) { $out[] = $item; continue; }
+            $lhs = substr( $item, 0, $eq + 1 );
+            $rhs = substr( $item, $eq + 1 );
+            // A quoted identifier that nothing qualifies already. EXCLUDED."col" carries its own dot and
+            // the lookbehind leaves it alone.
+            $rhs = preg_replace( '/(?<![.\w"])"([a-z0-9_$]+)"/i', '"' . $table . '"."$1"', $rhs );
+            $out[] = $lhs . $rhs;
+        }
+        $joined = implode( ',', $out );
+        if ( $joined !== $set ) $res['columns read by an ON CONFLICT DO UPDATE qualified with the table, as MySQL reads them'] = 1;
+        return $joined;
+    }
+
+    /**
+     * MySQL's LIMIT on a DELETE, which PostgreSQL does not have.
+     *
+     * "DELETE FROM t WHERE ... LIMIT 1" deletes one matching row, which is how Action Scheduler trims its
+     * log and how several plugins delete a transient pair one at a time. PostgreSQL answers "syntax error
+     * at or near LIMIT" and nothing is deleted.
+     *
+     * The row set is chosen by a subquery that may have the LIMIT, and the delete goes by ctid -- the
+     * row's physical address, stable for the length of a statement and needing no knowledge of the table's
+     * keys. An ORDER BY comes along, because on MySQL it is what decides which rows the LIMIT keeps.
+     *
+     * Only the plain single-table form. An alias, a USING or a RETURNING is left alone and recorded.
+     */
+    /**
+     * MySQL's LIMIT on an UPDATE, which PostgreSQL does not have either.
+     *
+     * WooCommerce turns a tentative coupon hold into a permanent record with
+     * `UPDATE wp_postmeta SET meta_key = '_used_by', meta_value = %s WHERE meta_key = %s LIMIT 1`, and
+     * falls back to inserting a row when the update reports nothing changed. Untranslated the update
+     * failed, so the fallback ran every time and the hold was recorded twice.
+     *
+     * Same shape as the DELETE: the rows are chosen by a subquery that carries the LIMIT, and the update
+     * goes by ctid. An ORDER BY comes along, because on MySQL it is what decides which rows the LIMIT
+     * keeps.
+     */
+    private static function update_limit( string $pg, array &$res ): string {
+        if ( self::top_level( $pg, 'LIMIT' ) === false ) return $pg;
+        if ( ! preg_match( '/^\s*UPDATE\s+("?)([\w$]+)\1\s+SET\s+/i', $pg, $m ) ) return $pg;
+        $t = '"' . strtolower( $m[2] ) . '"';
         $rest = substr( $pg, strlen( $m[0] ) );
         $wpos = self::top_level( $rest, 'WHERE' );
-        $from = $wpos === null ? $rest : substr( $rest, 0, $wpos );
-        $tail = $wpos === null ? '' : ' ' . substr( $rest, $wpos );
-        if ( preg_match( '/\bJOIN\b/i', $from ) ) return $give_up();
+        // Without a WHERE clause there is nothing to put in the subquery but the LIMIT, which is a
+        // different statement from the one MySQL runs.
+        if ( $wpos === false ) { $res['an UPDATE with a LIMIT and no WHERE clause'] = 1; return $pg; }
+        $set = substr( $rest, 0, $wpos );
+        $tail = substr( $rest, $wpos );
+        $res['an UPDATE with a LIMIT: the rows are chosen by a subquery and updated by ctid'] = 1;
+        return 'UPDATE ' . $t . ' SET ' . trim( $set ) . ' WHERE ctid IN (SELECT ctid FROM ' . $t . ' ' . trim( $tail ) . ')';
+    }
 
-        $table_of = [];
-        foreach ( explode( ',', $from ) as $ref ) {
-            if ( ! preg_match( '/^\s*"?([\w$]+)"?\s+(?:AS\s+)?"?([\w$]+)"?\s*$/i', $ref, $r ) ) return $give_up();
-            $table_of[ strtolower( $r[2] ) ] = $r[1];
+    private static function delete_limit( string $pg, array &$res ): string {
+        if ( self::top_level( $pg, 'LIMIT' ) === false ) return $pg;
+        if ( ! preg_match( '/^\s*DELETE\s+FROM\s+("?)([\w$]+)\1\s+/i', $pg, $m ) ) return $pg;
+        $rest = ltrim( substr( $pg, strlen( $m[0] ) ) );
+        // Anything but a clause here means an alias or a form this does not read.
+        if ( ! preg_match( '/^(?:WHERE|ORDER|LIMIT)\b/i', $rest ) ) {
+            $res['a DELETE with a LIMIT, in a form this cannot rewrite'] = 1;
+            return $pg;
         }
+        $t = '"' . strtolower( $m[2] ) . '"';
+        $res['a DELETE with a LIMIT: the rows are chosen by a subquery and deleted by ctid'] = 1;
+        return 'DELETE FROM ' . $t . ' WHERE ctid IN (SELECT ctid FROM ' . $t . ' ' . $rest . ')';
+    }
+
+    /**
+     * MySQL drops an index and a primary key through ALTER TABLE; PostgreSQL does neither that way.
+     *
+     * An index is its own object in PostgreSQL, dropped by `DROP INDEX`, and under the name this
+     * translator gave it when it was created -- the table's name and then MySQL's, because MySQL's index
+     * names are unique per table and PostgreSQL's per schema. A primary key is a constraint, dropped by
+     * name, and the name is PostgreSQL's own; it is looked up rather than guessed.
+     *
+     * WooCommerce's installer does both: it drops three indexes it added to wp_comments in an earlier
+     * version, and it re-keys two of its lookup tables. Untranslated, the drops failed and the indexes
+     * stayed -- and the failures were counted against the DDL-in-transaction guard, which then reported a
+     * problem in a test that had none.
+     */
+    private static function alter_drop( string $pg, array &$res ): string {
+        if ( ! preg_match( '/^\s*ALTER\s+TABLE\s+"?([\w$]+)"?\s+DROP\s+/i', $pg, $m ) ) return $pg;
+        $table = strtolower( $m[1] );
+        if ( preg_match( '/^\s*ALTER\s+TABLE\s+"?[\w$]+"?\s+DROP\s+(?:INDEX|KEY)\s+"?([\w$]+)"?\s*$/i', $pg, $im ) ) {
+            $res['ALTER TABLE DROP INDEX as DROP INDEX, under the name the index was created with'] = 1;
+            return 'DROP INDEX IF EXISTS "' . $table . '_' . strtolower( $im[1] ) . '"';
+        }
+        if ( ! preg_match( '/^\s*ALTER\s+TABLE\s+"?[\w$]+"?\s+DROP\s+PRIMARY\s+KEY\s*(?:,\s*ADD\s+PRIMARY\s+KEY\s*(\([^()]*\)))?\s*$/i', $pg, $pm ) ) {
+            if ( preg_match( '/\bDROP\s+PRIMARY\s+KEY\b/i', $pg ) ) $res['ALTER TABLE DROP PRIMARY KEY with more than an ADD PRIMARY KEY after it'] = 1;
+            return $pg;
+        }
+        // The constraint's name is PostgreSQL's, so it is read out of the catalogue rather than assumed to
+        // be <table>_pkey: a table built from a restored dump may carry any name, and dropping the wrong
+        // one leaves two primary keys and an error on the ADD.
+        $add = isset( $pm[1] ) && $pm[1] !== ''
+            ? " EXECUTE 'ALTER TABLE \"" . $table . '" ADD PRIMARY KEY ' . str_replace( "'", "''", $pm[1] ) . "';"
+            : '';
+        $res['ALTER TABLE DROP PRIMARY KEY as a constraint drop, with the name looked up'] = 1;
+        return 'DO $bed$ DECLARE n text; BEGIN SELECT conname INTO n FROM pg_constraint'
+            . " WHERE conrelid = to_regclass('" . $table . "') AND contype = 'p';"
+            . " IF n IS NOT NULL THEN EXECUTE format('ALTER TABLE %I DROP CONSTRAINT %I', '" . $table . "', n); END IF;"
+            . $add . ' END $bed$';
+    }
+
+    /**
+     * A text column compared to a numeric column, which MySQL coerces and PostgreSQL refuses.
+     *
+     * text_compared_to_number() handles a column against a literal by quoting the literal. That is not
+     * available here: both sides are columns, so one of them has to be cast, and MySQL's direction is text
+     * to number. WooCommerce's tax reports join an order item's meta value to a tax rate id --
+     * `itemmeta_rate_id.meta_value = wc_order_tax_lookup.tax_rate_id` -- and PostgreSQL answers "operator
+     * does not exist: text = bigint", which took the whole report with it.
+     *
+     * MySQL's coercion keeps the numeric prefix and gives up at the first character that cannot belong to
+     * a number: '12abc' is 12, '3.9.9' is 3.9, '1e2' is 100, 'abc' is 0 and '' is 0. A plain ::numeric
+     * would error on every one of those but the first. Checked value by value against MariaDB's
+     * CAST(... AS DECIMAL): the expression below agrees on all of them.
+     *
+     * The pattern is wrapped in its own parentheses because substring(x from '...') returns the first
+     * capture when the pattern has one, so a bare group for the exponent returned "e2" and PostgreSQL
+     * refused to read that as a number.
+     *
+     * Both sides must be qualified. A bare name on either side may be an output alias rather than a
+     * column, and casting an alias changes an expression this has not read.
+     */
+    private static function text_column_vs_number_column( string $pg, array &$res ): string {
+        if ( ! self::$schema ) return $pg;
+        $tables = self::tables_of( $pg );
+        $col = '("?[\w$]+"?\."?[\w$]+"?)';
+        $hit = false;
+        $numeric = [ 'bigint', 'integer', 'smallint', 'numeric', 'double precision', 'real', 'decimal' ];
+        $textual = [ 'text', 'character varying', 'character' ];
+        $wrap = static fn( string $c ): string => self::as_mysql_number( $c );
+        $pg = preg_replace_callback( '/' . $col . '\s*(=|!=|<>|<=|>=|<|>)\s*' . $col . '/',
+            static function ( $m ) use ( $tables, &$hit, $wrap, $numeric, $textual ) {
+                $ta = self::column_type( $m[1], $tables );
+                $tb = self::column_type( $m[3], $tables );
+                if ( $ta === null || $tb === null ) return $m[0];
+                if ( in_array( $ta, $textual, true ) && in_array( $tb, $numeric, true ) ) {
+                    $hit = true; return $wrap( $m[1] ) . ' ' . $m[2] . ' ' . $m[3];
+                }
+                if ( in_array( $ta, $numeric, true ) && in_array( $tb, $textual, true ) ) {
+                    $hit = true; return $m[1] . ' ' . $m[2] . ' ' . $wrap( $m[3] );
+                }
+                return $m[0];
+            }, $pg );
+        if ( $hit ) $res['a text column compared to a numeric column: the text coerced as MySQL coerces it'] = 1;
+        return $pg;
+    }
+
+    /**
+     * A decimal written into an integer column, which MySQL rounds and PostgreSQL refuses.
+     *
+     * WooCommerce keeps a product's stock quantity as a float in PHP and writes it as '4.000000' into
+     * wc_product_meta_lookup.stock_quantity, declared int(11). MySQL outside strict mode rounds the string
+     * and stores 4; PostgreSQL answers 'invalid input syntax for type bigint: "4.000000"' and the whole
+     * lookup row is lost, so every report that reads it reads nothing. 150 statements of one unit.
+     *
+     * The rounding is MySQL's, checked value by value: 4.000000 and 4.4 both store 4, 4.5 and 4.6 store 5,
+     * -4.5 stores -5. PHP's round() is the same rule -- half away from zero -- where sprintf's %.0F is
+     * not, so the rounding happens in round() and sprintf only formats the result.
+     *
+     * The value is computed here rather than cast in SQL, because the column's declared type is what
+     * decides and the schema has it. Runs before the literals are masked, since a literal is what this
+     * reads.
+     */
+    private static function decimal_into_integer_column( string $pg, array &$res ): string {
+        if ( ! self::$schema || ! preg_match( "/\x27\s*-?\d+\.\d+\s*\x27/", $pg ) ) return $pg;
+        $ints = [ 'bigint', 'integer', 'smallint' ];
+        $hit = false;
+        // One value, against the column it is going into.
+        $fix = static function ( string $v, ?string $type ) use ( $ints, &$hit ): string {
+            if ( $type === null || ! in_array( $type, $ints, true ) ) return $v;
+            if ( ! preg_match( '/^\s*\x27\s*(-?\d+\.\d+)\s*\x27\s*$/', $v, $vm ) ) return $v;
+            $hit = true;
+            // The trailing space belongs to the statement, not to the value: see the note in
+            // boolean_into_numeric_column.
+            $pad = preg_match( '/(\s*)$/', $v, $pm ) ? $pm[1] : '';
+            return ' ' . sprintf( '%.0F', round( (float) $vm[1] ) ) . $pad;
+        };
+
+        if ( preg_match( '/^\s*INSERT\s+INTO\s+"?([\w$]+)"?\s*\(([^)]*)\)\s*VALUES\s*/i', $pg, $m, PREG_OFFSET_CAPTURE ) ) {
+            $table = strtolower( $m[1][0] );
+            $cols = array_map( static fn( $c ) => strtolower( trim( trim( $c ), '"` ' ) ), explode( ',', $m[2][0] ) );
+            $types = array_map( static fn( $c ) => self::column_type( $table . '.' . $c ) ?? self::column_type( $c ), $cols );
+            $out = substr( $pg, 0, $m[0][1] + strlen( $m[0][0] ) );
+            $i = strlen( $out );
+            // Every tuple, because $wpdb does not write more than one but a plugin's own SQL may.
+            while ( $i < strlen( $pg ) && $pg[ $i ] === '(' ) {
+                $close = self::matching_paren( $pg, $i );
+                if ( $close === null ) break;
+                $vals = self::split_commas( substr( $pg, $i + 1, $close - $i - 1 ) );
+                if ( count( $vals ) === count( $cols ) ) {
+                    foreach ( $vals as $k => $v ) $vals[ $k ] = $fix( $v, $types[ $k ] );
+                }
+                $out .= '(' . implode( ',', $vals ) . ')';
+                $i = $close + 1;
+                // A comma and whatever space follows it belong between the tuples.
+                if ( preg_match( '/^(\s*,\s*)/', substr( $pg, $i ), $cm ) ) { $out .= $cm[1]; $i += strlen( $cm[1] ); }
+                else break;
+            }
+            $pg = $out . substr( $pg, $i );
+        } elseif ( preg_match( '/^\s*UPDATE\s+"?([\w$]+)"?\s+SET\s+/i', $pg, $m, PREG_OFFSET_CAPTURE ) ) {
+            $table = strtolower( $m[1][0] );
+            $start = $m[0][1] + strlen( $m[0][0] );
+            $end = self::top_level( $pg, 'WHERE', $start );
+            if ( $end === false ) $end = strlen( $pg );
+            $items = array_map( static function ( $item ) use ( $table, $fix ) {
+                if ( ! preg_match( '/^(\s*"?([\w$]+)"?\s*=\s*)(.*)$/s', $item, $im ) ) return $item;
+                $col = strtolower( $im[2] );
+                $type = self::column_type( $table . '.' . $col ) ?? self::column_type( $col );
+                return $im[1] . ltrim( $fix( $im[3], $type ) );
+            }, self::split_commas( substr( $pg, $start, $end - $start ) ) );
+            $pg = substr( $pg, 0, $start ) . implode( ',', $items ) . substr( $pg, $end );
+        }
+        if ( $hit ) $res['a decimal written to an integer column: rounded, as MySQL rounds it'] = 1;
+        return $pg;
+    }
+
+    /**
+     * A text expression read as the number MySQL would read it from it.
+     *
+     * MySQL's coercion keeps the numeric prefix and gives up at the first character that cannot belong to
+     * a number: '12abc' is 12, '3.9.9' is 3.9, '1e2' is 100, 'abc' is 0 and '' is 0. A plain ::numeric
+     * errors on every one of those but the first. Checked value by value against MariaDB's
+     * CAST(... AS DECIMAL): this agrees on all of them.
+     *
+     * The pattern is wrapped in its own parentheses because substring(x from '...') returns the first
+     * capture when the pattern has one, so a bare group for the exponent returned "e2" and PostgreSQL
+     * refused to read that as a number.
+     */
+    private static function as_mysql_number( string $expr ): string {
+        return "COALESCE(NULLIF(substring(" . $expr
+             . " from '^(\s*[+-]?[0-9]*\.?[0-9]+([eE][+-]?[0-9]+)?)'), '')::numeric, 0)";
+    }
+
+    /**
+     * COALESCE over a text expression and a number, which MySQL coerces and PostgreSQL refuses.
+     *
+     * "COALESCE types text and integer cannot be matched". WooCommerce's reserved-stock check -- the guard
+     * against overselling -- reads a product's stock out of postmeta, where it is text, and defaults it
+     * with a zero: `COALESCE(MAX(meta_value), 0)`. It then subtracts the quantity already reserved and
+     * compares the difference to the quantity wanted, so MySQL's own use of the value is numeric.
+     *
+     * The text side is coerced rather than the number quoted, because the whole expression is arithmetic:
+     * quoting the zero would have moved the failure one operator along. MIN and MAX keep their text
+     * semantics -- the lexicographic extreme, as in MySQL -- and only the result is read as a number,
+     * which is the order MySQL does it in. SUM, AVG and COUNT are numeric already and are left alone.
+     */
+    private static function coalesce_types( string $pg, array &$res ): string {
+        if ( ! self::$schema || stripos( $pg, 'COALESCE' ) === false ) return $pg;
+        $tables = self::tables_of( $pg );
+        $textual = [ 'text', 'character varying', 'character' ];
+        $hit = false;
+        for ( $i = strlen( $pg ) - 1; $i >= 0; $i-- ) {
+            if ( $pg[ $i ] !== '(' ) continue;
+            if ( ! preg_match( '/\bCOALESCE\s*$/i', substr( $pg, 0, $i ) ) ) continue;
+            $close = self::matching_paren( $pg, $i );
+            if ( $close === null ) continue;
+            $args = self::split_commas( substr( $pg, $i + 1, $close - $i - 1 ) );
+            if ( count( $args ) < 2 ) continue;
+            // Which argument is text, and is there a plain number beside it.
+            $is_text = static function ( string $a ) use ( $tables, $textual ): bool {
+                $a = trim( $a );
+                // MIN and MAX of a text column are text in MySQL too.
+                if ( preg_match( '/^(?:MIN|MAX)\s*\(\s*((?:"?[\w$]+"?\.)?"?[\w$]+"?)\s*\)$/i', $a, $m ) ) {
+                    $t = self::column_type( $m[1], $tables );
+                    return $t !== null && in_array( $t, $textual, true );
+                }
+                if ( preg_match( '/^(?:"?[\w$]+"?\.)?"?[\w$]+"?$/', $a ) ) {
+                    $t = self::column_type( $a, $tables );
+                    return $t !== null && in_array( $t, $textual, true );
+                }
+                return false;
+            };
+            $has_text = false; $has_number = false;
+            foreach ( $args as $a ) {
+                if ( $is_text( $a ) ) { $has_text = true; continue; }
+                if ( preg_match( '/^\s*-?\d+(?:\.\d+)?\s*$/', $a ) ) $has_number = true;
+            }
+            if ( ! $has_text || ! $has_number ) continue;
+            $out = [];
+            foreach ( $args as $a ) $out[] = $is_text( $a ) ? ' ' . self::as_mysql_number( trim( $a ) ) : $a;
+            $pg = substr( $pg, 0, $i + 1 ) . implode( ',', $out ) . substr( $pg, $close );
+            $hit = true;
+        }
+        if ( $hit ) $res['COALESCE over text and a number: the text read as the number MySQL reads from it'] = 1;
+        return $pg;
+    }
+
+    /**
+     * A boolean-valued expression inside an aggregate, which MySQL counts as 1 and 0.
+     *
+     * MySQL has no boolean type: `x IS NULL` is 1 or 0, so `MAX(x IS NULL)` is an ordinary aggregate over
+     * numbers. PostgreSQL has the type and no `max(boolean)`, so the whole statement failed. WooCommerce's
+     * tax report asks `MAX(order_taxable_amount IS NULL)` to find out whether any row in the group is
+     * missing its amount; 33 statements of two units are this shape.
+     *
+     * Only MIN, MAX, SUM and AVG, and only an argument whose top level is one of the things MySQL answers
+     * 1 or 0 for. COUNT is left alone: PostgreSQL's count takes any type, and counting a boolean counts
+     * the same rows either way.
+     */
+    private static function aggregate_boolean( string $pg, array &$res ): string {
+        if ( ! preg_match( '/\b(?:MIN|MAX|SUM|AVG)\s*\(/i', $pg ) ) return $pg;
+        $hit = false;
+        for ( $i = strlen( $pg ) - 1; $i >= 0; $i-- ) {
+            if ( $pg[ $i ] !== '(' ) continue;
+            if ( ! preg_match( '/\b(MIN|MAX|SUM|AVG)\s*$/i', substr( $pg, 0, $i ) ) ) continue;
+            $close = self::matching_paren( $pg, $i );
+            if ( $close === null ) continue;
+            $arg = trim( substr( $pg, $i + 1, $close - $i - 1 ) );
+            if ( $arg === '' || str_contains( $arg, '::int' ) ) continue;
+            if ( ! self::reads_as_truth( $arg ) ) continue;
+            $pg = substr( $pg, 0, $i + 1 ) . '(' . $arg . ')::int' . substr( $pg, $close );
+            $hit = true;
+        }
+        if ( $hit ) $res['a boolean expression inside an aggregate: counted as 1 and 0, as MySQL counts it'] = 1;
+        return $pg;
+    }
+
+    /**
+     * Does this expression answer MySQL's 1 or 0 -- that is, is it a condition rather than a value?
+     *
+     * Only the forms whose top level says so. A nested comparison inside a function call is that
+     * function's business, so the scan ignores anything in parentheses.
+     */
+    private static function reads_as_truth( string $expr ): bool {
+        // A CASE is the type of its branches, whatever its conditions compare. Without this,
+        // "SUM(CASE WHEN parent_id = 0 THEN 1 ELSE 0 END)" was read as a truth value because of the
+        // comparison in its WHEN -- harmless for that one, since the branches are already integers, but
+        // "SUM(CASE WHEN x = 1 THEN price ELSE 0 END)" would have been cast to int and the price
+        // truncated. A silent wrong number is the worst thing this file can produce.
+        if ( preg_match( '/^CASE\b/i', trim( $expr ) ) ) return false;
+        if ( preg_match( '/^(?:NOT\s+)?EXISTS\s*\(/i', $expr ) ) return true;
+        // The top level only: everything inside parentheses or quotes belongs to something else.
+        $flat = ''; $depth = 0; $q = false;
+        for ( $i = 0; $i < strlen( $expr ); $i++ ) {
+            $c = $expr[ $i ];
+            if ( $q ) { if ( $c === "\x27" ) $q = false; continue; }
+            if ( $c === "\x27" ) { $q = true; continue; }
+            if ( $c === '(' ) { $depth++; continue; }
+            if ( $c === ')' ) { $depth--; continue; }
+            if ( $depth === 0 ) $flat .= $c;
+        }
+        if ( preg_match( '/\bIS\s+(?:NOT\s+)?NULL\s*$/i', $flat ) ) return true;
+        if ( preg_match( '/\b(?:NOT\s+)?(?:I?LIKE|BETWEEN|IN)\b/i', $flat ) ) return true;
+        return (bool) preg_match( '/(?:<=|>=|<>|!=|=|<|>)/', $flat );
+    }
+
+    /**
+     * A truth value written into a numeric column, which MySQL has no separate type for.
+     *
+     * MySQL's TRUE and FALSE are names for 1 and 0, and a comparison answers 1 or 0, so any of them goes
+     * into an integer column. PostgreSQL's booleans are a type of their own and cannot be assigned to one:
+     * "column returning_customer is of type smallint but expression is of type boolean". WooCommerce's
+     * Analytics writes `SET returning_customer = CASE WHEN order_id = 121 THEN false ELSE true END` into a
+     * smallint column.
+     *
+     * The cast goes at the assignment, where the column's declared type says what is wanted, and not on
+     * the literal wherever it appears. Rewriting every TRUE and FALSE to 1 and 0 was tried first and broke
+     * a statement of WordPress's own: core counts users per role with
+     * `COUNT(NULLIF(meta_value LIKE '...', FALSE))`, and on PostgreSQL that first argument really is a
+     * boolean, so NULLIF's second one has to be a boolean too. The corpus diff caught it.
+     */
+    private static function boolean_into_numeric_column( string $pg, array &$res ): string {
+        if ( ! self::$schema || ! preg_match( '/\b(?:TRUE|FALSE)\b/i', $pg ) ) return $pg;
+        $numeric = [ 'bigint', 'integer', 'smallint', 'numeric', 'double precision', 'real', 'decimal' ];
+        $hit = false;
+        // A value that MySQL reads as a number and PostgreSQL as a truth value.
+        $fix = static function ( string $v, ?string $type ) use ( $numeric, &$hit ): string {
+            if ( $type === null || ! in_array( $type, $numeric, true ) ) return $v;
+            $t = trim( $v );
+            // The space that separated this value from whatever follows it belongs to the statement: an
+            // UPDATE's last SET item is followed by the WHERE clause, and trimming it away produced
+            // "::intWHERE". The changed-rows guard then found no WHERE clause and added a second one.
+            $pad = preg_match( '/(\s*)$/', $v, $pm ) ? $pm[1] : '';
+            if ( preg_match( '/^TRUE$/i', $t ) ) { $hit = true; return ' 1' . $pad; }
+            if ( preg_match( '/^FALSE$/i', $t ) ) { $hit = true; return ' 0' . $pad; }
+            // A CASE whose branches are the words: the whole expression is the boolean, so it is cast.
+            if ( preg_match( '/^CASE\b/i', $t ) && preg_match( '/\b(?:THEN|ELSE)\s+(?:TRUE|FALSE)\b/i', $t ) ) {
+                $hit = true; return ' (' . $t . ')::int' . $pad;
+            }
+            return $v;
+        };
+
+        if ( preg_match( '/^\s*INSERT\s+INTO\s+"?([\w$]+)"?\s*\(([^)]*)\)\s*VALUES\s*\(/i', $pg, $m, PREG_OFFSET_CAPTURE ) ) {
+            $table = strtolower( $m[1][0] );
+            $cols = array_map( static fn( $c ) => strtolower( trim( trim( $c ), '"` ' ) ), explode( ',', $m[2][0] ) );
+            $open = $m[0][1] + strlen( $m[0][0] ) - 1;
+            $close = self::matching_paren( $pg, $open );
+            if ( $close !== null ) {
+                $vals = self::split_commas( substr( $pg, $open + 1, $close - $open - 1 ) );
+                if ( count( $vals ) === count( $cols ) ) {
+                    foreach ( $vals as $k => $v ) {
+                        $type = self::column_type( $table . '.' . $cols[ $k ] ) ?? self::column_type( $cols[ $k ] );
+                        $vals[ $k ] = $fix( $v, $type );
+                    }
+                    $pg = substr( $pg, 0, $open + 1 ) . implode( ',', $vals ) . substr( $pg, $close );
+                }
+            }
+        } elseif ( preg_match( '/^\s*UPDATE\s+"?([\w$]+)"?\s+SET\s+/i', $pg, $m, PREG_OFFSET_CAPTURE ) ) {
+            $table = strtolower( $m[1][0] );
+            $start = $m[0][1] + strlen( $m[0][0] );
+            $end = self::top_level( $pg, 'WHERE', $start );
+            if ( $end === false ) $end = strlen( $pg );
+            $items = array_map( static function ( $item ) use ( $table, $fix ) {
+                if ( ! preg_match( '/^(\s*"?([\w$]+)"?\s*=\s*)(.*)$/s', $item, $im ) ) return $item;
+                $col = strtolower( $im[2] );
+                $type = self::column_type( $table . '.' . $col ) ?? self::column_type( $col );
+                return $im[1] . ltrim( $fix( $im[3], $type ) );
+            }, self::split_commas( substr( $pg, $start, $end - $start ) ) );
+            $pg = substr( $pg, 0, $start ) . implode( ',', $items ) . substr( $pg, $end );
+        }
+        if ( $hit ) $res['a truth value written to a numeric column: MySQL has one type for both'] = 1;
+        return $pg;
+    }
+
+    /**
+     * MySQL's BINARY operator, which asks for the comparison PostgreSQL makes anyway.
+     *
+     * `BINARY x = y` compares bytes: it is how a caller opts out of MySQL's case-insensitive collation.
+     * PostgreSQL has no such operator and needs none, because byte comparison is what it already does.
+     *
+     * So the keyword comes off -- and the operand is parenthesised, which is the point. The
+     * case-insensitive equality rule matches a bare column against a literal, and a parenthesised operand
+     * is not that, so it leaves this comparison alone. Without the parentheses the rule did the opposite
+     * of what the statement asked: `BINARY meta_value = '...'` became
+     * `lower(meta_value) = lower('...')`, a case-insensitive comparison where the caller had spelled out
+     * that it wanted a case-sensitive one. WooCommerce's stock notifications match a serialised
+     * attribute list that way; 13 statements of one unit, and the keyword left behind made every one of
+     * them a syntax error, which is the only reason the wrong comparison never ran.
+     */
+    private static function binary_operator( string $pg, array &$res ): string {
+        if ( ! preg_match( '/\bBINARY\s/i', $pg ) ) return $pg;
+        // Only the prefix operator: a column, optionally qualified, after the word. CAST(x AS BINARY) is
+        // a conversion rather than a comparison and is somebody else's business.
+        $out = preg_replace( '/\bBINARY\s+((?:"?[\w$]+"?\.)?"?[\w$]+"?)/i', '($1)', $pg, -1, $n );
+        if ( ! $n ) return $pg;
+        $res['the BINARY operator dropped: byte comparison is what PostgreSQL does, and the operand is left case-sensitive'] = 1;
+        return $out;
+    }
+
+    /**
+     * The GROUP BY repair, applied to subqueries as well as to the statement.
+     *
+     * group_by_select() reads the outermost SELECT only, so a subquery that groups by one column and
+     * selects another was never repaired. WooCommerce's attribute-lookup counting does exactly that --
+     * `SELECT product_or_parent_id FROM ... lt WHERE ... GROUP BY product_id HAVING COUNT(product_id) = 1`
+     * -- inside an IN clause, and the retry failed on the same message the first attempt did. 26 of the
+     * 31 repair attempts in one unit failed this way, which made the repair look unreliable when it was
+     * only looking in the wrong place.
+     *
+     * Innermost first, so a repaired subquery is in place before the query containing it is read. Each arm
+     * of a UNION is its own query and is repaired on its own: the arms have separate select lists and
+     * separate GROUP BY clauses, and reading them as one would repair the first and ignore the rest.
+     */
+    private static function group_by_select_deep( string $pg, array &$res ): string {
+        // Right to left reaches the innermost parenthesis first.
+        for ( $i = strlen( $pg ) - 1; $i >= 0; $i-- ) {
+            if ( $pg[ $i ] !== '(' ) continue;
+            if ( ! preg_match( '/^\(\s*SELECT\b/i', substr( $pg, $i, 16 ) ) ) continue;
+            $close = self::matching_paren( $pg, $i );
+            if ( $close === null ) continue;
+            $inner = substr( $pg, $i + 1, $close - $i - 1 );
+            $fixed = self::group_by_arms( $inner, $res );
+            if ( $fixed !== $inner ) $pg = substr( $pg, 0, $i + 1 ) . $fixed . substr( $pg, $close );
+        }
+        return self::group_by_arms( $pg, $res );
+    }
+
+    /** Each arm of a UNION repaired on its own, because each has its own select list and grouping. */
+    private static function group_by_arms( string $pg, array &$res ): string {
+        $at = self::top_level( $pg, 'UNION' );
+        if ( $at === false ) return self::group_by_select( $pg, $res );
+        $head = substr( $pg, 0, $at );
+        $rest = substr( $pg, $at );
+        // The keyword and an ALL that may follow it belong to neither arm.
+        if ( ! preg_match( '/^(UNION\s+(?:ALL\s+|DISTINCT\s+)?)/i', $rest, $km ) ) return self::group_by_select( $pg, $res );
+        return self::group_by_select( $head, $res ) . $km[1]
+             . self::group_by_arms( substr( $rest, strlen( $km[1] ) ), $res );
+    }
+
+    /**
+     * MySQL's GROUP_CONCAT, which is string_agg with its parts in a different order.
+     *
+     * MySQL writes the separator inside the call after the word SEPARATOR and defaults it to a comma;
+     * PostgreSQL takes it as the second argument and insists on one. An ORDER BY inside the call is
+     * MySQL's way of ordering the concatenation and is PostgreSQL's too, but it goes after the separator.
+     * The argument is cast to text because MySQL concatenates whatever it is given and string_agg takes
+     * text.
+     *
+     *   GROUP_CONCAT(location_code SEPARATOR ';')  ->  string_agg(location_code::text, ';')
+     *   GROUP_CONCAT(DISTINCT meta_value)          ->  string_agg(DISTINCT meta_value::text, ',')
+     *
+     * WooCommerce reads a tax rate's locations with the first and a variation's inherited images with the
+     * second.
+     */
+    private static function group_concat( string $pg, array &$res ): string {
+        if ( stripos( $pg, 'GROUP_CONCAT' ) === false ) return $pg;
+        $hit = false;
+        for ( $i = strlen( $pg ) - 1; $i >= 0; $i-- ) {
+            if ( $pg[ $i ] !== '(' ) continue;
+            if ( ! preg_match( '/\bGROUP_CONCAT\s*$/i', substr( $pg, 0, $i ), $gm, PREG_OFFSET_CAPTURE ) ) continue;
+            $close = self::matching_paren( $pg, $i );
+            if ( $close === null ) continue;
+            $inner = substr( $pg, $i + 1, $close - $i - 1 );
+            // MySQL's default separator is a comma.
+            $sep = "','";
+            $sp = self::top_level( $inner, 'SEPARATOR' );
+            if ( $sp !== false ) {
+                $sep = trim( substr( $inner, $sp + strlen( 'SEPARATOR' ) ) );
+                $inner = substr( $inner, 0, $sp );
+            }
+            $order = '';
+            $ob = self::top_level( $inner, 'ORDER' );
+            if ( $ob !== false ) {
+                $order = ' ' . trim( substr( $inner, $ob ) );
+                $inner = substr( $inner, 0, $ob );
+            }
+            $arg = trim( $inner );
+            $distinct = '';
+            if ( preg_match( '/^DISTINCT\s+/i', $arg ) ) {
+                $distinct = 'DISTINCT ';
+                $arg = preg_replace( '/^DISTINCT\s+/i', '', $arg );
+            }
+            if ( $arg === '' ) continue;
+            $pg = substr( $pg, 0, $gm[0][1] ) . 'string_agg(' . $distinct . $arg . '::text, ' . $sep . $order . ')'
+                . substr( $pg, $close + 1 );
+            $hit = true;
+        }
+        if ( $hit ) $res['GROUP_CONCAT as string_agg: the separator moves out of the call and defaults to a comma'] = 1;
+        return $pg;
+    }
+
+    /**
+     * Division by zero, which MySQL answers with NULL and PostgreSQL refuses.
+     *
+     * Measured on both: `1/0`, `5 DIV 0`, `7 % 0` and `SUM(1)/SUM(0)` are all NULL on MariaDB, and
+     * PostgreSQL raises "division by zero" and loses the whole statement. `x / NULLIF(y, 0)` is NULL on
+     * PostgreSQL, which is the same answer by the same route.
+     *
+     * This is not a corner in an analytics report, where every average is a sum over a count:
+     * WooCommerce computes `avg_items_per_order` as `SUM(...) / SUM(CASE WHEN parent_id = 0 THEN 1 ELSE 0
+     * END)`, and an interval with no orders in it divides by zero. One such interval killed the query,
+     * the report came back empty, and the test failed on a missing array key three steps away from the
+     * cause -- which is why this was found by reading one error rather than many.
+     *
+     * The divisor is wrapped wherever it is: a parenthesised expression, a function call, or a bare
+     * column or number. Anything this cannot read is left alone.
+     */
+    private static function divide_by_zero( string $pg, array &$res ): string {
+        if ( ! preg_match( '{[/%]}', $pg ) ) return $pg;
+        $hit = false;
+        $n = strlen( $pg );
+        // Left to right, appending as it goes, so a wrapped divisor is not re-read.
+        $out = ''; $i = 0;
+        while ( $i < $n ) {
+            $c = $pg[ $i ];
+            if ( $c !== '/' && $c !== '%' ) { $out .= $c; $i++; continue; }
+            // Not an operator: PostgreSQL's cast is "::" and a comment opener is "/*", neither of which
+            // reaches here, but a doubled slash would be neither division nor anything else.
+            $rest = substr( $pg, $i + 1 );
+            if ( ! preg_match( '/^(\s*)(.*)$/s', $rest, $rm ) ) { $out .= $c; $i++; continue; }
+            $gap = $rm[1]; $tail = $rm[2];
+            $operand = null;
+            if ( $tail !== '' && $tail[0] === '(' ) {
+                $close = self::matching_paren( $tail, 0 );
+                if ( $close !== null ) $operand = substr( $tail, 0, $close + 1 );
+            } elseif ( preg_match( '/^([A-Za-z_][\w$]*)\s*\(/', $tail, $fm ) ) {
+                $open = strpos( $tail, '(' );
+                $close = self::matching_paren( $tail, $open );
+                if ( $close !== null ) $operand = substr( $tail, 0, $close + 1 );
+            } elseif ( preg_match( '/^-?(?:"[\w$]+"|[\w$]+)(?:\s*\.\s*(?:"[\w$]+"|[\w$]+))?/', $tail, $om ) ) {
+                $operand = $om[0];
+            }
+            if ( $operand === null || $operand === '' || preg_match( '/^NULLIF\s*\(/i', $operand ) ) {
+                $out .= $c; $i++; continue;
+            }
+            $out .= $c . $gap . 'NULLIF(' . $operand . ', 0)';
+            $i += 1 + strlen( $gap ) + strlen( $operand );
+            $hit = true;
+        }
+        if ( $hit ) $res['a divisor wrapped in NULLIF: MySQL answers NULL where PostgreSQL refuses to divide'] = 1;
+        return $out;
+    }
+
+    /**
+     * Where NULL sorts. MySQL puts it below everything; PostgreSQL puts it above.
+     *
+     * Measured on three rows, one with a NULL sort value:
+     *
+     *   ORDER BY v ASC    MariaDB: A B C (the NULL first)   PostgreSQL: B C A (the NULL last)
+     *   ORDER BY v DESC   MariaDB: C B A (the NULL last)    PostgreSQL: A C B (the NULL first)
+     *
+     * So MySQL reads NULL as smaller than any value and PostgreSQL as larger. `NULLS FIRST` on an
+     * ascending term and `NULLS LAST` on a descending one restores MySQL's order exactly -- checked
+     * against the same three rows.
+     *
+     * This is not a corner either. Any ordering over a nullable column has it, and WordPress orders by
+     * meta values constantly: WooCommerce sorts product categories by an `order` meta that a category
+     * need not have, so a category without one came last on PostgreSQL and first on MySQL. Eight of one
+     * unit's tests assert on that order, and a term list in the wrong order is the kind of difference a
+     * site notices and a test rarely catches.
+     *
+     * The statement's own ORDER BY only. A subquery's ordering is not an answer unless it carries a LIMIT,
+     * and reaching into one would change a statement this has not read.
+     */
+    private static function null_ordering( string $pg, array &$res ): string {
+        $ob = self::top_level( $pg, 'ORDER BY' );
+        if ( $ob === false ) return $pg;
+        $start = $ob + strlen( 'ORDER BY' );
+        $end = strlen( $pg );
+        foreach ( [ 'LIMIT', 'OFFSET', 'FETCH', 'FOR' ] as $kw ) {
+            $k = self::top_level( $pg, $kw, $start );
+            if ( $k !== false && $k < $end ) $end = $k;
+        }
+        $clause = substr( $pg, $start, $end - $start );
+        if ( trim( $clause ) === '' || preg_match( '/\bNULLS\s+(?:FIRST|LAST)\b/i', $clause ) ) return $pg;
+        $hit = false;
+        $terms = array_map( static function ( $term ) use ( &$hit ) {
+            $t = rtrim( $term );
+            if ( trim( $t ) === '' ) return $term;
+            $pad = substr( $term, strlen( $t ) );
+            $desc = (bool) preg_match( '/\bDESC\s*$/i', $t );
+            $hit = true;
+            return $t . ( $desc ? ' NULLS LAST' : ' NULLS FIRST' ) . $pad;
+        }, self::split_commas( $clause ) );
+        if ( ! $hit ) return $pg;
+        $res['NULL ordering made MySQL\'s: it sorts NULL below every value and PostgreSQL above'] = 1;
+        return substr( $pg, 0, $start ) . implode( ',', $terms ) . substr( $pg, $end );
+    }
+
+    private static function multi_delete( string $pg, array &$res ): string {
+        // MySQL's modifiers sit in the same place as a target name, so they are named rather than guessed:
+        // "DELETE QUICK FROM t" names no table and must not be read as one.
+        // MySQL also lets a target be written "alias.*", which names the same table: WooCommerce's admin
+        // notes are cleaned up with "DELETE n.*, a.* FROM wc_admin_notes n JOIN wc_admin_note_actions a".
+        if ( ! preg_match( '/^\s*DELETE\s+((?:[\w"$]+(?:\s*\.\s*\*)?\s*,\s*)*[\w"$]+(?:\s*\.\s*\*)?)\s+FROM\s+/i', $pg, $m ) ) return $pg;
+        if ( preg_match( '/^(LOW_PRIORITY|QUICK|IGNORE|FROM)$/i', trim( $m[1], " \t\"" ) ) ) return $pg;
+        $give_up = static function () use ( &$res, $pg ) {
+            $res['a DELETE naming the table before the FROM, in a form this cannot rewrite'] = 1;
+            return $pg;
+        };
+        $aliases = array_map(
+            static fn( $a ) => strtolower( trim( preg_replace( '/\s*\.\s*\*$/', '', trim( $a ) ), " \t\"" ) ),
+            explode( ',', $m[1] ) );
+        $rest = rtrim( substr( $pg, strlen( $m[0] ) ) );
+        $wpos = self::top_level( $rest, 'WHERE' );
+        $from = $wpos === false ? $rest : substr( $rest, 0, $wpos );
+        $tail = $wpos === false ? '' : ' ' . substr( $rest, $wpos );
+        // Nothing after the WHERE clause: an ORDER BY or a LIMIT on a DELETE decides which rows go, and a
+        // CTE that ignored it would delete more than MySQL does.
+        if ( $wpos !== false && self::top_level( $rest, 'ORDER', $wpos ) !== false ) return $give_up();
+        if ( $wpos !== false && self::top_level( $rest, 'LIMIT', $wpos ) !== false ) return $give_up();
+
+        // Every table the FROM clause names, joins included, so a target can be resolved to the table it
+        // stands for. The offset is the start of this FROM clause, which from_tables() reads forward from.
+        // Each comma-separated reference is read on its own: from_tables() finds a table after FROM or
+        // after JOIN, and the second table of "FROM wp_options a, wp_options b" follows neither.
+        $table_of = [];
+        foreach ( self::split_commas( $from ) as $ref ) {
+            foreach ( self::from_tables( 'FROM ' . trim( $ref ), 0 ) as $t ) $table_of[ $t['alias'] ] = $t['table'];
+        }
+        if ( ! $table_of ) return $give_up();
         $selects = [];
         foreach ( $aliases as $i => $a ) {
             if ( ! isset( $table_of[ $a ] ) ) return $give_up();
@@ -686,7 +1779,7 @@ class Bed_PG_Translator {
             if ( $i === $last ) { $sql .= ' ' . $del; break; }
             $sql .= ', bed_del_' . $i . ' AS (' . $del . ')';
         }
-        $res['a multi-table DELETE rewritten as one data-modifying CTE'] = 1;
+        $res['a DELETE that names its table before the FROM, rewritten as one data-modifying CTE'] = 1;
         return $sql;
     }
 
@@ -1222,7 +2315,19 @@ class Bed_PG_Translator {
         // which PostgreSQL refuses, so the update silently did not happen and 58 of the term unit's tests
         // failed where 2 had. The pass is worth nothing in a SET list and everything after a WHERE.
         $at = self::top_level( $pg, 'WHERE' );
-        if ( $at === false ) return $pg;
+        if ( $at === false ) {
+            // A query whose arms are parenthesised has no WHERE at the top level:
+            // "(SELECT ... WHERE ...) UNION (SELECT ... WHERE ...)" is how WooCommerce asks for a
+            // product's type. Such a statement was skipped entirely, so MySQL's case-insensitive
+            // comparison was silently not applied to any of it.
+            //
+            // The top-level rule exists to protect an UPDATE's SET list, where an equals sign is an
+            // assignment -- and a SELECT has no SET list, so for one the first WHERE at any depth is a
+            // safe place to start.
+            if ( ! preg_match( '/^\s*\(?\s*SELECT\b/i', $pg ) ) return $pg;
+            if ( ! preg_match( '/\bWHERE\b/i', $pg, $wm, PREG_OFFSET_CAPTURE ) ) return $pg;
+            $at = $wm[0][1];
+        }
         $head = substr( $pg, 0, $at );
         $tail = substr( $pg, $at );
         $out = $head . preg_replace_callback(
@@ -1446,7 +2551,15 @@ class Bed_PG_Translator {
         }
         $section = substr( $pg, $from, $end - $from );
         $out = [];
-        preg_match_all( '/\b(?:FROM|JOIN)\s+("?)([A-Za-z_][\w$]*)\1(?:\s+(?:AS\s+)?("?)([A-Za-z_][\w$]*)\3)?/i',
+        // The alias is optional, and a keyword in its place is not one. Without the lookahead the alias
+        // group swallowed the JOIN of "FROM order_items JOIN order_itemmeta ON ...", so the scan resumed
+        // past it and the joined table was never seen: a two-table DELETE went untranslated because one
+        // of its targets looked unknown. Resetting the alias afterwards is not enough -- by then the
+        // regular expression has already consumed the word.
+        $kw = 'ON|USING|LEFT|RIGHT|FULL|INNER|OUTER|CROSS|NATURAL|JOIN|STRAIGHT_JOIN|WHERE|GROUP|HAVING'
+            . '|ORDER|LIMIT|OFFSET|WINDOW|UNION|FOR|SET';
+        preg_match_all( '/\b(?:FROM|JOIN)\s+("?)([A-Za-z_][\w$]*)\1'
+                        . '(?:\s+(?!(?:' . $kw . ')\b)(?:AS\s+)?("?)([A-Za-z_][\w$]*)\3)?/i',
                         $section, $ms, PREG_SET_ORDER );
         foreach ( $ms as $m ) {
             $table = strtolower( $m[2] );
@@ -1506,15 +2619,29 @@ class Bed_PG_Translator {
         $gb  = self::top_level( $pg, 'GROUP BY' );
         $sel = self::top_level( $pg, 'SELECT' );
         $frm = $sel === false ? false : self::top_level( $pg, 'FROM', $sel + 6 );
-        if ( $gb === false || $sel === false || $frm === false ) return $pg;
+        if ( $sel === false || $frm === false ) return $pg;
         $at = $sel + 6;
         $list = substr( $pg, $at, $frm - $at );
-        $gend = strlen( $pg );
-        foreach ( [ 'ORDER BY', 'LIMIT', 'HAVING', 'OFFSET' ] as $kw ) {
-            $k = self::top_level( $pg, $kw, $gb + 8 );
-            if ( $k !== false && $k < $gend ) $gend = $k;
+        // An aggregate query with no GROUP BY at all. MySQL outside strict mode returns a bare column in
+        // that select list from some row of the set; PostgreSQL refuses the query. WooCommerce's order
+        // statistics are exactly this -- a dozen SUMs over the whole period and one bare
+        // COALESCE(coupons_count, 0) from a joined derived table -- and with no grouping to read, this
+        // repair declined and the report came back empty.
+        //
+        // The guard is the aggregate: without one in the select list this is an ordinary query, and
+        // wrapping its columns in min() would turn many rows into one. That is the whole risk here, so it
+        // is checked before anything else.
+        if ( $gb === false ) {
+            if ( ! preg_match( '/\b(?:COUNT|SUM|MIN|MAX|AVG|GROUP_CONCAT|STRING_AGG|ARRAY_AGG)\s*\(/i', $list ) ) return $pg;
+            $g = [ 1 => '' ];
+        } else {
+            $gend = strlen( $pg );
+            foreach ( [ 'ORDER BY', 'LIMIT', 'HAVING', 'OFFSET' ] as $kw ) {
+                $k = self::top_level( $pg, $kw, $gb + 8 );
+                if ( $k !== false && $k < $gend ) $gend = $k;
+            }
+            $g = [ 1 => substr( $pg, $gb + 8, $gend - $gb - 8 ) ];
         }
-        $g = [ 1 => substr( $pg, $gb + 8, $gend - $gb - 8 ) ];
         // the grouping's terms exactly as written. A bare name is not matched against a qualified column
         // here: GROUP BY "ID" groups by the output alias ID, which covers the column that declares that
         // alias and no other column whose name happens to end in id.
@@ -1555,6 +2682,13 @@ class Bed_PG_Translator {
                 $expr = trim( $em[1] );
                 $low2 = strtolower( $expr );
                 foreach ( $terms as $t ) if ( $t !== '' && $t === $low2 ) return $item;   // the grouping names it
+                // Or names the alias rather than the expression, which MySQL and PostgreSQL both allow.
+                // Aggregating the item that declares that name makes the GROUP BY refer to an aggregate --
+                // "aggregate functions are not allowed in GROUP BY" -- and that failure arrives only after
+                // the repair, which is the worst place to break. WooCommerce's Analytics groups by
+                // time_interval, which is a DATE_FORMAT under an alias; 54 statements died this way.
+                $an2 = strtolower( trim( preg_replace( '/^\s*AS\s+/i', '', $em[2] ) ) );
+                if ( in_array( $an2, $terms, true ) || in_array( trim( $an2, '"' ), $terms, true ) ) return $item;
                 $hit = true;
                 return ' min(' . $expr . ')' . $em[2];
             }
@@ -1695,12 +2829,52 @@ class Bed_PG_Translator {
     ];
 
     /**
+     * MySQL's information_schema.STATISTICS: one row per column per index. The same impersonation the SHOW
+     * INDEX answer makes, in a form a plugin can put a WHERE clause on. WooCommerce's installer counts the
+     * columns of a table's PRIMARY index to decide whether to re-key it, and with no such view the count
+     * came back as a failed statement -- which reads as "fewer than two" -- so it re-keyed the table on
+     * every install, and the ALTER was then blamed on whichever test happened to be running.
+     */
+    private const IS_STATISTICS = [
+        'table_catalog' => 'current_database()', 'table_schema' => 'current_database()::text',
+        'table_name' => 't.relname::text',
+        'non_unique' => 'CASE WHEN ix.indisunique THEN 0 ELSE 1 END',
+        'index_schema' => 'current_database()::text',
+        // PRIMARY, because that is what MySQL calls the primary key's index and what every caller looks
+        // for; PostgreSQL's own name for it is the table's with _pkey on the end.
+        'index_name' => "CASE WHEN ix.indisprimary THEN 'PRIMARY' ELSE "
+            . "COALESCE(substring(obj_description(i.oid, 'pg_class') from '^mysql:([^|]*)'), i.relname) END",
+        'seq_in_index' => 'k.ord',
+        'column_name' => "COALESCE(substring(col_description(t.oid, a.attnum) from 'name:([^|]*)'), a.attname)",
+        'collation' => "'A'", 'cardinality' => '0', 'sub_part' => 'NULL::int', 'packed' => 'NULL::text',
+        'nullable' => "CASE WHEN a.attnotnull THEN '' ELSE 'YES' END",
+        'index_type' => "COALESCE(substring(obj_description(i.oid, 'pg_class') from '[|]type:([A-Z]+)'), 'BTREE')",
+        'comment' => "''", 'index_comment' => "''",
+    ];
+
+    /**
      * A query over MySQL's information_schema. WordPress and several plugins ask it how large their tables
      * are and whether a table exists; PostgreSQL has an information_schema of its own, but not these
      * columns. The table reference becomes a subquery over the catalogue that answers by MySQL's names.
      * The substitution happens after the emitter, because what it inserts is PostgreSQL and the lexer
      * reads MySQL: a double-quoted name is a string to MySQL, and `::` is two colons.
      */
+    /** MySQL's information_schema.STATISTICS, as a plugin reads it: one row per column per index. */
+    private static function information_schema_statistics( string $pg ): string {
+        $cols = [];
+        foreach ( self::IS_STATISTICS as $name => $expr ) $cols[] = $expr . ' AS "' . strtoupper( $name ) . '"';
+        $sub = '(SELECT ' . implode( ', ', $cols )
+             . ' FROM pg_class t JOIN pg_namespace n ON n.oid = t.relnamespace'
+             . ' JOIN pg_index ix ON t.oid = ix.indrelid JOIN pg_class i ON i.oid = ix.indexrelid'
+             // The index's own column order, as in the SHOW INDEX answer: SEQ_IN_INDEX is a position and
+             // ANY(indkey) would return the table's order instead of the index's.
+             . ' CROSS JOIN unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord)'
+             . ' JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum'
+             . " WHERE t.relkind = 'r' AND n.nspname IN (current_schema(), "
+             . "COALESCE((SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema()), ''))) AS t_is_statistics";
+        return preg_replace( '/"?information_schema"?\s*\.\s*"?statistics"?/i', $sub, $pg );
+    }
+
     private static function information_schema( string $pg ): string {
         $cols = [];
         foreach ( self::IS_TABLES as $name => $expr ) $cols[] = $expr . ' AS "' . strtoupper( $name ) . '"';
@@ -1780,7 +2954,10 @@ class Bed_PG_Translator {
                     // the alias keeps the case the statement wrote, because the caller reads it back by name
                     $a = str_replace( '"', '""', $toks[ $i + 1 ]->get_value() );
                     $parts[] = 'AS "' . $a . '"'; $i++; break;
-                case self::$is_tables_q && isset( self::IS_TABLES[ strtolower( (string) $val ) ] )
+                case $name === 'SINGLE_QUOTED_TEXT' && isset( self::$bare_alias_at[ $i ] ):
+                    $parts[] = 'AS "' . str_replace( '"', '""', $val ) . '"'; break;
+                case ( ( self::$is_tables_q && isset( self::IS_TABLES[ strtolower( (string) $val ) ] ) )
+                        || ( self::$is_stats_q && isset( self::IS_STATISTICS[ strtolower( (string) $val ) ] ) ) )
                       && ! ( ( $toks[ $i + 1 ] ?? null ) && $toks[ $i + 1 ]->get_name() === 'DOT_SYMBOL' ):
                     // a column of the information_schema view, which the subquery names in MySQL's case
                     $parts[] = '"' . strtoupper( $val ) . '"'; break;
@@ -1940,6 +3117,21 @@ class Bed_PG_Translator {
                     $parts[] = ( self::funcs()[ strtoupper( $val ) ] )( array_map( 'trim', $args ) );
                     $res[ strtoupper( $val ) . ': translated to the PostgreSQL equivalent' ] = 1;
                     $i = $j; break;
+                case ( $name === 'LAST_INSERT_ID_SYMBOL'
+                        || ( $name === 'IDENTIFIER' && strcasecmp( (string) $val, 'LAST_INSERT_ID' ) === 0 ) )
+                      && ( $toks[ $i + 1 ] ?? null ) && $toks[ $i + 1 ]->get_name() === 'OPEN_PAR_SYMBOL':
+                    [ $inner, $j ] = self::take_parens( $toks, $i + 1 );
+                    $i = $j;
+                    if ( ! $inner ) {
+                        $parts[] = (string) (int) self::$last_insert_id;
+                        $res['LAST_INSERT_ID() answered from the driver, as a session value and not a column'] = 1;
+                        break;
+                    }
+                    self::$used_last_insert_id = true;
+                    $res['LAST_INSERT_ID(expr) as set_config: MySQL writes its session value and returns the argument'] = 1;
+                    $parts[] = "(set_config('bed.last_insert_id', (" . self::emit( $inner, $res )
+                             . ')::text, false))::bigint';
+                    break;
                 case $name === 'IFNULL_SYMBOL' || ( $name === 'IDENTIFIER' && strcasecmp( $val, 'IFNULL' ) === 0 ):
                     $parts[] = 'COALESCE'; break;
                 case ( $name === 'RAND_SYMBOL' || ( $name === 'IDENTIFIER' && strcasecmp( $val, 'RAND' ) === 0 ) )
@@ -2071,7 +3263,19 @@ class Bed_PG_Translator {
                 $keep = in_array( $t, [ 'text', 'bit' ], true ) && ! empty( $m[2] ) && $t === 'bit';
                 return $t . ( $keep ? $m[2] : '' );
             }, $pg );
-        $pg = preg_replace( '/\b(varchar|char|decimal|numeric)\b(?:\s*(\(\s*\d+\s*(?:,\s*\d+\s*)?\)))?((?:\s+(?:unsigned|zerofill))*)/i', '$1$2', $pg );
+        // CHAR becomes VARCHAR, because MySQL's CHAR drops its padding and PostgreSQL's does not.
+        // MySQL right-pads a CHAR on storage and strips the trailing spaces again on retrieval;
+        // character(n) pads and hands the padding back. WooCommerce declares its session key char(32), so
+        // a session key read back as '1' followed by 31 spaces matched no cookie and compared equal to
+        // nothing: two of its session tests failed on the padding alone. The declared type is unaffected
+        // -- it is recorded in the column's comment, so SHOW FULL COLUMNS still answers char(32) and
+        // dbDelta still leaves the column alone -- and the length is still enforced.
+        // Not a column that happens to be called char: an identifier reaches here quoted, so the
+        // lookarounds keep "char" a name and char a type. And a bare CHAR is CHAR(1) in MySQL.
+        $pg = preg_replace_callback( '/(?<!")\bchar\b(?!")(\s*\(\s*\d+\s*\))?/i',
+            static fn( $m ) => 'varchar' . ( isset( $m[1] ) && $m[1] !== '' ? $m[1] : '(1)' ), $pg, -1, $nchar );
+        if ( $nchar ) $res['CHAR as VARCHAR: MySQL strips a CHAR\'s padding on the way out and PostgreSQL does not'] = 1;
+        $pg = preg_replace( '/\b(varchar|decimal|numeric)\b(?:\s*(\(\s*\d+\s*(?:,\s*\d+\s*)?\)))?((?:\s+(?:unsigned|zerofill))*)/i', '$1$2', $pg );
         $pg = self::not_null_defaults( $pg, $res );
         // the identity column
         if ( preg_match( '/\bAUTO_INCREMENT\b/i', $pg ) ) {
@@ -2256,33 +3460,55 @@ class Bed_PG_Translator {
     private static function case_types( string $pg, array &$res ): string {
         if ( ! preg_match( '/\bCASE\b/i', $pg ) ) return $pg;
         $tables = self::tables_of( $pg );
-        return preg_replace_callback( '/\bCASE\b(.*?)\bEND\b/is', function ( $m ) use ( &$res, $tables ) {
+        // Each branch's value: what follows a THEN or an ELSE, up to the next keyword of the CASE.
+        // The END is outside this body -- the CASE match stops before it -- so the end of the subject
+        // closes the last branch. Without that alternative the ELSE branch never matched and a CASE whose
+        // only mixed pair was THEN-literal and ELSE-literal went unreconciled.
+        $branch = '/\b(THEN|ELSE)(\s+)(.*?)(?=\s*(?:\bWHEN\b|\bELSE\b|\bEND\b|$))/is';
+        // What kind of thing a branch returns, as far as this can tell.
+        $kind_of = static function ( string $v ) use ( $tables ): string {
+            if ( $v === '' ) return 'unknown';
+            if ( $v[0] === "\x27" && substr( $v, -1 ) === "\x27" ) return 'text';
+            if ( preg_match( '/^-?\d+(?:\.\d+)?$/', $v ) ) return 'number';
+            if ( preg_match( '/^"[^"]*"$/', $v ) ) {
+                $t = self::column_type( $v, $tables );
+                if ( $t === null ) return 'unknown';
+                if ( in_array( $t, [ 'text', 'character varying', 'character' ], true ) ) return 'text';
+                return $t === 'bytea' ? 'bytea' : 'number';
+            }
+            // An expression this project's own casts have already made numeric. Nothing else is guessed at:
+            // MySQL's IF() becomes a CASE whose branches are an empty string and GREATEST(0, x::numeric - 1),
+            // and PostgreSQL resolves that pair as numeric and refuses the empty string at plan time.
+            if ( strpos( $v, '::numeric' ) !== false ) return 'number';
+            return 'unknown';
+        };
+        return preg_replace_callback( '/\bCASE\b(.*?)\bEND\b/is', function ( $m ) use ( &$res, $tables, $branch, $kind_of ) {
             $body = $m[1];
             if ( preg_match( '/\bCASE\b/i', $body ) ) { $res['nested CASE: branch types not reconciled'] = 1; return $m[0]; }
-            if ( ! preg_match_all( '/\b(?:THEN|ELSE)\s+("(?:[^"]*)"|\'(?:[^\']*)\'|-?\d+(?:\.\d+)?)/i', $body, $ops, PREG_SET_ORDER ) ) return $m[0];
+            if ( ! preg_match_all( $branch, $body, $ops, PREG_SET_ORDER ) ) return $m[0];
             $kinds = [];
-            foreach ( $ops as $o ) {
-                $v = $o[1];
-                if ( $v[0] === "'" ) { $kinds['text'] = 1; continue; }
-                if ( $v[0] !== '"' ) { $kinds['number'] = 1; continue; }
-                $t = self::column_type( $v, $tables );
-                if ( $t === null ) { $kinds['unknown'] = 1; }
-                elseif ( in_array( $t, [ 'text', 'character varying', 'character' ], true ) ) { $kinds['text'] = 1; }
-                elseif ( $t === 'bytea' ) { $kinds['bytea'] = 1; }
-                else { $kinds['number'] = 1; }
-            }
+            foreach ( $ops as $o ) $kinds[ $kind_of( trim( $o[3] ) ) ] = 1;
+            $unknown = isset( $kinds['unknown'] );
             unset( $kinds['unknown'] );
             if ( count( $kinds ) < 2 ) return $m[0];
+            if ( $unknown ) $res['CASE branches of mixed type with one this cannot read'] = 1;
             // MySQL coerces the branches to a string; do that explicitly, and encode bytes the way MySQL
             // shows them rather than the way PostgreSQL casts them
             $res['CASE branches of mixed type: reconciled as text, as MySQL coerces them'] = 1;
-            $body = preg_replace_callback( '/\b(THEN|ELSE)(\s+)("(?:[^"]*)"|-?\d+(?:\.\d+)?)/i', function ( $b ) use ( $tables ) {
-                $v = $b[3];
-                if ( $v[0] !== '"' ) return $b[1] . $b[2] . "'" . $v . "'";
-                $t = self::column_type( $v, $tables );
-                if ( $t === 'bytea' ) return $b[1] . $b[2] . "encode(" . $v . ", 'hex')";
-                if ( $t !== null && ! in_array( $t, [ 'text', 'character varying', 'character' ], true ) ) return $b[1] . $b[2] . $v . '::text';
-                return $b[1] . $b[2] . $v;
+            $body = preg_replace_callback( $branch, function ( $b ) use ( $tables, $kind_of ) {
+                $v = trim( $b[3] );
+                switch ( $kind_of( $v ) ) {
+                    case 'text':
+                        return $b[1] . $b[2] . $v;
+                    case 'bytea':
+                        return $b[1] . $b[2] . "encode(" . $v . ", 'hex')";
+                    case 'number':
+                        if ( preg_match( '/^-?\d+(?:\.\d+)?$/', $v ) ) return $b[1] . $b[2] . "\x27" . $v . "\x27";
+                        if ( preg_match( '/^"[^"]*"$/', $v ) ) return $b[1] . $b[2] . $v . '::text';
+                        return $b[1] . $b[2] . '(' . $v . ')::text';
+                    default:
+                        return $b[0];
+                }
             }, $body );
             return 'CASE' . $body . 'END';
         }, $pg );
@@ -2397,8 +3623,21 @@ class Bed_PG_Translator {
             foreach ( explode( ',', $cm[1] ) as $c ) $insertCols[] = strtolower( trim( trim( $c ), '" ' ) );
         }
         $target = self::conflict_target( $tm[1], $insertCols );
-        if ( $target === null ) { $res['ON DUPLICATE KEY without a known conflict target'] = 1; return $pg; }
+        if ( $target === null ) {
+            // The table is known and the insert supplies no unique key of it: nothing this row carries can
+            // collide, so in MySQL the REPLACE or the ON DUPLICATE KEY never fires and the statement is an
+            // insert. WooCommerce's REPLACE INTO wc_admin_note_actions is one -- its only unique key is the
+            // identity it does not write -- and leaving the clause on sent MySQL to PostgreSQL instead.
+            // An unknown table is a different answer: there the key may exist and we cannot see it, so the
+            // statement is left alone and reported.
+            if ( isset( self::$schema[ '@unique:' . strtolower( $tm[1] ) ] ) ) {
+                $res['ON DUPLICATE KEY dropped: the insert supplies no unique key, so nothing can conflict'] = 1;
+                return $head;
+            }
+            $res['ON DUPLICATE KEY without a known conflict target'] = 1; return $pg;
+        }
         $set = preg_replace( '/\bVALUES\s*\(\s*("?[a-z0-9_]+"?)\s*\)/i', 'EXCLUDED.$1', $set );
+        $set = self::qualify_conflict_set( $set, $tm[1], $res );
         $res['ON DUPLICATE KEY -> ON CONFLICT'] = 1;
         return $head . ' ON CONFLICT (' . $target . ') DO UPDATE SET ' . $set;
     }

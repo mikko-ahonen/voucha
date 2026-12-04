@@ -19,7 +19,11 @@ def pgtype(data_type, column_type, prec, scale, extra):
     if t in ('bigint', 'int', 'mediumint', 'smallint', 'tinyint'):
         base = 'bigint' if t == 'bigint' or 'unsigned' in ct and t == 'int' else ('integer' if t in ('int', 'mediumint') else 'smallint')
         return base
-    if t in ('varchar', 'char'): m = re.search(r'\((\d+)\)', ct); return f"{'varchar' if t == 'varchar' else 'char'}({m.group(1)})" if m else 'text'
+    # CHAR becomes VARCHAR for the same reason the translator maps it that way: MySQL strips a CHAR's
+    # trailing padding on retrieval and PostgreSQL's character(n) hands it back. A migrated session key
+    # read back as '1' followed by 31 spaces matches nothing. The declared type is kept in the column
+    # comment below, so SHOW FULL COLUMNS still answers char(32).
+    if t in ('varchar', 'char'): m = re.search(r'\((\d+)\)', ct); return f"varchar({m.group(1)})" if m else 'text'
     if t in ('text', 'tinytext', 'mediumtext', 'longtext', 'enum', 'set', 'json'): return 'text'
     if t in ('datetime', 'timestamp'): return 'timestamp'
     if t == 'date': return 'date'

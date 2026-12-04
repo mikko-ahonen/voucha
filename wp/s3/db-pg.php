@@ -27,7 +27,11 @@ foreach ( [ 'parser/class-wp-parser-token.php','parser/class-wp-parser-grammar.p
             'mysql/class-wp-mysql-token.php','mysql/class-wp-mysql-lexer.php','mysql/class-wp-mysql-parser.php' ] as $f ) {
     require_once "$bed_sdi/wp-includes/database/$f";
 }
-require_once '/src/wp/s1/class-bed-pg-translator.php';
+// The translator, from BED_PG_TRANSLATOR when a run has snapshotted it. A suite run takes two hours and
+// the drop-in loads this file live, so editing it mid-run measured two translators and reported one
+// number. The runners now copy the translator, this driver and the broker aside at launch and point here
+// at the copy, which also leaves the log directory holding exactly the code that produced it.
+require_once ( getenv( 'BED_PG_TRANSLATOR' ) ?: '/src/wp/s1/class-bed-pg-translator.php' );
 
 class Bed_PG_DB extends Bed_Attribution_DB {
     /** @var resource|null */ private $pg;
@@ -223,6 +227,12 @@ class Bed_PG_DB extends Bed_Attribution_DB {
         for ( $i = 0; $i < $n; $i++ ) {
             $name = pg_field_name( $res, $i );
             if ( $name !== strtolower( $name ) ) continue;         // an alias already carries its case
+            // A lower-case alias carries its case too, and the result cannot say so: PostgreSQL reports
+            // the source table of an aliased column exactly as it does an unaliased one. WooCommerce asks
+            // for "SELECT posts.ID as id, posts.post_parent as parent_id", and this restored ID from the
+            // table's declaration, so wp_list_pluck($rows, 'id') read a property that was not there and
+            // every on-sale product was lost. The statement's own aliases settle it.
+            if ( isset( Bed_PG_Translator::declared_aliases()[ $name ] ) ) continue;
             $tbl = @pg_field_table( $res, $i );
             if ( ! is_string( $tbl ) ) continue;                    // a computed column has no table
             $orig = self::$case[ '@case:' . strtolower( $tbl ) . '.' . $name ] ?? null;
@@ -644,6 +654,20 @@ class Bed_PG_DB extends Bed_Attribution_DB {
                 }
             }
             $this->advance_identity( $pg_sql );
+        }
+        // MySQL keeps one session value for LAST_INSERT_ID, written either by an auto-increment or by
+        // LAST_INSERT_ID(expr), and read back by LAST_INSERT_ID() in a later statement. The translator
+        // substitutes that read as a literal, so the value has to be kept here. The round trip is only
+        // paid by a statement that actually used the function with an argument, which is rare: the
+        // ordinary insert takes its value from the RETURNING above and nothing else.
+        if ( Bed_PG_Translator::$used_last_insert_id ) {
+            $r = @pg_query( $this->pg, "SELECT current_setting('bed.last_insert_id', true)" );
+            $v = $r ? ( pg_fetch_row( $r, 0 )[0] ?? null ) : null;
+            if ( $v !== null && $v !== '' ) $this->insert_id = (int) $v;
+        }
+        if ( str_starts_with( $upper, 'INSERT' ) || str_starts_with( $upper, 'REPLACE' )
+             || Bed_PG_Translator::$used_last_insert_id ) {
+            Bed_PG_Translator::$last_insert_id = (int) $this->insert_id;
         }
         return $this->rows_affected;
     }
